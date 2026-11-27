@@ -347,6 +347,51 @@ class OcctAnalyzer:
             )
         return matches[0]
 
+    def _compute_batch(
+        self, context: AnalyzerContext, cancellation: CancellationToken,
+        live_snapshot_id: str, items: list[dict], *, include_scan: bool,
+    ) -> tuple[str, dict[str, Any]]:
+        submitted = self.session_pool.call(
+            context.project_id,
+            "geometrics.compute",
+            {"snapshot_id": live_snapshot_id, "items": items, "model_scan": include_scan},
+        )
+        external_job_id = str(submitted["job_id"])
+        if context.event_sink is not None:
+            context.event_sink(
+                WorkerEvent(
+                    schema_version=1,
+                    type="progress",
+                    stage="geometrics.compute.queued",
+                    percent=0,
+                    external_job_id=external_job_id,
+                )
+            )
+
+        def progress(status: dict[str, Any]) -> None:
+            if context.event_sink is None:
+                return
+            raw = status.get("progress")
+            if not isinstance(raw, Mapping):
+                return
+            context.event_sink(
+                WorkerEvent(
+                    schema_version=1,
+                    type="progress",
+                    stage=str(raw.get("stage") or "geometrics.compute"),
+                    percent=int(raw.get("percent") or 0),
+                    external_job_id=external_job_id,
+                )
+            )
+
+        completed = self.session_pool.wait_job(
+            context.project_id,
+            external_job_id,
+            cancellation=cancellation,
+            on_progress=progress,
+        )
+        return external_job_id, completed
+
     def run(
         self,
         context: AnalyzerContext,
@@ -487,52 +532,29 @@ class OcctAnalyzer:
                 for item in items
                 for geometric_id in item["geometric_ids"]
             }
-            submitted = self.session_pool.call(
-                context.project_id,
-                "geometrics.compute",
-                {"snapshot_id": live_snapshot_id, "items": items, "model_scan": True},
-            )
-            external_job_id = str(submitted["job_id"])
-            if context.event_sink is not None:
-                context.event_sink(
-                    WorkerEvent(
-                        schema_version=1,
-                        type="progress",
-                        stage="geometrics.compute.queued",
-                        percent=0,
-                        external_job_id=external_job_id,
-                    )
+            model_scan = model_scans.get(live_snapshot_id)
+            try:
+                external_job_id, completed = self._compute_batch(
+                    context, cancellation, live_snapshot_id, items, include_scan=model_scan is None
                 )
-
-            def progress(status: dict[str, Any]) -> None:
-                if context.event_sink is None:
-                    return
-                raw = status.get("progress")
-                if not isinstance(raw, Mapping):
-                    return
-                context.event_sink(
-                    WorkerEvent(
-                        schema_version=1,
-                        type="progress",
-                        stage=str(raw.get("stage") or "geometrics.compute"),
-                        percent=int(raw.get("percent") or 0),
-                        external_job_id=external_job_id,
-                    )
+            except DFMError as exc:
+                # The 2.13 whole-model draft scan requires a fully assigned forming plan.
+                # Feature measurements still have individual readiness and evidence.
+                if (model_scan is not None or live_capability["schema_bundle_version"] == "2.11.0"
+                    or exc.code not in {"missing_context", "ambiguous_scope"}):
+                    raise
+                cancellation.raise_if_cancelled()
+                external_job_id, completed = self._compute_batch(
+                    context, cancellation, live_snapshot_id, items, include_scan=False
                 )
-
-            completed = self.session_pool.wait_job(
-                context.project_id,
-                external_job_id,
-                cancellation=cancellation,
-                on_progress=progress,
-            )
+                model_scan = {"status": "deferred", "reason": exc.code, "detail": exc.message}
             if completed.get("snapshot_id") != live_snapshot_id:
                 raise DFMError(
                     "geometry_snapshot_conflict",
                     "The Worker result does not belong to the fragment snapshot.",
                     {"fragment_ids": sorted(batch.fragment_refs)},
                 )
-            model_scan = completed.get("diagnostics", {}).get("model_scan")
+            model_scan = completed.get("diagnostics", {}).get("model_scan", model_scan)
             if model_scan is not None:
                 model_scans[live_snapshot_id] = model_scan
             unknown_completed = set(completed) - {
@@ -671,7 +693,7 @@ class OcctAnalyzer:
                     "run_id": context.run_id,
                     "input_sha256": input_record.sha256,
                     "fragment_refs": sorted(batch.fragment_refs),
-                    "model_scan": completed.get("diagnostics", {}).get("model_scan"),
+                    "model_scan": model_scan,
                     "results": [item.to_dict() for item in batch_results],
                 },
             )

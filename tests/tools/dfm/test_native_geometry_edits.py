@@ -80,15 +80,15 @@ def test_native_appearance_edit_invalidates_consumers_and_resumes_after_confirma
     service, project_id, wall, refs = model
     manifest, _, prior = metadata(service, project_id)
     capability = manifest.capabilities["geometry_discovery"]["geometry_capability"]
-    assert any(row["geometric_id"] == "G_WALL_APPEARANCE_DRAFT" and row.get("requires_annotations") == ["appearance"]
+    assert any(row["geometric_id"] == "G_WALL_OUT_DRAFT" and row.get("requires_annotations") == ["appearance"]
                for row in capability["geometrics"])
     def fragment(identity, geometric_id):
         return PlanFragmentRecord(identity, prior["worker_snapshot_id"], "discovery", "test", "a" * 64,
                                   [], [], [GeometricRequest(wall["feature_id"], [geometric_id], {})])
     plans = [PlanRecord("appearance", "step", ["occt_cpp"], "ready", "now",
-                        plan_fragments=[fragment("appearance", "G_WALL_APPEARANCE_DRAFT")]),
+                        plan_fragments=[fragment("appearance", "G_WALL_OUT_DRAFT")]),
              PlanRecord("thickness", "step", ["occt_cpp"], "ready", "now",
-                        plan_fragments=[fragment("thickness", "G_WALL_THK_MIN")])]
+                        plan_fragments=[fragment("thickness", "G_WALL_CORNER_ANGLE")])]
     service._store(project_id).update(lambda current: replace(current, plans=[*current.plans, *plans]))
     resumed = []
     def after_update(identity, response):
@@ -416,6 +416,9 @@ def test_native_attributes_commit_independently_and_recover_edge_references(
         pytest.fail("An unrelated attribute update must not replan geometric work")
 
     monkeypatch.setattr(service, "_after_workflow_update", no_replan)
+    original_annotations = service.geometry_sessions.call(
+        project_id, "snapshots.get", {"snapshot_id": old_head}
+    )["annotations"]
     rows = [
         {
             "annotation_id": "appearance",
@@ -447,7 +450,7 @@ def test_native_attributes_commit_independently_and_recover_edge_references(
         for group in saved["review_groups"]
         if group["kind"] == "surface_attribute"
     ]
-    assert len(attributes) == 3
+    assert {r["annotation_id"] for r in rows} <= {ref for g in attributes for ref in g["target_refs"]}
     assert (
         next(
             group
@@ -460,7 +463,7 @@ def test_native_attributes_commit_independently_and_recover_edge_references(
         service.geometry_sessions.call(
             project_id, "snapshots.get", {"snapshot_id": old_head}
         )["annotations"]
-        == []
+        == original_annotations
     )
     selected = next(
         group for group in attributes if group["target_refs"] == ["appearance"]
@@ -502,7 +505,8 @@ def test_native_attributes_commit_independently_and_recover_edge_references(
         )["status"]
         == "pending_review"
     )
-    assert all(row["source"] == "user" for row in edited["annotations"])
+    assert all(row["source"] == "user" for row in edited["annotations"]
+               if row["annotation_id"] in {"appearance", "mold", "parting"})
     committed, _, _ = metadata(service, project_id)
     assert committed.geometry_edits[-1]["method"] == "annotations.revise"
     assert committed.geometry_edits[-1]["status"] == "committed"
@@ -840,18 +844,16 @@ def test_native_scope_split_retires_old_waiting_tasks_without_duplicating_featur
 
     plan = PlanRecord.from_dict(rebuilt["plan"])
     active = plan.active_plan_fragments()
-    scope_ids = {
-        item.context.get("forming_scope_id")
-        for fragment in active
-        for item in fragment.items
-    }
+    # Context-free wall draft uses the reviewed model directions. Its dependencies
+    # follow the two new review groups even though no scope ID travels in the RPC.
+    groups = {group.review_group_id: group for group in after.review_groups}
+    scope_ids = {ref for fragment in active for group_id in fragment.review_group_refs
+                 if groups[group_id].kind == "forming_scope" for ref in groups[group_id].target_refs}
     assert "SIDE_TEST" not in scope_ids
     assert {"SIDE_A", "SIDE_B"} <= scope_ids
     old_ids = {row["fragment_id"] for row in previous_plan["plan_fragments"]}
-    assert any(
-        fragment.status == "stale" and fragment.supersedes in old_ids
-        for fragment in plan.plan_fragments
-    )
+    assert any(fragment.supersedes in old_ids for fragment in active)
+    assert old_ids.isdisjoint(fragment.fragment_id for fragment in active)
 
 
 def test_native_range_edit_invalidates_only_its_plan_and_preserves_other_reviews(model):

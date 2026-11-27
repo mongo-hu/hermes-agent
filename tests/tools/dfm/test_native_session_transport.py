@@ -9,6 +9,9 @@ import time
 
 import pytest
 from jsonschema import Draft202012Validator
+from referencing import Registry, Resource
+
+from tools.dfm.runtime.geometric_batches import request_key
 
 from tools.dfm.analyzers.occt import _validate_scalar_field
 from tools.dfm.runtime.process import GeometrySession, GeometrySessionPool
@@ -16,6 +19,7 @@ from tools.dfm.contracts import ArtifactRecord, InputRecord, PlanRecord
 from tools.dfm.evidence.field_engine import FieldEvidenceEngine
 from tools.dfm.errors import DFMError
 from tools.dfm.feature_recognition.occt_cpp import OCCTCppFeatureRecognitionProvider
+from tools.dfm.ontology.store import _content_hash
 from tools.dfm.processes.occt_injection import geometry_binding_index
 from tools.dfm.config import DFMConfig
 from tools.dfm.service import DFMService
@@ -37,7 +41,7 @@ def test_native_stdio_keeps_the_model_and_returns_consumable_g_evidence(tmp_path
         os.environ["DFM_GEOMETRY_E2E_EXECUTABLE"], request_timeout_seconds=30
     )
     try:
-        assert "G_WALL_THK_LOCAL" in geometry_binding_index(session.capability)
+        assert "G_SCOPE_DRAFT_MIN" in geometry_binding_index(session.capability)
         opened = session.call(
             "snapshots.open",
             {
@@ -71,16 +75,17 @@ def test_native_stdio_keeps_the_model_and_returns_consumable_g_evidence(tmp_path
             "forming_scopes",
             "coverage",
         } <= discovered.keys()
-        request = {
+        direction = {"forming_scope_id": "MAIN", "draw_direction": [0, 0, 1],
+                     "coordinate_system": "model", "direction_source": "user_confirmed"}
+        scoped = session.call("forming_scopes.revise", {
             "snapshot_id": discovered["snapshot_id"],
-            "items": [
-                {
-                    "feature_id": wall["feature_id"],
-                    "geometric_ids": ["G_WALL_THK_LOCAL"],
-                    "context": {},
-                }
-            ],
-        }
+            "scopes": [{**direction, "kind": "main_forming", "mode": "main", "mechanism_kind": "none",
+                        "geometry_refs": wall["geometry_refs"]}],
+        })
+        g = "G_SCOPE_DRAFT_MIN"
+        context = {**direction, "feature_role": "body"}
+        request = {"snapshot_id": scoped["snapshot_id"],
+                   "items": [{"feature_id": wall["feature_id"], "geometric_ids": [g], "context": context}]}
 
         def compute():
             queued = session.call("geometrics.compute", request)
@@ -102,9 +107,9 @@ def test_native_stdio_keeps_the_model_and_returns_consumable_g_evidence(tmp_path
             _validate_scalar_field(
                 field,
                 artifact_id=artifact["artifact_id"],
-                snapshot_id=discovered["snapshot_id"],
+                snapshot_id=scoped["snapshot_id"],
                 input_sha256=digest,
-                submitted_keys={(wall["feature_id"], "G_WALL_THK_LOCAL", "{}")},
+                submitted_keys={request_key(wall["feature_id"], g, context)},
             )
             assert (
                 field["scene_ref"]
@@ -127,7 +132,7 @@ def test_native_stdio_keeps_the_model_and_returns_consumable_g_evidence(tmp_path
                 field,
                 "run-native",
                 digest,
-                {**first["results"][0], "snapshot_id": discovered["snapshot_id"]},
+                {**first["results"][0], "snapshot_id": scoped["snapshot_id"]},
                 linked_artifacts,
                 {},
                 {},
@@ -195,7 +200,9 @@ def test_native_first_round_requires_direction_and_merges_structure_with_forming
                     encoding="utf-8"
                 )
             )
-            Draft202012Validator(schema).validate(
+            resources = (json.loads(p.read_text(encoding="utf-8")) for p in Path(schema_root).glob("*.schema.json"))
+            registry = Registry().with_resources((r["$id"], Resource.from_contents(r)) for r in resources)
+            Draft202012Validator(schema, registry=registry).validate(
                 pool.acquire(project_dir.name).session.capability
             )
     finally:
@@ -247,11 +254,14 @@ def test_native_service_uses_confirmed_direction_without_an_extra_main_review(tm
             for group in context["review_groups"]
             if group["kind"] == "ordinary_structure" and wall_id in group["target_refs"]
         )
+        appearance_ids = {r["annotation_id"] for r in context["annotations"] if r["kind"] == "appearance"}
+        appearance_groups = [g["review_group_id"] for g in context["review_groups"]
+                             if g["kind"] == "surface_attribute" and appearance_ids.intersection(g["target_refs"])]
         service.analysis(
             "confirm_discovery",
             project_id=project_id,
             expected_revision=context["revision"],
-            review_group_ids=[wall_group["review_group_id"]],
+            review_group_ids=[wall_group["review_group_id"], *appearance_groups],
         )
         planned = service.analysis("plan", project_id=project_id)
         assert "plan" in planned, planned
@@ -321,6 +331,22 @@ def test_native_service_uses_confirmed_direction_without_an_extra_main_review(tm
         service.close()
 
 
+def install_material_corner_rule(service):
+    """Exercise material selection using an available G in an isolated publication."""
+    template = Path(__file__).resolve().parents[3] / "tools/dfm/scopes/injection/ontology_snapshot_v2.json"
+    package = json.loads(template.read_text(encoding="utf-8"))
+    package["snapshot_id"] = "test.material-corner-angle"
+    geometric = next(c for c in package["concepts"] if c["concept_id"] == "G_WALL_THK_MIN")
+    geometric.update(concept_id="G_WALL_CORNER_ANGLE", name_zh="主体壁夹角", name_en="Wall corner angle",
+                     aliases=[], properties={"dimension": "angle", "canonical_unit": "degree"})
+    operand = next(r for r in package["relations"] if r["object_id"] == "G_WALL_THK_MIN")
+    operand["object_id"] = geometric["concept_id"]
+    rule = next(r for r in package["rules"] if r["conditions"])
+    rule.update(result_unit="degree", threshold=45.0)
+    package["content_sha256"] = _content_hash(package)
+    service.ontology_store.install_package(package)
+
+
 @pytest.mark.skipif(
     not os.environ.get("DFM_GEOMETRY_E2E_EXECUTABLE"),
     reason="native Worker is not configured",
@@ -346,6 +372,7 @@ def test_native_missing_rule_factor_keeps_a_run_waiting_then_resumes_on_user_inp
             "project_id"
         ]
         service.project("add_input", project_id=project_id, path=str(source))
+        install_material_corner_rule(service)
         for name, value in {
             "process": "injection",
             "model_units": "mm",
@@ -360,7 +387,7 @@ def test_native_missing_rule_factor_keeps_a_run_waiting_then_resumes_on_user_inp
             group["review_group_id"]
             for group in context["review_groups"]
             if group["status"] == "pending_review"
-            and group["kind"] in {"ordinary_structure", "product_forming"}
+            and group["kind"] in {"ordinary_structure", "product_forming", "surface_attribute"}
         ]
         service.analysis(
             "confirm_discovery",
@@ -436,6 +463,7 @@ def test_native_missing_rule_factor_keeps_a_run_waiting_then_resumes_on_user_inp
                 row["feature_id"],
                 row["geometric_id"],
                 json.dumps(row["context"], sort_keys=True),
+                row["quality"].get("measurement_instance_id"),
             )
             for row in selected_results
         ]
@@ -451,6 +479,7 @@ def test_native_missing_rule_factor_keeps_a_run_waiting_then_resumes_on_user_inp
                 and row["feature_id"] == selected["feature_id"]
                 and row["geometric_id"] == selected["geometric_id"]
                 and row["context"] == selected["context"]
+                and row["quality"].get("measurement_instance_id") == selected["quality"].get("measurement_instance_id")
             ]
             if older:
                 assert selected["quality"]["calculation_reused"] is True
@@ -458,9 +487,23 @@ def test_native_missing_rule_factor_keeps_a_run_waiting_then_resumes_on_user_inp
     finally:
         service.close()
 
+def _capacity_scopes(refs):
+    # Same-direction local anchors may share a face. Keep one confirmed main scope.
+    common = {"coordinate_system": "model", "direction_source": "user_confirmed"}
+    scopes = [{**common, "forming_scope_id": "MAIN", "mode": "main", "kind": "main_forming",
+               "geometry_refs": refs, "draw_direction": [0, 0, 1], "status": "confirmed"}]
+    contexts = []
+    for index in range(300):
+        face = index % len(refs)
+        context = {**common, "forming_scope_id": f"SIDE_{index}", "draw_direction": [1, 0, 0] if face % 2 else [0, 1, 0]}
+        contexts.append(context)
+        scopes.append({**context, "mode": "local", "kind": "undercut", "mechanism_kind": "slider",
+                       "status": "confirmed", "geometry_refs": [refs[face]]})
+    return scopes, contexts
+
+
 @pytest.mark.skipif(not os.environ.get("DFM_GEOMETRY_E2E_EXECUTABLE"), reason="native Worker not configured")
 def test_more_than_256_native_g_results_and_check_evaluations_survive_all_batches(tmp_path):
-    import math
     from tools.dfm.analyzers.base import AnalyzerContext, CancellationToken
     from tools.dfm.analyzers.occt import OcctAnalyzer
     from tools.dfm.contracts import EffectiveRule, GeometricRequest, GeometricRuleBinding, PlanFragmentRecord
@@ -485,18 +528,12 @@ def test_more_than_256_native_g_results_and_check_evaluations_survive_all_batche
             input_record, process="injection", facts={"pull_dir": [0, 0, 1]}, project_dir=project_dir)
         wall = next(row for row in discovery.features if row.kind == "main_wall")
         refs = wall.properties["geometry_refs"]
-        scopes, contexts = [], []
-        for index in range(300):
-            angle = index * 0.01
-            scale = math.sqrt(0.5)
-            context = {"forming_scope_id": f"CAPACITY_{index}",
-                       "draw_direction": [scale * math.cos(angle), scale * math.sin(angle), scale],
-                       "coordinate_system": "model", "direction_source": "user_confirmed"}
-            scopes.append({**context, "kind": "main_forming", "mode": "main", "mechanism_kind": "none",
-                           "geometry_refs": refs, "status": "confirmed"})
-            contexts.append(context)
+        scopes, contexts = _capacity_scopes(refs)
+        reviewed = pool.call(project_dir.name, "annotations.revise", {
+            "snapshot_id": discovery.worker_snapshot_id, "annotations": [{"annotation_id": "inner",
+            "kind": "appearance", "value": "non_appearance", "geometry_refs": refs[:1]}]})
         scoped = pool.call(project_dir.name, "forming_scopes.revise",
-                           {"snapshot_id": discovery.worker_snapshot_id, "scopes": scopes})
+                           {"snapshot_id": reviewed["snapshot_id"], "scopes": scopes})
         capability = pool.acquire(project_dir.name).session.capability
         identity = geometry_capability_identity(capability)
         g = "G_WALL_IN_DRAFT"
@@ -529,7 +566,7 @@ def test_more_than_256_native_g_results_and_check_evaluations_survive_all_batche
         results = read_result_document(path, "geometric_results")["results"]
         assert len(results) == len(contexts)
         assert all(row["status"] == "ok" for row in results)
-        assert {row["context"]["forming_scope_id"] for row in results} == {row["forming_scope_id"] for row in scopes}
+        assert {row["context"]["forming_scope_id"] for row in results} == {row["forming_scope_id"] for row in contexts}
         assert len({row["result_id"] for row in results}) == len(contexts)
         assert len([row for row in artifacts if row.kind == "geometric_batch"]) == 1
         evaluated = EvaluationEngine().materialize(project_dir, run_id, plan, [result_artifact])
@@ -550,7 +587,6 @@ def test_more_than_256_native_g_results_and_check_evaluations_survive_all_batche
 
 @pytest.mark.skipif(not os.environ.get("DFM_GEOMETRY_E2E_EXECUTABLE"), reason="native Worker not configured")
 def test_native_job_capacity_keeps_controls_live_and_releases_terminal_job_models(tmp_path):
-    import math
     from concurrent.futures import ThreadPoolExecutor
 
     session = GeometrySession(os.environ["DFM_GEOMETRY_E2E_EXECUTABLE"], request_timeout_seconds=120)
@@ -568,16 +604,13 @@ def test_native_job_capacity_keeps_controls_live_and_releases_terminal_job_model
             {"snapshot_id": opened["snapshot_id"], "feature_kinds": ["main_wall"], "context": {}})
         discovery = session.wait_job(submitted["job_id"], timeout_seconds=120, poll_interval_seconds=0.01)
         feature = next(row for row in discovery["features"] if row["kind"] == "main_wall")
-        scopes, items = [], []
-        for index in range(300):
-            angle, scale = index * 0.01, math.sqrt(0.5)
-            context = {"forming_scope_id": f"QUEUE_{index}",
-                       "draw_direction": [scale * math.cos(angle), scale * math.sin(angle), scale],
-                       "coordinate_system": "model", "direction_source": "user_confirmed"}
-            scopes.append({**context, "kind": "main_forming", "mode": "main", "mechanism_kind": "none",
-                           "geometry_refs": feature["geometry_refs"], "status": "confirmed"})
-            items.append({"feature_id": feature["feature_id"], "geometric_ids": ["G_WALL_IN_DRAFT"], "context": context})
-        scoped = session.call("forming_scopes.revise", {"snapshot_id": discovery["snapshot_id"], "scopes": scopes})
+        refs = feature["geometry_refs"]
+        scopes, contexts = _capacity_scopes(refs)
+        reviewed = session.call("annotations.revise", {"snapshot_id": discovery["snapshot_id"], "annotations": [
+            {"annotation_id": "inner", "kind": "appearance", "value": "non_appearance", "geometry_refs": refs[:1]}]})
+        scoped = session.call("forming_scopes.revise", {"snapshot_id": reviewed["snapshot_id"], "scopes": scopes})
+        items = [{"feature_id": feature["feature_id"], "geometric_ids": ["G_WALL_IN_DRAFT"], "context": c}
+                 for c in contexts]
         held = session.call("geometrics.compute", {"snapshot_id": scoped["snapshot_id"], "items": items})
         held_params = {"job_id": held["job_id"]}
         deadline = time.monotonic() + 10
@@ -616,9 +649,9 @@ def test_native_job_capacity_keeps_controls_live_and_releases_terminal_job_model
             assert status["status"] in terminal
             result = status.get("result")
             if isinstance(result, dict) and result.get("snapshot_id") not in {
-                opened["snapshot_id"], discovery["snapshot_id"], scoped["snapshot_id"], models[1][1]["snapshot_id"]}:
+                opened["snapshot_id"], discovery["snapshot_id"], reviewed["snapshot_id"], scoped["snapshot_id"], models[1][1]["snapshot_id"]}:
                 session.call("snapshots.close", {"snapshot_id": result["snapshot_id"]})
-        for identity in (opened["snapshot_id"], discovery["snapshot_id"], scoped["snapshot_id"], models[1][1]["snapshot_id"]):
+        for identity in (opened["snapshot_id"], discovery["snapshot_id"], reviewed["snapshot_id"], scoped["snapshot_id"], models[1][1]["snapshot_id"]):
             session.call("snapshots.close", {"snapshot_id": identity})
         # Terminal Job history keeps JSON evidence, never a live prepared-model closure.
         reopened = session.call("snapshots.open", models[0][0])

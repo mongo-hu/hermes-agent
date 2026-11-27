@@ -178,6 +178,35 @@ def test_reference_wall_review_unlocks_only_its_g_and_resumes_the_same_native_ru
     monkeypatch.setattr(
         "tools.dfm.service.compile_occt_injection_plan", lambda *_args, **_kwargs: rules
     )
+    if mode == "deferred":
+        # OCCT aligned G_HOLLOW_BOSS_WALL_REF_THK with G_RIB_WALL_REF_THK (physical
+        # support fallback, requires_relationships=[]). Keep exercising Hermes's
+        # deferred-reference-review scheduler by declaring a relationship requirement
+        # on the synthetic deferred fixture capability.
+        from tools.dfm import service as service_module
+
+        real_binding_index = service_module.geometry_binding_index
+
+        def deferred_binding_index(scope):
+            index = real_binding_index(scope)
+            if "G_HOLLOW_BOSS_WALL_REF_THK" in index:
+                index = {
+                    **index,
+                    "G_HOLLOW_BOSS_WALL_REF_THK": {
+                        **index["G_HOLLOW_BOSS_WALL_REF_THK"],
+                        "requires_relationships": [
+                            {
+                                "type": "adjacent_main_wall",
+                                "target_feature_kind": "main_wall",
+                            }
+                        ],
+                    },
+                }
+            return index
+
+        monkeypatch.setattr(
+            service_module, "geometry_binding_index", deferred_binding_index
+        )
     if mode in {"fail_later", "cancel_later", "missing_result", "tampered_shared"}:
         # Force a transport boundary only to exercise mid-run failures; ordinary
         # production confirmation now submits every ready G in one snapshot batch.

@@ -22,6 +22,8 @@ import sqlite3
 from typing import Any, Iterator, Mapping, Sequence
 from uuid import uuid4
 
+from jsonschema import Draft202012Validator
+
 from ..contracts import (
     EffectiveRule,
     GeometricRuleBinding,
@@ -109,6 +111,79 @@ _COMPARATORS = {
     "!=": "!=",
     "between": "between",
 }
+
+
+# Runtime-only routing from published measurement_context qualifiers to dedicated
+# Worker 3.4.2+ geometric IDs when the base capability does not declare those
+# context keys. Never mutates stored publications or their hashes.
+_DEDICATED_CONTEXT_GEOMETRIC_IDS = {
+    ("G_HOLLOW_BOSS_FILLET_BOTTOM_R", (("fillet_location", "hole_bottom"),)): "G_HOLLOW_BOSS_HOLE_BOTTOM_FILLET_R",
+}
+
+
+def _schema_bundle_tuple(version: str | None) -> tuple[int, ...] | None:
+    if not isinstance(version, str) or not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", version.strip()):
+        return None
+    return tuple(int(part) for part in version.strip().split("."))
+
+
+def _resolve_operand_capability(
+    published_geometric_id: str,
+    qualifiers: Mapping[str, Any],
+    geometric_bindings: Mapping[str, Mapping[str, Any]] | None,
+    schema_bundle_version: str | None = None,
+) -> tuple[str | None, dict[str, Any], dict[str, Any] | None]:
+    """Resolve runtime geometric_id & fixed measurement_context against Worker capabilities."""
+    required_bundle = qualifiers.get("minimum_schema_bundle_version")
+    if required_bundle and schema_bundle_version:
+        actual_tuple = _schema_bundle_tuple(schema_bundle_version)
+        required_tuple = _schema_bundle_tuple(str(required_bundle))
+        if actual_tuple is not None and required_tuple is not None and actual_tuple < required_tuple:
+            return None, {}, {
+                "reason": "schema_bundle_version_unsupported",
+                "geometric_id": published_geometric_id,
+                "minimum_schema_bundle_version": str(required_bundle),
+                "actual_schema_bundle_version": schema_bundle_version,
+            }
+    raw_context = qualifiers.get("measurement_context")
+    measurement_context = dict(raw_context) if isinstance(raw_context, Mapping) and raw_context else {}
+    if geometric_bindings is None:
+        return published_geometric_id, measurement_context, None
+    capability = geometric_bindings.get(published_geometric_id)
+    if not measurement_context:
+        if capability is None:
+            return None, {}, {
+                "reason": "geometric_id_unsupported",
+                "geometric_id": published_geometric_id,
+            }
+        return published_geometric_id, {}, None
+    # 1. Prefer passing measurement_context directly if the Worker's context_schema accepts it.
+    if capability is not None:
+        ctx_schema = dict(capability.get("context_schema") or {})
+        props = ctx_schema.get("properties") if isinstance(ctx_schema.get("properties"), Mapping) else {}
+        additional_allowed = ctx_schema.get("additionalProperties", True) is not False
+        if all(key in props or additional_allowed for key in measurement_context):
+            probe_schema = {k: v for k, v in ctx_schema.items() if k != "required"}
+            if Draft202012Validator(probe_schema).is_valid(measurement_context):
+                return published_geometric_id, measurement_context, None
+    # 2. Otherwise bridge known published measurement_context qualifiers to dedicated Worker G IDs.
+    try:
+        context_key = tuple(sorted((str(k), v) for k, v in measurement_context.items()))
+        dedicated = _DEDICATED_CONTEXT_GEOMETRIC_IDS.get((published_geometric_id, context_key))
+    except TypeError:
+        dedicated = None
+    if dedicated and dedicated in geometric_bindings:
+        return dedicated, {}, None
+    if capability is None:
+        return None, {}, {
+            "reason": "geometric_id_unsupported",
+            "geometric_id": published_geometric_id,
+        }
+    return None, {}, {
+        "reason": "measurement_context_unsupported",
+        "geometric_id": published_geometric_id,
+        "measurement_context": measurement_context,
+    }
 
 
 def _utc_now() -> str:
@@ -203,12 +278,16 @@ class LocalOntologyStore:
         self._memory: sqlite3.Connection | None = None
         self._geometric_bindings: dict[str, dict[str, Any]] = {}
         self._geometric_binding_mode_configured = False
+        self._schema_bundle_version: str | None = None
         if self.path is None:
             self._memory = sqlite3.connect(":memory:")
             self._memory.row_factory = sqlite3.Row
 
     def configure_geometric_bindings(
-        self, bindings: Mapping[str, Mapping[str, Any]]
+        self,
+        bindings: Mapping[str, Mapping[str, Any]],
+        *,
+        schema_bundle_version: str | None = None,
     ) -> None:
         """Activate the fail-closed worker projection keyed by Geometric ID."""
 
@@ -216,13 +295,19 @@ class LocalOntologyStore:
             str(concept_id): dict(binding) for concept_id, binding in bindings.items()
         }
         self._geometric_binding_mode_configured = True
+        self._schema_bundle_version = schema_bundle_version
 
     def with_geometric_bindings(
-        self, bindings: Mapping[str, Mapping[str, Any]]
+        self,
+        bindings: Mapping[str, Mapping[str, Any]],
+        *,
+        schema_bundle_version: str | None = None,
     ) -> "LocalOntologyStore":
         """A query view with project-owned bindings, without changing other readers."""
         view = copy(self)
-        view.configure_geometric_bindings(bindings)
+        view.configure_geometric_bindings(
+            bindings, schema_bundle_version=schema_bundle_version
+        )
         return view
 
     @classmethod
@@ -792,7 +877,16 @@ class LocalOntologyStore:
         result: list[dict[str, Any]] = []
         for row in rows:
             check_id = str(row["subject_id"])
-            geometric_id = str(row["object_id"])
+            published_geometric_id = str(row["object_id"])
+            qualifiers = _load_json(row["qualifiers_json"], {})
+            geometric_id, measurement_context, unsupported = _resolve_operand_capability(
+                published_geometric_id,
+                qualifiers,
+                self._geometric_bindings,
+                self._schema_bundle_version,
+            )
+            if unsupported is not None or geometric_id is None:
+                continue
             capability = self._geometric_bindings.get(geometric_id)
             if capability is None:
                 continue
@@ -809,7 +903,6 @@ class LocalOntologyStore:
                         "published_feature_kinds": sorted(declared_feature_kinds),
                     },
                 )
-            qualifiers = _load_json(row["qualifiers_json"], {})
             result.append({
                 "check_id": check_id,
                 "alias": str(qualifiers.get("alias") or ""),
@@ -822,6 +915,7 @@ class LocalOntologyStore:
                     capability["requires_complete_inventory"]
                 ),
                 "context_schema": dict(capability["context_schema"]),
+                "measurement_context": measurement_context,
             })
         return tuple(result)
 
@@ -929,6 +1023,7 @@ class LocalOntologyStore:
                                 if self._geometric_binding_mode_configured
                                 else None
                             ),
+                            schema_bundle_version=self._schema_bundle_version,
                             deferred=deferred,
                             instance_appearance=check_id in instance_appearance_checks,
                         )
@@ -1895,6 +1990,7 @@ class LocalOntologyStore:
         factor_runtime_keys: Mapping[str, str],
         *,
         geometric_bindings: Mapping[str, Mapping[str, Any]] | None = None,
+        schema_bundle_version: str | None = None,
         deferred: bool = False,
         instance_appearance: bool = False,
     ) -> tuple[RuleBinding | GeometricRuleBinding, dict[str, dict[str, Any]]]:
@@ -1950,17 +2046,26 @@ class LocalOntologyStore:
             if qualifiers.get("alias") not in referenced:
                 continue
             published_geometric_id = str(row["object_id"])
-            if (
-                geometric_bindings is not None
-                and published_geometric_id not in geometric_bindings
-            ):
-                return None, {
-                    "check_id": check_id,
-                    "reason": "geometric_id_unsupported",
-                    "geometric_id": published_geometric_id,
-                }
+            resolved_geometric_id = published_geometric_id
+            resolved_measurement_context: dict[str, Any] = {}
+            if geometric_bindings is not None:
+                resolved_geometric_id, resolved_measurement_context, unsupported = (
+                    _resolve_operand_capability(
+                        published_geometric_id,
+                        qualifiers,
+                        geometric_bindings,
+                        schema_bundle_version,
+                    )
+                )
+                if unsupported is not None or resolved_geometric_id is None:
+                    return None, {"check_id": check_id, **unsupported}
             target = cls._resolve_operand_target(
-                connection, check_id, row, geometric_bindings
+                connection,
+                check_id,
+                row,
+                geometric_bindings,
+                resolved_geometric_id=resolved_geometric_id,
+                measurement_context=resolved_measurement_context,
             )
             alias = target["alias"]
             geometric_id = str(target.get("geometric_id") or "")
@@ -2068,13 +2173,17 @@ class LocalOntologyStore:
         check_id: str,
         operand_row: sqlite3.Row,
         geometric_bindings: Mapping[str, Mapping[str, Any]] | None = None,
+        *,
+        resolved_geometric_id: str | None = None,
+        measurement_context: Mapping[str, Any] | None = None,
     ) -> dict[str, Any]:
         """Resolve a public G operand, or a legacy non-v2 Metric/Region target."""
 
         qualifiers = _load_json(operand_row["qualifiers_json"], {})
         metric_properties = _load_json(operand_row["metric_properties_json"], {})
         alias = str(qualifiers.get("alias") or "")
-        geometric_id = str(operand_row["object_id"])
+        geometric_id = str(resolved_geometric_id or operand_row["object_id"])
+        fixed_context = dict(measurement_context or {})
         if geometric_id.startswith("G_"):
             feature_rows = connection.execute(
                 "SELECT feature.properties_json FROM ontology_relation relation "
@@ -2099,6 +2208,7 @@ class LocalOntologyStore:
                     "alias": alias,
                     "geometric_id": geometric_id,
                     "feature_kinds": published_feature_kinds,
+                    "measurement_context": fixed_context,
                 }
             feature_kind = str(capability_binding["feature_kind"])
             if feature_kind != "*" and feature_kind not in published_feature_kinds:
@@ -2123,6 +2233,7 @@ class LocalOntologyStore:
                     capability_binding["requires_complete_inventory"]
                 ),
                 "context_schema": dict(capability_binding["context_schema"]),
+                "measurement_context": fixed_context,
             }
         if "worker_geometric_id" in metric_properties:
             feature_rows = connection.execute(

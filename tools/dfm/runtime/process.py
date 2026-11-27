@@ -34,7 +34,7 @@ from .events import parse_worker_event
 
 
 SESSION_CONTRACT = "dfm.geometry/v2"
-SESSION_SCHEMA_BUNDLE_VERSION = "2.11.0"
+SESSION_SCHEMA_BUNDLE_VERSION = "2.13.0"
 SUPPORTED_SESSION_SCHEMA_BUNDLE_VERSIONS = frozenset({"2.11.0", SESSION_SCHEMA_BUNDLE_VERSION})
 TERMINAL_JOB_STATES = frozenset({"completed", "failed", "cancelled"})
 _RECOVERABLE_SNAPSHOT_METHODS = frozenset({
@@ -64,7 +64,9 @@ def geometry_capability_identity(capability: Mapping[str, Any]) -> str:
     return ":".join(values)
 
 
-def _snapshot_state_sha256(payload: Mapping[str, Any]) -> str:
+def _snapshot_state_sha256(
+    payload: Mapping[str, Any], schema_bundle_version: str = SESSION_SCHEMA_BUNDLE_VERSION,
+) -> str:
     """Fingerprint the semantic state recreated by a snapshot mutation."""
 
     state: dict[str, list[Any]] = {}
@@ -87,6 +89,20 @@ def _snapshot_state_sha256(payload: Mapping[str, Any]) -> str:
                 if isinstance(row, dict) and isinstance(row.get("diagnostics"), dict) else row
                 for row in values
             ]
+        if key == "forming_scopes" and schema_bundle_version != "2.11.0":
+            # The same core/cavity classification can come from cached visibility.
+            # Retain classified faces, directions and all geometric diagnostics.
+            normalized = []
+            for row in values:
+                diagnostics = row.get("diagnostics") if isinstance(row, dict) else None
+                cavity = diagnostics.get("core_cavity") if isinstance(diagnostics, dict) else None
+                if isinstance(cavity, dict):
+                    counters = {"visibility_reused", "reverse_visibility_reused", "visibility_workers",
+                                "sampled_face_count", "ray_query_count", "ray_query_limit"}
+                    cavity = {k: v for k, v in cavity.items() if k not in counters}
+                    row = {**row, "diagnostics": {**diagnostics, "core_cavity": cavity}}
+                normalized.append(row)
+            values = normalized
         state[key] = sorted(
             values,
             key=lambda value: json.dumps(
@@ -816,7 +832,7 @@ class GeometrySessionPool:
             "method": method,
             "params": logical_params,
             "result_snapshot_id": logical_result_id,
-            "result_state_sha256": _snapshot_state_sha256(result),
+            "result_state_sha256": _snapshot_state_sha256(result, state.schema_bundle_version),
         })
         owned.snapshot_aliases[logical_result_id] = result_snapshot_id
         owned.input_by_snapshot_id[result_snapshot_id] = input_sha256
@@ -984,7 +1000,7 @@ class GeometrySessionPool:
                     {"method": method},
                 )
             expected_state_sha256 = str(step.get("result_state_sha256") or "")
-            actual_state_sha256 = _snapshot_state_sha256(response)
+            actual_state_sha256 = _snapshot_state_sha256(response, state.schema_bundle_version)
             if actual_state_sha256 != expected_state_sha256:
                 raise DFMError(
                     "geometry_recovery_review_required",

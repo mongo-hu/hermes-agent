@@ -6,6 +6,7 @@ import os
 import pytest
 
 from tests.tools.dfm.test_native_geometry_edits import model
+from tests.tools.dfm.test_native_session_transport import install_material_corner_rule
 from tools.clarify_tool import clarify_tool
 from tools.dfm.errors import DFMError, ManifestCommitError
 from tools.dfm.project import journal
@@ -15,9 +16,16 @@ from tools.tool_result_storage import maybe_persist_tool_result
 pytestmark = pytest.mark.skipif(not os.environ.get("DFM_GEOMETRY_E2E_EXECUTABLE"), reason="native Worker not configured")
 
 
-@pytest.mark.parametrize("legacy", [False, True])
-def test_restart_retains_questions_and_current_viewer_without_warm_binding_cache(model, monkeypatch, legacy):
+@pytest.fixture
+def material_rule_model(model):
     service, identity, _, _ = model
+    install_material_corner_rule(service)
+    return service, identity
+
+
+@pytest.mark.parametrize("legacy", [False, True])
+def test_restart_retains_questions_and_current_viewer_without_warm_binding_cache(material_rule_model, monkeypatch, legacy):
+    service, identity = material_rule_model
     service.analysis("confirm_discovery", project_id=identity)
     expected = service.review_state(identity)
     assert expected["open_clarification_count"] > 0
@@ -46,16 +54,22 @@ def test_restart_retains_questions_and_current_viewer_without_warm_binding_cache
         fresh.close()
 
 
-def test_first_plan_after_restart_preserves_ready_fragment_continuation(model, monkeypatch):
+def test_first_plan_after_restart_preserves_ready_fragment_continuation(material_rule_model, monkeypatch):
     from tools import dfm_tool
-    service, identity, _, _ = model
-    service.analysis("confirm_discovery", project_id=identity)
+    service, identity = material_rule_model
+    context = service.analysis("review_context", project_id=identity)
+    scopes = [{"forming_scope_id": s["forming_scope_id"], "draw_direction": [1, 0, 0], "mechanism_kind": "slider"}
+              for s in context["forming_scopes"] if s["mode"] == "local" and s["status"] == "candidate"]
+    service.analysis("revise_forming_scopes", project_id=identity, forming_scopes=scopes)
+    context = service.analysis("review_context", project_id=identity)
+    groups = [g["review_group_id"] for g in context["review_groups"] if g["status"] == "pending_review"
+              and g["kind"] in {"ordinary_structure", "surface_attribute"}]
+    service.analysis("confirm_discovery", project_id=identity, review_group_ids=groups)
     fresh = DFMService(config=service.config, workspace=service.workspace, reconcile_jobs=False)
     monkeypatch.setattr(dfm_tool, "get_dfm_service", lambda: fresh)
     try:
         result = json.loads(dfm_tool._call("analysis", {"action": "plan", "project_id": identity}))
-        # This fixture's rules permit a ready thickness fragment alongside
-        # unresolved questions; pending inputs must not suppress ready work.
+        # Draft is ready while the material-dependent corner check awaits input.
         assert result["plan"]["status"] == "ready"
         assert result["plan"]["plan_fragment_count"] > 0
         assert result["next_call"] == {"tool": "dfm_analysis", "arguments": {
@@ -67,9 +81,9 @@ def test_first_plan_after_restart_preserves_ready_fragment_continuation(model, m
         fresh.close()
 
 
-def test_confirmation_reply_and_agent_query_share_current_state(model, monkeypatch):
+def test_confirmation_reply_and_agent_query_share_current_state(material_rule_model, monkeypatch):
     from tools import dfm_tool
-    service, identity, _, _ = model
+    service, identity = material_rule_model
     monkeypatch.setattr("tools.dfm.service.get_dfm_service", lambda: service)
     monkeypatch.setattr(dfm_tool, "get_dfm_service", lambda: service)
     raw = clarify_tool("", dfm_project_id=identity, dfm_discovery_review=True,

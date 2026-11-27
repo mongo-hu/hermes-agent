@@ -98,7 +98,10 @@ def compile_occt_injection_plan(
             "The configured OCCT Worker is unavailable; v2 planning cannot continue.",
         )
     supported = geometry_binding_index(capability)
-    adapter.ontology_store.configure_geometric_bindings(supported)
+    adapter.ontology_store.configure_geometric_bindings(
+        supported,
+        schema_bundle_version=capability.get("schema_bundle_version"),
+    )
     base = adapter.compile(
         context,
         raw_parameters,

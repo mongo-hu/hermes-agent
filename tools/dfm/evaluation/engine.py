@@ -341,22 +341,54 @@ class EvaluationEngine:
                 for result in geometric_operand_matches(measurements, plan, binding, operand):
                     if result.measurement_instance_id == instance_id and instance_id is not None:
                         matches[result.result_id] = result
-        reasons = {str((row.quality or {}).get("appearance_classification_reason") or "appearance_class_missing")
-                   for row in matches.values() if (row.quality or {}).get("appearance_class") not in ("appearance", "non_appearance")}
-        classes = {(row.quality or {}).get("appearance_class") for row in matches.values()
-                   if (row.quality or {}).get("appearance_class") in ("appearance", "non_appearance")}
+        # Business policy: whenever an instance involves both appearance and
+        # non-appearance faces, judge it by the appearance rule; use the
+        # non-appearance rule only when all involved faces are non-appearance.
+        reasons: set[str] = set()
+        classes: set[str] = set()
+        mixed_reasons: set[str] = set()
+        for row in matches.values():
+            quality = row.quality or {}
+            raw_class = quality.get("appearance_class")
+            raw_reason = quality.get("appearance_classification_reason")
+            threshold_class = quality.get("threshold_class")
+            if raw_class == "appearance":
+                classes.add("appearance")
+            elif raw_class == "non_appearance":
+                if threshold_class == "appearance":
+                    classes.add("appearance")
+                    mixed_reasons.add("mixed_backing_appearance")
+                else:
+                    classes.add("non_appearance")
+            elif raw_reason == "mixed_support_classes":
+                classes.add("appearance")
+                mixed_reasons.add("mixed_support_classes")
+            else:
+                reasons.add(str(raw_reason or "appearance_class_missing"))
         if not matches:
             reasons.add("measurement_support_missing")
-        elif len(classes) > 1:
-            reasons.add("conflicting_instance_appearance")
+        resolved_class = None
+        if not reasons:
+            if "appearance" in classes:
+                resolved_class = "appearance"
+                if "non_appearance" in classes:
+                    mixed_reasons.add("mixed_instance_appearance")
+            elif "non_appearance" in classes:
+                resolved_class = "non_appearance"
+            else:
+                reasons.add("appearance_class_missing")
         empty = bool(matches) and not reasons and all(row.status == "not_applicable"
             and row.reason == "measurement_not_applicable: appearance_scope_empty" for row in matches.values())
-        return {
+        selection = {
             "outcome": "indeterminate" if reasons else "not_applicable" if empty else "selected",
-            "appearance_class": next(iter(classes)) if not reasons else None,
+            "appearance_class": resolved_class if not reasons else None,
             "reason_codes": ["appearance_scope_empty"] if empty else sorted(reasons), "measurement_ids": sorted(matches),
             "candidate_rule_ids": sorted(binding.rule_id for binding in candidates),
         }
+        if mixed_reasons and not reasons:
+            selection["policy"] = "mixed_prefers_appearance"
+            selection["source_reason_codes"] = sorted(mixed_reasons)
+        return selection
 
     def _appearance_selection_evaluation(self, binding, parameter, selection, instance_id):
         rule_hash = self._rule_hash(binding=binding, rule_version=parameter.version,

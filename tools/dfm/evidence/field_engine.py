@@ -3,10 +3,10 @@
 from __future__ import annotations
 
 from datetime import datetime, timezone
+from functools import partial
 import hashlib
 import json
 import math
-import operator
 from pathlib import Path
 from typing import Any, Callable
 
@@ -15,8 +15,11 @@ from ..contracts import (
     EvidenceRecord,
     GeometricEvidenceRecord,
     GeometryRef,
+    _RULE_OPERATORS,
+    _expression_operand_aliases,
 )
 from ..errors import DFMError
+from ..evaluation import EvaluationEngine
 from ..runtime.result_documents import SMALL_RESULT_KINDS, read_result_document
 from ..geometry.snapshot_hash import render_mesh_content_sha256, topology_content_sha256
 from .planner import (
@@ -32,25 +35,22 @@ from .planner import (
 EVIDENCE_SCHEMA_VERSION = 3
 
 
-def _between(value: Any, expected: Any) -> bool:
-    if isinstance(expected, dict):
-        lower, upper = expected.get("lower"), expected.get("upper")
-    elif isinstance(expected, (list, tuple)) and len(expected) == 2:
-        lower, upper = expected
-    else:
-        return False
-    return bool(lower <= value <= upper)
-
-
-_OPERATORS: dict[str, Callable[[Any, Any], bool]] = {
-    ">=": operator.ge,
-    "<=": operator.le,
-    ">": operator.gt,
-    "<": operator.lt,
-    "==": operator.eq,
-    "!=": operator.ne,
-    "between": _between,
-}
+def _evidence_inputs(evaluation: dict[str, Any]) -> tuple[list[str], bool]:
+    """Select the evaluated operands and whether their values can locate failed samples."""
+    ids = evaluation.get("measurement_ids", [])
+    expression = evaluation.get("expression")
+    if expression is None:
+        return ids, True
+    operands = evaluation.get("operand_values") or {}
+    aliases = _expression_operand_aliases(expression, binding_id=evaluation["evaluation_id"])
+    if all("measurement_ids" in operands.get(alias, {}) for alias in aliases):
+        used = {key for alias in aliases for key in operands[alias]["measurement_ids"]}
+        ids = [key for key in ids if key in used]
+    direct = operands.get(expression.get("operand"))
+    compare_samples = direct is not None and direct.get("aggregation", "identity") in {
+        "identity", "minimum", "maximum",
+    }
+    return ids, compare_samples
 
 
 def _utc_now() -> str:
@@ -60,7 +60,7 @@ def _utc_now() -> str:
 class FieldEvidenceEngine:
     """Render precise evidence from any backend's objective scalar fields."""
 
-    version = "hermes-field-evidence-v8"
+    version = "hermes-field-evidence-v9"
 
     def materialize(
         self,
@@ -142,27 +142,25 @@ class FieldEvidenceEngine:
         for evaluation in evaluations_payload.get("evaluations", []):
             if not isinstance(evaluation, dict) or evaluation.get("outcome") != "fail":
                 continue
-            expression = evaluation.get("expression")
-            direct_expression = expression is None or (
-                isinstance(expression, dict)
-                and set(expression) == {"operand"}
-                and isinstance(expression.get("operand"), str)
-                and expression["operand"] in (evaluation.get("operand_values") or {})
-            )
-            comparison = _OPERATORS.get(str(evaluation.get("operator") or ""))
-            if comparison is None:
+            operator_name = evaluation.get("operator")
+            if operator_name not in _RULE_OPERATORS:
                 raise DFMError(
                     "evidence_rule_invalid",
                     "Evidence geometry cannot apply the evaluation operator.",
                 )
-            linked = [
-                measurements[item]
-                for item in evaluation.get("measurement_ids", [])
-                if item in measurements
-            ]
+            comparison = partial(EvaluationEngine._compare, operator_name, binding_id=evaluation["evaluation_id"])
+            measurement_ids, compare_samples = _evidence_inputs(evaluation)
             composite_fields: list[tuple[dict[str, Any], str, dict[str, Any]]] = []
-            for measurement in linked:
-                for field_ref in measurement.get("field_refs", []):
+            failed_fields: dict[str, tuple[dict[str, Any], list[dict[str, Any]]]] = {}
+            unlocated: set[str] = set()
+            for measurement_id in measurement_ids:
+                measurement = measurements.get(measurement_id)
+                if measurement is None or not measurement.get("field_refs"):
+                    continue
+                failed_value = compare_samples and not comparison(measurement["value"], evaluation["expected"])
+                if failed_value:
+                    unlocated.add(measurement_id)
+                for field_ref in measurement["field_refs"]:
                     field_artifact = artifact_by_id.get(str(field_ref))
                     if field_artifact is None or field_artifact.kind != "scalar_field":
                         raise DFMError(
@@ -181,24 +179,25 @@ class FieldEvidenceEngine:
                         payload_cache,
                         validation_cache,
                     )
-                    scene = _read_json(
-                        project_dir,
-                        artifact_by_id[str(field.get("scene_ref") or "")],
-                        payload_cache,
-                    )
-                    if direct_expression:
-                        patches.extend(
-                            self._failed_patches(
-                                evaluation,
-                                measurement,
-                                field_ref=str(field_ref),
-                                field=field,
-                                scene=scene,
-                                comparison=comparison,
-                            )
-                        )
-                    else:
+                    if not compare_samples:
                         composite_fields.append((measurement, str(field_ref), field))
+                    elif failed_value:
+                        failed_fields.setdefault(str(field_ref), (field, []))[1].append(measurement)
+            for field_ref, (field, owners) in failed_fields.items():
+                field_patches = self._failed_patches(
+                    evaluation, owners, field_ref=field_ref, field=field,
+                    scene=_read_json(project_dir, artifact_by_id[field["scene_ref"]], payload_cache),
+                    comparison=comparison,
+                )
+                if field_patches:
+                    patches.extend(field_patches)
+                    unlocated.difference_update(item["measurement_id"] for item in owners)
+            if unlocated:
+                raise DFMError(
+                    "evidence_field_inconsistent",
+                    "Failing measurements have no failing sample in their linked scalar fields.",
+                    {"evaluation_id": evaluation["evaluation_id"], "measurement_ids": sorted(unlocated)},
+                )
             if composite_fields:
                 patches.extend(self._composite_patches(evaluation, composite_fields))
 
@@ -637,7 +636,7 @@ class FieldEvidenceEngine:
     @staticmethod
     def _failed_patches(
         evaluation: dict[str, Any],
-        measurement: dict[str, Any],
+        measurements: list[dict[str, Any]],
         *,
         field_ref: str,
         field: dict[str, Any],
@@ -656,11 +655,7 @@ class FieldEvidenceEngine:
             if not comparison(sample.get("value"), expected)
         }
         if not failed_samples:
-            raise DFMError(
-                "evidence_field_inconsistent",
-                "A failed aggregate measurement has no failing scalar-field sample.",
-                {"evaluation_id": evaluation.get("evaluation_id")},
-            )
+            return []
         failed_cells = [
             item
             for item in field.get("cells", [])
@@ -684,6 +679,9 @@ class FieldEvidenceEngine:
         for sample_id in sorted(failed_samples - grouped_samples):
             group_specs.append(([], [sample_id]))
 
+        measurement_ids = sorted({item["measurement_id"] for item in measurements})
+        feature_refs = sorted({str(ref) for item in measurements for ref in item.get("feature_refs", [])})
+        region_refs = sorted({str(ref) for item in measurements for ref in item.get("region_refs", [])})
         results = []
         for index, (cells, sample_ids) in enumerate(group_specs, start=1):
             points = [samples[item]["point"] for item in sample_ids]
@@ -711,7 +709,7 @@ class FieldEvidenceEngine:
                 "patch_id": f"patch_{stable}",
                 "evaluation_id": str(evaluation.get("evaluation_id") or ""),
                 "coverage_mode": "failed_samples",
-                "measurement_ids": [str(measurement.get("measurement_id") or "")],
+                "measurement_ids": measurement_ids,
                 "field_ref": field_ref,
                 "scene_ref": str(field.get("scene_ref") or ""),
                 "topology_map_ref": str(field.get("topology_map_ref") or ""),
@@ -720,12 +718,8 @@ class FieldEvidenceEngine:
                     field.get("render_mesh_snapshot_ref") or ""
                 ),
                 "geometry_refs": geometry_refs,
-                "region_refs": sorted(
-                    str(item) for item in measurement.get("region_refs", [])
-                ),
-                "feature_refs": sorted(
-                    str(item) for item in measurement.get("feature_refs", [])
-                ),
+                "region_refs": region_refs,
+                "feature_refs": feature_refs,
                 "sample_ids": sample_ids,
                 "sample_refs": [f"{field_ref}:{sample_id}" for sample_id in sample_ids],
                 "cell_ids": sorted(str(item.get("cell_id")) for item in cells),
@@ -748,7 +742,7 @@ class FieldEvidenceEngine:
         evaluation: dict[str, Any],
         fields: list[tuple[dict[str, Any], str, dict[str, Any]]],
     ) -> list[dict[str, Any]]:
-        """Locate a failed composite result without thresholding its raw operands."""
+        """Locate the contributing regions of a failed expression or aggregate."""
         grouped: dict[
             tuple[str, str, str, str],
             list[tuple[dict[str, Any], str, dict[str, Any]]],
@@ -774,9 +768,8 @@ class FieldEvidenceEngine:
             feature_refs: set[str] = set()
             sample_ids: list[str] = []
             cell_ids: list[str] = []
-            field_refs: list[str] = []
+            field_refs: set[str] = set()
             for measurement, field_ref, field in operands:
-                field_refs.append(field_ref)
                 measurement_ids.add(str(measurement.get("measurement_id") or ""))
                 region_refs.update(
                     str(item) for item in measurement.get("region_refs", [])
@@ -789,6 +782,9 @@ class FieldEvidenceEngine:
                     for item in measurement.get("geometry_refs", [])
                     if isinstance(item, dict)
                 )
+                if field_ref in field_refs:
+                    continue
+                field_refs.add(field_ref)
                 for sample in field.get("samples", []):
                     if not isinstance(sample, dict):
                         continue

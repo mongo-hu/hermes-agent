@@ -1,5 +1,7 @@
 import json
 
+import pytest
+
 from tools.dfm.contracts import ArtifactRecord, EffectiveRule, PlanRecord
 from tools.dfm.reporting import result_assembler
 
@@ -306,15 +308,18 @@ def test_sampling_coverage_does_not_downgrade_report(tmp_path):
     assert report["issues"] == []
 
 
-def test_ready_physical_scan_cannot_hide_pending_forming_assignment(tmp_path):
+@pytest.mark.parametrize("deferred", [False, True], ids=["pending-assignment", "deferred-scan"])
+def test_model_scan_reports_unresolved_forming_assignment(tmp_path, deferred):
     output = tmp_path / "runs" / "scan-run" / "artifacts"
     output.mkdir(parents=True)
     pending = {"forming_scope_id": "MAIN", "assignment": {
         "status": "pending_review", "pending_geometry_refs": [{"kind": "face", "index": 7}]}}
+    scan = {"fields": [{"field": "draft", "status": "ready"}], "forming_assignments": [pending]}
+    if deferred:
+        scan = {"status": "deferred", "reason": "missing_context", "detail": "Confirm the forming plan."}
+        pending = {"assignment": {"status": scan["reason"], "detail": scan["detail"]}}
     documents = {
-        "geometric_results": {"results": [], "model_scans": {"snapshot": {
-            "fields": [{"field": "draft", "status": "ready"}],
-            "forming_assignments": [pending]}}},
+        "geometric_results": {"results": [], "model_scans": {"snapshot": scan}},
         "evaluations": {"evaluations": []},
     }
     artifacts = []
@@ -329,4 +334,6 @@ def test_ready_physical_scan_cannot_hide_pending_forming_assignment(tmp_path):
     assert report["analysis_coverage"]["status"] == "partial"
     assert report["analysis_coverage"]["forming_assignment_gaps"] == [
         {"snapshot_id": "snapshot", **pending}]
+    if deferred:
+        assert report["analysis_coverage"]["topology_attribution"]["status"] == "not_proven"
     assert report["issues"] == []

@@ -695,7 +695,7 @@ def test_one_persistent_model_serves_discovery_and_direct_g_computation(tmp_path
             "forming_scopes.analyze",
             {
                 "snapshot_id": discovery.worker_snapshot_id,
-                "forming_scope_id": "MAIN_POS",
+                "forming_scope_id": "MAIN",
                 "mode": "main",
                 "draw_direction": proposed_direction,
                 "coordinate_system": "model",
@@ -710,7 +710,7 @@ def test_one_persistent_model_serves_discovery_and_direct_g_computation(tmp_path
         candidate = next(
             item
             for item in analyzed_scope["forming_scopes"]
-            if item["forming_scope_id"] == "MAIN_POS"
+            if item["forming_scope_id"] == "MAIN"
         )
         assert candidate["status"] == "candidate"
         for local_candidate in analyzed_scope["forming_scopes"]:
@@ -745,7 +745,7 @@ def test_one_persistent_model_serves_discovery_and_direct_g_computation(tmp_path
         confirmed = next(
             item
             for item in confirmed_scope["forming_scopes"]
-            if item["forming_scope_id"] == "MAIN_POS"
+            if item["forming_scope_id"] == "MAIN"
         )
         assert confirmed["status"] == "confirmed"
         opened = pool.acquire("project-v2").snapshots_by_input_sha256[input_sha256]
@@ -754,7 +754,7 @@ def test_one_persistent_model_serves_discovery_and_direct_g_computation(tmp_path
         )
         forming_context = {
             "feature_role": "body",
-            "forming_scope_id": "MAIN_POS",
+            "forming_scope_id": "MAIN",
             "draw_direction": confirmed["draw_direction"],
             "coordinate_system": "model",
             "direction_source": "user_confirmed",
@@ -764,14 +764,31 @@ def test_one_persistent_model_serves_discovery_and_direct_g_computation(tmp_path
             "snapshot_id": confirmed_scope["snapshot_id"],
             "items": [{"feature_id": wall.feature_id,
                        "geometric_ids": ["G_SCOPE_DRAFT_MIN"], "context": forming_context}],
-            "model_scan": True,
+            "model_scan": False,
         })
         pending_result = pool.wait_job("project-v2", str(pending_job["job_id"]))
         pending_draft = pending_result["results"][0]
         assert pending_draft["status"] == "missing_context"
         assert pending_draft["value"] is None
         assert pending_draft["quality"]["forming_assignment"]["pending_geometry_refs"]
-        assert pending_result["diagnostics"]["model_scan"]["forming_assignments"][0]["assignment"]["status"] == "pending_review"
+        # A deferred whole-model scan must not abort ready corner measurements.
+        capability = pool.acquire("project-v2").session.capability
+        pending_fragment = PlanFragmentRecord(
+            "pending-direction", confirmed_scope["snapshot_id"], "discovery.snapshot.v2",
+            geometry_capability_identity(capability), capability["dependency_fingerprint"], [], [],
+            [GeometricRequest(wall.feature_id, ["G_WALL_CORNER_ANGLE"], {})],
+        )
+        partial_plan = PlanRecord("partial", "step", ["occt_cpp"], "ready", "now",
+                                  process="injection", plan_fragments=[pending_fragment])
+        partial = OcctAnalyzer(EXECUTABLE, session_pool=pool).run(
+            AnalyzerContext("project-v2", project_dir, "step", [input_record], "partial", partial_plan),
+            CancellationToken(),
+        )
+        summary = next(a for a in partial if a.kind == "geometric_results")
+        partial_data = json.loads((project_dir / summary.relative_path).read_bytes())
+        assert all(r["status"] == "ok" for r in partial_data["results"])
+        assert partial_data["model_scans"][confirmed_scope["snapshot_id"]]["reason"] == "missing_context"
+        calls.clear()
         local_scopes = [{
             "forming_scope_id": row["forming_scope_id"], "kind": row["kind"], "mode": "local",
             "geometry_refs": row["geometry_refs"], "undercut_geometry_refs": row["undercut_geometry_refs"],
@@ -782,14 +799,14 @@ def test_one_persistent_model_serves_discovery_and_direct_g_computation(tmp_path
             "snapshot_id": confirmed_scope["snapshot_id"], "scopes": local_scopes})
         opened = pool.acquire("project-v2").snapshots_by_input_sha256[input_sha256]
         confirmed_scope = pool.update_snapshot("project-v2", input_sha256, opened, confirmed_scope)
-        request = GeometricRequest(wall.feature_id, ["G_WALL_THK_MIN"], {})
+        request = GeometricRequest(wall.feature_id, ["G_WALL_CORNER_ANGLE"], {})
         direction_request = GeometricRequest(
             wall.feature_id, ["G_SCOPE_DRAFT_MIN"], forming_context
         )
         shared_g_bindings = [
             GeometricRuleBinding(
                 binding_id=f"binding-shared-{suffix}",
-                geometric_id="G_WALL_THK_MIN",
+                geometric_id="G_WALL_CORNER_ANGLE",
                 rule_id=f"rule-shared-{suffix}",
                 operator=">=",
                 aggregation="identity",
@@ -815,8 +832,8 @@ def test_one_persistent_model_serves_discovery_and_direct_g_computation(tmp_path
             status="ready",
             created_at="2026-01-01T00:00:00Z",
             rules={
-                "rule-shared-a": EffectiveRule(-1.0, "mm", "ontology:test-a"),
-                "rule-shared-b": EffectiveRule(100.0, "mm", "ontology:test-b"),
+                "rule-shared-a": EffectiveRule(-1.0, "degree", "ontology:test-a"),
+                "rule-shared-b": EffectiveRule(100.0, "degree", "ontology:test-b"),
             },
             rule_bindings=shared_g_bindings,
             plan_fragments=[
@@ -848,27 +865,21 @@ def test_one_persistent_model_serves_discovery_and_direct_g_computation(tmp_path
         )
         assert payload["contract_version"] == "dfm.geometry/v2"
         assert len(calls) == 1
-        assert len(payload["results"]) == 3
-        assert (
-            sum(item["geometric_id"] == "G_WALL_THK_MIN" for item in payload["results"])
-            == 2
-        )
-        shared_results = [
-            row for row in payload["results"] if row["geometric_id"] == "G_WALL_THK_MIN"
-        ]
-        assert len({row["result_id"] for row in shared_results}) == 2
-        assert (
-            len({row["provenance"]["plan_fragment_ref"] for row in shared_results}) == 2
-        )
-        assert (
-            len({row["provenance"]["source_result_ref"] for row in shared_results}) == 1
-        )
+        shared_results = [row for row in payload["results"] if row["geometric_id"] == "G_WALL_CORNER_ANGLE"]
+        by_source = {}
+        for row in shared_results:
+            by_source.setdefault(row["provenance"]["source_result_ref"], []).append(row)
+        assert len(by_source) > 1
+        for pair in by_source.values():
+            assert len({row["result_id"] for row in pair}) == 2
+            assert {row["provenance"]["plan_fragment_ref"] for row in pair} == {"fragment-v2", "fragment-v2-shared"}
+        assert len(payload["results"]) == 2 * len(by_source) + 1
         result = next(
             item
             for item in payload["results"]
-            if item["geometric_id"] == "G_WALL_THK_MIN"
+            if item["geometric_id"] == "G_WALL_CORNER_ANGLE"
         )
-        assert result["geometric_id"] == "G_WALL_THK_MIN"
+        assert result["geometric_id"] == "G_WALL_CORNER_ANGLE"
         assert result["feature_id"] == wall.feature_id
         assert result["status"] == "ok", json.dumps(result, ensure_ascii=False)
         assert set(result) == {
@@ -918,7 +929,7 @@ def test_one_persistent_model_serves_discovery_and_direct_g_computation(tmp_path
         assert scalar_payload["snapshot_id"] == confirmed_scope["snapshot_id"]
         assert scalar_payload["feature_id"] == wall.feature_id
         assert scalar_payload["feature_refs"] == [wall.feature_id]
-        assert "G_WALL_THK_MIN" in scalar_payload["geometric_ids"]
+        assert "G_SCOPE_DRAFT_MIN" in scalar_payload["geometric_ids"]
         assert not {
             "operation_id",
             "calculator_id",
@@ -946,12 +957,12 @@ def test_one_persistent_model_serves_discovery_and_direct_g_computation(tmp_path
             ).read_text(encoding="utf-8")
         )["results"]
         assert len(calls) == 2
-        assert len(repeated_results) == 3
-        assert len({row["result_id"] for row in repeated_results}) == 3
+        assert len(repeated_results) == len(payload["results"])
+        assert {row["result_id"] for row in repeated_results} == {row["result_id"] for row in payload["results"]}
         assert all(
             row["quality"]["calculation_reused"]
             for row in repeated_results
-            if row["geometric_id"] == "G_WALL_THK_MIN"
+            if row["geometric_id"] == "G_WALL_CORNER_ANGLE"
         )
         assert (project_dir / delta.relative_path).read_bytes() == original_delta
         recovery_log = (
@@ -1046,7 +1057,7 @@ def test_one_persistent_model_serves_discovery_and_direct_g_computation(tmp_path
             for item in recovered_cache["features"]
         )
         assert any(
-            item["forming_scope_id"] == "MAIN_POS" and item["status"] == "confirmed"
+            item["forming_scope_id"] == "MAIN" and item["status"] == "confirmed"
             for item in recovered_cache["forming_scopes"]
         )
     finally:
@@ -1376,6 +1387,13 @@ def _assert_complete_service_flow(
             project_id=project_id,
         )
         _confirm_service_scopes(service, project_id, scope)
+        review = service.analysis("review_context", project_id=project_id)
+        appearance = {r["annotation_id"] for r in review["annotations"] if r["kind"] == "appearance"}
+        groups = [g["review_group_id"] for g in review["review_groups"] if g["kind"] == "surface_attribute"
+                  and g["status"] == "pending_review" and appearance.intersection(g["target_refs"])]
+        if groups:
+            service.analysis("confirm_discovery", project_id=project_id, review_group_ids=groups,
+                             expected_revision=review["revision"], expected_snapshot_id=review["snapshot_id"])
         planned = service.analysis("plan", project_id=project_id)
         plan = planned["plan"]
         assert plan["status"] == "ready"

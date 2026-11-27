@@ -306,6 +306,13 @@ def validate_catalog(payload: Mapping[str, Any], validate_source_policy) -> None
                 "identity",
             }:
                 invalid("Unsupported Operand aggregation.", check_id=subject)
+            measurement_context = qualifier.get("measurement_context")
+            if measurement_context is not None and (
+                not isinstance(measurement_context, Mapping)
+                or not measurement_context
+                or any(not isinstance(k, str) or not k.strip() for k in measurement_context)
+            ):
+                invalid("Operand measurement_context must be a non-empty object with non-empty string keys.", check_id=subject)
             operands[subject][alias] = concepts[target]
         elif relation["predicate"] == "APPLIES_TO_FEATURE":
             features[subject].add(target)

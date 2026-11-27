@@ -183,19 +183,77 @@ def test_schema5_appearance_rules_select_each_instance_and_ignore_whole_feature_
             for row in evaluated} == {"first": ("R_外观", "fail"), "second": ("R_非外观", "pass")}
 
 
-def test_schema5_missing_appearance_is_indeterminate_not_a_default_fact():
+@pytest.mark.parametrize("reason", ["measurement_support_missing", "unclassified_support_face"])
+def test_schema5_missing_appearance_is_indeterminate_not_a_default_fact(reason):
     store = LocalOntologyStore.from_package(appearance_payload())
     capability = wall_geometric_capability()
     capability["G_WALL_THK_MIN"]["requires_annotations"] = ["appearance"]
     store.configure_geometric_bindings(capability)
     pinned = plan(store.compile("injection", {"material": "ABS"}, operations()))
-    row = replace(measurement(1.5), quality={"measurement_instance_id": "mixed", "appearance_classification_reason": "mixed_support_classes"})
+    row = replace(measurement(1.5), quality={"measurement_instance_id": "missing", "appearance_classification_reason": reason})
     evaluated, provenance = EvaluationEngine().evaluate([row], pinned)
     assert len(evaluated) == 1
     assert evaluated[0].outcome == "indeterminate"
     assert evaluated[0].criterion_results == []
-    assert evaluated[0].rule_selection_result["reason_codes"] == ["mixed_support_classes"]
+    assert evaluated[0].rule_selection_result["reason_codes"] == [reason]
     assert provenance[evaluated[0].evaluation_id]["acceptance_skipped"]
+
+
+@pytest.mark.parametrize(
+    "quality_extra,expected_rule,expected_outcome,expected_class,expected_policy,expected_sources",
+    [
+        (
+            {"appearance_classification_reason": "mixed_support_classes", "threshold_class": "appearance"},
+            "R_外观",
+            "fail",
+            "appearance",
+            "mixed_prefers_appearance",
+            ["mixed_support_classes"],
+        ),
+        (
+            {"appearance_class": "non_appearance", "threshold_class": "appearance"},
+            "R_外观",
+            "fail",
+            "appearance",
+            "mixed_prefers_appearance",
+            ["mixed_backing_appearance"],
+        ),
+        (
+            {"appearance_class": "appearance", "threshold_class": "appearance"},
+            "R_外观",
+            "fail",
+            "appearance",
+            None,
+            None,
+        ),
+        (
+            {"appearance_class": "non_appearance", "threshold_class": "non_appearance"},
+            "R_非外观",
+            "pass",
+            "non_appearance",
+            None,
+            None,
+        ),
+    ],
+)
+def test_schema5_mixed_appearance_prefers_appearance_rule_and_only_pure_non_appearance_uses_non_appearance_rule(
+    quality_extra, expected_rule, expected_outcome, expected_class, expected_policy, expected_sources
+):
+    store = LocalOntologyStore.from_package(appearance_payload())
+    capability = wall_geometric_capability()
+    capability["G_WALL_THK_MIN"]["requires_annotations"] = ["appearance"]
+    store.configure_geometric_bindings(capability)
+    pinned = plan(store.compile("injection", {"material": "ABS"}, operations()))
+    row = replace(measurement(1.5), quality={"measurement_instance_id": "inst", **quality_extra})
+    evaluated, provenance = EvaluationEngine().evaluate([row], pinned)
+    assert len(evaluated) == 1
+    assert evaluated[0].rule_id == expected_rule
+    assert evaluated[0].outcome == expected_outcome
+    assert evaluated[0].rule_selection_result["outcome"] == "selected"
+    assert evaluated[0].rule_selection_result["appearance_class"] == expected_class
+    assert evaluated[0].rule_selection_result.get("policy") == expected_policy
+    assert evaluated[0].rule_selection_result.get("source_reason_codes") == expected_sources
+    assert provenance[evaluated[0].evaluation_id]["rule_selection_result"] == evaluated[0].rule_selection_result
 
 
 @pytest.mark.parametrize("reason,outcome", [
@@ -1226,3 +1284,76 @@ def test_generic_g_keeps_published_feature_kinds_and_defaults_to_body():
     assert selector["feature_role"] == "body"
     spec = store.geometric_scope_specs("injection")[0]
     assert spec["feature_kind"] == "*" and spec["feature_kinds"] == ["hollow_boss"]
+
+
+def test_schema5_operand_minimum_bundle_version_and_measurement_context():
+    value = gated_payload()
+    for concept in value["concepts"]:
+        if concept["concept_id"] == "G_WALL_THK_MIN":
+            concept["concept_id"] = "G_HOLLOW_BOSS_FILLET_BOTTOM_R"
+        elif concept["concept_type"] == "feature_type":
+            concept["properties_json"]["feature_kind"] = "hollow_boss"
+    for relation in value["relations"]:
+        if relation["predicate"] == "USES_OPERAND":
+            relation["object_id"] = "G_HOLLOW_BOSS_FILLET_BOTTOM_R"
+            relation["qualifiers_json"]["minimum_schema_bundle_version"] = "2.13.0"
+            relation["qualifiers_json"]["measurement_context"] = {"fillet_location": "hole_bottom"}
+    store = LocalOntologyStore.from_package(rehash(value))
+
+    base_cap = deepcopy(wall_geometric_capability("hollow_boss")["G_WALL_THK_MIN"])
+    base_cap["context_schema"] = {"type": "object", "additionalProperties": False}
+    dedicated_cap = deepcopy(base_cap)
+
+    # 1. Older Worker schema bundle version is rejected fail-closed.
+    store.configure_geometric_bindings(
+        {
+            "G_HOLLOW_BOSS_FILLET_BOTTOM_R": base_cap,
+            "G_HOLLOW_BOSS_HOLE_BOTTOM_FILLET_R": dedicated_cap,
+        },
+        schema_bundle_version="2.11.0",
+    )
+    skipped = store.compile("injection", {"material": "ABS"}, operations())
+    assert not skipped.rule_bindings
+    assert skipped.skipped_checks[0].reason == "schema_bundle_version_unsupported"
+    assert store.geometric_scope_specs("injection") == ()
+
+    # 2. Worker 3.4.2 (2.13.0) without context key bridges to dedicated Worker G ID.
+    store.configure_geometric_bindings(
+        {
+            "G_HOLLOW_BOSS_FILLET_BOTTOM_R": base_cap,
+            "G_HOLLOW_BOSS_HOLE_BOTTOM_FILLET_R": dedicated_cap,
+        },
+        schema_bundle_version="2.13.0",
+    )
+    bridged = store.compile("injection", {"material": "ABS"}, operations())
+    assert len(bridged.rule_bindings) == 1
+    assert bridged.rule_bindings[0].geometric_id == "G_HOLLOW_BOSS_HOLE_BOTTOM_FILLET_R"
+    assert store.geometric_scope_specs("injection")[0]["geometric_id"] == "G_HOLLOW_BOSS_HOLE_BOTTOM_FILLET_R"
+
+    # 3. Worker whose context_schema explicitly accepts fillet_location keeps published G ID + context.
+    context_cap = deepcopy(base_cap)
+    context_cap["context_schema"] = {
+        "type": "object",
+        "additionalProperties": False,
+        "properties": {"fillet_location": {"type": "string", "enum": ["hole_bottom"]}},
+    }
+    store.configure_geometric_bindings(
+        {"G_HOLLOW_BOSS_FILLET_BOTTOM_R": context_cap},
+        schema_bundle_version="2.13.0",
+    )
+    direct = store.compile("injection", {"material": "ABS"}, operations())
+    assert len(direct.rule_bindings) == 1
+    assert direct.rule_bindings[0].geometric_id == "G_HOLLOW_BOSS_FILLET_BOTTOM_R"
+    selector = next(iter(direct.binding_selectors.values()))["actual"]
+    assert selector["measurement_context"] == {"fillet_location": "hole_bottom"}
+    assert store.geometric_scope_specs("injection")[0]["measurement_context"] == {"fillet_location": "hole_bottom"}
+
+    # 4. Neither context_schema support nor dedicated fallback fails closed.
+    store.configure_geometric_bindings(
+        {"G_HOLLOW_BOSS_FILLET_BOTTOM_R": base_cap},
+        schema_bundle_version="2.13.0",
+    )
+    unsupported = store.compile("injection", {"material": "ABS"}, operations())
+    assert not unsupported.rule_bindings
+    assert unsupported.skipped_checks[0].reason == "measurement_context_unsupported"
+

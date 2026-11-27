@@ -310,7 +310,8 @@ class DFMService:
         ):
             self.occt_geometry_capability = capability
             self.ontology_store.configure_geometric_bindings(
-                geometry_binding_index(capability)
+                geometry_binding_index(capability),
+                schema_bundle_version=capability.get("schema_bundle_version"),
             )
         return capability
 
@@ -1677,7 +1678,7 @@ class DFMService:
         }
 
     def _revise_annotations(self, project_id, annotations, retire_ids, expected_revision, expected_snapshot_id=None,
-                           pending_removal_group=None):
+                           pending_removal_group=None, *, resume_workflow=True):
         manifest = self._store(project_id).load()
         review_identity = self._review_edit_identity(manifest, expected_snapshot_id)
         snapshot = self._latest_discovery_snapshot(manifest)
@@ -1709,7 +1710,7 @@ class DFMService:
             raise ReviewSaveError.from_error(exc, edit.edit_id) from exc
         self._adopt_committed_geometry(project_id, input_record.sha256)
         response = self._review_context(project_id)
-        if self._has_annotation_consumers(self._store(project_id).load(), changed_kinds):
+        if resume_workflow and self._has_annotation_consumers(self._store(project_id).load(), changed_kinds):
             return self._after_workflow_update(project_id, response)
         return response
 
@@ -2425,6 +2426,24 @@ class DFMService:
                     result["snapshot"]["snapshot_id"] if review_identity else None)
             context = self._review_context(project_id)
             return {**context, "status": "forming_scopes_confirmed", "next_action": "plan"}
+        appearance = [row for row in snapshot.annotations
+                      if row.get("kind") == "appearance" and row.get("status", "active") == "active"]
+        capability = self.occt_geometry_capability or {}
+        if (capability.get("schema_bundle_version") == "2.13.0"
+            and any(row.get("source") == "recognizer" for row in appearance)):
+            # Both classes form one model-wide partition. Commit the original IDs
+            # together once each displayed group has been accepted by the user.
+            accepted_ids = {target for group in current_groups.values()
+                            if group.kind == "surface_attribute" and (
+                                group.status == "confirmed" or group.review_group_id in requested_group_ids)
+                            for target in group.target_refs}
+            if all(row["annotation_id"] in accepted_ids for row in appearance):
+                result = self._revise_annotations(
+                    project_id, [{"annotation_id": row["annotation_id"]} for row in appearance], [],
+                    revision, expected_snapshot_id, resume_workflow=False,
+                )
+                return self._confirm_discovery(project_id, result["revision"], sorted(requested_group_ids),
+                                               result["snapshot_id"] if review_identity else None)
         confirmed_at = _utc_now()
         confirmed_targets = {
             target
@@ -3496,7 +3515,10 @@ class DFMService:
                 capability = self._ensure_occt_geometry_capability(manifest.project_id)
         if capability is None:
             return self.ontology_store
-        return self.ontology_store.with_geometric_bindings(geometry_binding_index(capability))
+        return self.ontology_store.with_geometric_bindings(
+            geometry_binding_index(capability),
+            schema_bundle_version=capability.get("schema_bundle_version"),
+        )
 
     def _applicable_analysis_check_ids(
         self, manifest: ProjectManifest, snapshot, *, ontology=None
@@ -3609,11 +3631,12 @@ class DFMService:
 
             def context_choices(geometric_id, feature, selector=None):
                 declaration = geometric_capabilities.get(geometric_id, {})
+                fixed = dict((selector or {}).get("measurement_context") or {})
                 required = set(
                     declaration.get("context_schema", {}).get("required", [])
                 )
-                if not required:
-                    return [{}]
+                if not (required - fixed.keys()):
+                    return [fixed]
                 supported_modes = set(declaration.get("direction_modes", []))
                 feature_refs = geometry_keys(feature)
                 matching = []
@@ -3628,6 +3651,7 @@ class DFMService:
                         continue
                     if scope.status == "confirmed":
                         matching.append({
+                            **fixed,
                             "forming_scope_id": scope.forming_scope_id,
                             "draw_direction": list(scope.draw_direction),
                             "coordinate_system": "model",
@@ -3635,6 +3659,7 @@ class DFMService:
                         })
                     else:
                         matching.append({
+                            **fixed,
                             "forming_scope_id": scope.forming_scope_id,
                         })
                 # Empty context is a deliberate waiting-input identity.  It is
@@ -5334,9 +5359,8 @@ class DFMService:
                 "details": item.details,
             } for item in process_plan.skipped_checks] if process_plan else []
             if geometric_plan:
-                capability_index = geometry_binding_index(
-                    self.occt_geometry_capability or {}
-                )
+                geometry_capability = self.occt_geometry_capability or {}
+                capability_index = geometry_binding_index(geometry_capability)
                 requests_by_group: dict[
                     tuple[str, str, str, str, str], dict[tuple[str, str], set[str]]
                 ] = {}
@@ -5385,10 +5409,14 @@ class DFMService:
                         required_groups = [item for item in active_groups
                                            if item.kind == "ordinary_structure" and feature.feature_id in item.target_refs]
                         annotation_kinds = set(declaration.get("requires_annotations", []))
+                        whole_appearance = (
+                            "appearance" in annotation_kinds
+                            and geometry_capability.get("schema_bundle_version") == "2.13.0"
+                        )
                         own_faces = {(ref.get("kind"), ref.get("index")) for ref in feature.properties.get("geometry_refs", [])}
                         annotation_ids = {row["annotation_id"] for row in discovery_snapshot.annotations
                                           if row.get("status", "active") != "stale" and row.get("kind") in annotation_kinds
-                                          and (not own_faces or any((ref.get("kind"), ref.get("index")) in own_faces
+                                          and (whole_appearance or not own_faces or any((ref.get("kind"), ref.get("index")) in own_faces
                                                for ref in row.get("geometry_refs", [])))}
                         required_groups.extend(item for item in active_groups
                                                if item.kind == "surface_attribute" and annotation_ids.intersection(item.target_refs))
@@ -5398,20 +5426,25 @@ class DFMService:
                                           else {"product_forming"} if scope_id else set())
                         required_groups.extend(item for item in active_groups
                                                if item.kind in required_kinds and scope_id in item.target_refs)
+                        uses_model_directions = (not scope_id and not required_context and
+                            "forming_scope_id" in declaration.get("context_schema", {}).get("properties", {}))
+                        if uses_model_directions:
+                            required_kinds.add("product_forming")
+                            required_groups.extend(g for g in active_groups if g.kind == "product_forming")
                         local_ids: set[str] = set()
                         # Every main-direction draft depends on resolved local ownership.
-                        if "forming_scope_id" in required_context and any(
+                        if uses_model_directions or ("forming_scope_id" in required_context and any(
                             raw.get("forming_scope_id") == scope_id and raw.get("mode") == "main"
                             for raw in discovery_snapshot.forming_scopes
-                        ):
-                            own_faces = {(ref.get("kind"), ref.get("index")) for ref in feature.properties.get("geometry_refs", [])}
+                        )):
                             local_ids = {raw["forming_scope_id"] for raw in discovery_snapshot.forming_scopes
                                 if raw.get("mode") == "local" and raw.get("status") != "stale"
-                                and any((ref.get("kind"), ref.get("index")) in own_faces for ref in [
+                                and ((uses_model_directions and whole_appearance)
+                                     or any((ref.get("kind"), ref.get("index")) in own_faces for ref in [
                                     *raw.get("geometry_refs", []), *raw.get("undercut_geometry_refs", []),
                                     *(ref for candidate in raw.get("candidate_solutions", [])
                                       if raw.get("status") != "confirmed"
-                                      for ref in candidate.get("geometry_refs", []))])}
+                                      for ref in candidate.get("geometry_refs", []))]))}
                             required_groups.extend(group for group in active_groups
                                 if group.kind == "forming_scope" and local_ids.intersection(group.target_refs))
                         review_refs = {item.review_group_id for item in required_groups}
@@ -5427,6 +5460,8 @@ class DFMService:
                         missing_local_ids = local_ids - {target for group in required_groups
                                                          if group.kind == "forming_scope" for target in group.target_refs}
                         missing_kinds = required_kinds - {item.kind for item in required_groups}
+                        if whole_appearance and not annotation_ids:
+                            missing_kinds.add("surface_attribute")
                         if (not any(item.kind == "ordinary_structure" for item in required_groups)
                             or any(item.status != "confirmed" for item in required_groups)
                             or missing_kinds or missing_local_ids):

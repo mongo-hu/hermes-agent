@@ -244,6 +244,11 @@ def materialize_result_reports(
         for row in scan.get("forming_assignments", [])
         if row.get("assignment", {}).get("status") != "confirmed"
     ]
+    deferred_scans = {key: scan for key, scan in model_scans.items() if scan.get("status") == "deferred"}
+    forming_assignment_gaps.extend(
+        {"snapshot_id": key, "assignment": {"status": scan["reason"], "detail": scan["detail"]}}
+        for key, scan in deferred_scans.items()
+    )
     unassigned_face_indices = sorted({
         face_index
         for scan in model_scans.values()
@@ -314,7 +319,7 @@ def materialize_result_reports(
             "topology_attribution": {
                 "status": (
                     "complete"
-                    if model_scans and not unassigned_face_indices
+                    if model_scans and not deferred_scans and not unassigned_face_indices
                     else "partial"
                     if unassigned_face_indices
                     else "not_proven"

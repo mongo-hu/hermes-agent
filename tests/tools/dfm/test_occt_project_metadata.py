@@ -109,8 +109,12 @@ def test_step_import_is_strict_first_with_audited_fixshape_fallback():
     ).read_text(encoding="utf-8")
     session = (NATIVE / "src" / "application" / "session_service.cpp").read_text(encoding="utf-8")
     assert "reader.SetShapeProcessFlags(ShapeProcess::OperationsFlags{});" in reader
-    assert "model.strict_validation = validation_summary(model);" in reader
-    assert "return normalize_step_shape(std::move(model), parameters);" in reader
+    assert "if (!is_analyzable(model) && is_normalization_candidate(model))" in reader
+    assert (
+        reader.index("model.strict_validation = validation_summary(model);")
+        < reader.index("normalize_step_shape(std::move(model), parameters)")
+        < reader.index("initialize_topology_identity(model, sha256_file(path))")
+    )
     assert "BRepBuilderAPI_Copy(model.shape, true, false)" in normalizer
     assert 'model.shape_process_operations.push_back("FixShape")' in normalizer
     assert "model.post_shape_process_validation = validation_summary(model);" in normalizer
@@ -162,7 +166,7 @@ def test_licenses_and_upstream_provenance_are_pinned():
         "sharp_corners.py",
         "asiAlgo_AAG",
         "asiAlgo_RecognizeDrillHoles",
-        "asiAlgo_RecognizeBlends",
+        "Blend, chamfer and sharp-edge recognition use first-party OCCT implementations",
         "asiAlgo_RecognizeShafts",
         "asiAlgo_RecognizeCavities",
         "asiAlgo_RecognizeConvexHull",

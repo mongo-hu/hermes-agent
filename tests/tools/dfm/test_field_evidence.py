@@ -171,6 +171,96 @@ def test_failed_scalar_field_renders_precise_evidence_and_finding(tmp_path):
     assert finding.feature_refs == ["feature.screw_boss.003"]
 
 
+@pytest.mark.parametrize(("aggregation", "operator", "bad", "good"), [
+    ("minimum", ">=", 0.6, 2.0),
+    ("maximum", "<=", 2.4, 1.0),
+])
+def test_extremum_localizes_only_failing_measurements_and_samples(tmp_path, aggregation, operator, bad, good):
+    artifacts = _write_pipeline_inputs(tmp_path)
+    field_artifact = next(a for a in artifacts if a.kind == "scalar_field")
+    field_path = tmp_path / field_artifact.relative_path
+    field = json.loads(field_path.read_bytes())
+    threshold = 1.5
+    near_threshold = threshold + (bad - threshold) * 1e-13
+    for sample, value in zip(field["samples"], [bad, near_threshold, good]):
+        sample["value"] = value
+    field_path.write_text(json.dumps(field), encoding="utf-8")
+
+    passing = replace(field_artifact, artifact_id="passing-field", relative_path="passing-field.json")
+    field["field_id"] = passing.artifact_id
+    for sample in field["samples"]:
+        sample["value"] = good
+    (tmp_path / passing.relative_path).write_text(json.dumps(field), encoding="utf-8")
+    artifacts.append(passing)
+
+    path = tmp_path / "measurements.json"
+    data = json.loads(path.read_bytes())
+    failing = data["measurements"][0]
+    failing.update(value=bad, field_refs=[passing.artifact_id, field_artifact.artifact_id])
+    data["measurements"].extend([
+        {**failing, "measurement_id": "passing", "value": good, "field_refs": [passing.artifact_id]},
+        {**failing, "measurement_id": "shared-field-owner", "field_refs": [field_artifact.artifact_id]},
+        {**failing, "measurement_id": "other-operand"},
+    ])
+    path.write_text(json.dumps(data), encoding="utf-8")
+    path = tmp_path / "evaluations.json"
+    data = json.loads(path.read_bytes())
+    evaluation = data["evaluations"][0]
+    ids = ["passing", failing["measurement_id"], "shared-field-owner"]
+    evaluation.update(operator=operator, actual=bad, expected=threshold, measurement_ids=[*ids, "other-operand"])
+    evaluation["operand_values"]["actual"].update(value=bad, aggregation=aggregation, measurement_ids=ids)
+    evaluation["operand_values"]["other"] = {"value": bad, "aggregation": "identity", "measurement_ids": ["other-operand"]}
+    path.write_text(json.dumps(data), encoding="utf-8")
+
+    generated = FieldEvidenceEngine().materialize(tmp_path, "run_1", artifacts)
+    geometry = next(a for a in generated if a.kind == "evidence_geometry")
+    (patch,) = json.loads((tmp_path / geometry.relative_path).read_bytes())["failed_patches"]
+    assert set(patch["measurement_ids"]) == {failing["measurement_id"], "shared-field-owner"}
+    assert patch["sample_refs"] == [f"{field_artifact.artifact_id}:sample-1"]
+
+
+def test_failing_measurement_still_requires_a_witness_across_its_fields(tmp_path):
+    artifacts = _write_pipeline_inputs(tmp_path)
+    field = next(a for a in artifacts if a.kind == "scalar_field")
+    path = tmp_path / field.relative_path
+    data = json.loads(path.read_bytes())
+    for sample in data["samples"]:
+        sample["value"] = 2.0
+    path.write_text(json.dumps(data), encoding="utf-8")
+
+    with pytest.raises(DFMError) as error:
+        FieldEvidenceEngine().materialize(tmp_path, "run_1", artifacts)
+    assert error.value.code == "evidence_field_inconsistent"
+    assert error.value.details["measurement_ids"] == ["measurement_draft_fixed_half_min"]
+
+
+@pytest.mark.parametrize(("aggregation", "actual", "threshold"), [("sum", 2.4, 2.0), ("count", 2, 1)])
+def test_aggregate_of_contributing_values_does_not_threshold_raw_samples(tmp_path, aggregation, actual, threshold):
+    artifacts = _write_pipeline_inputs(tmp_path)
+    path = tmp_path / "measurements.json"
+    data = json.loads(path.read_bytes())
+    first = data["measurements"][0]
+    data["measurements"].append({**first, "measurement_id": "second"})
+    path.write_text(json.dumps(data), encoding="utf-8")
+    path = tmp_path / "evaluations.json"
+    data = json.loads(path.read_bytes())
+    evaluation = data["evaluations"][0]
+    ids = [first["measurement_id"], "second"]
+    evaluation.update(operator="<=", expected=threshold, actual=actual, measurement_ids=ids)
+    evaluation["operand_values"]["actual"].update(value=actual, aggregation=aggregation,
+                                                  unit=None if aggregation == "count" else "degree", measurement_ids=ids)
+    path.write_text(json.dumps(data), encoding="utf-8")
+
+    generated = FieldEvidenceEngine().materialize(tmp_path, "run_1", artifacts)
+    geometry = next(a for a in generated if a.kind == "evidence_geometry")
+    document = json.loads((tmp_path / geometry.relative_path).read_bytes())
+    (patch,) = document["failed_patches"]
+    assert patch["coverage_mode"] == "contributing_regions"
+    assert set(patch["measurement_ids"]) == set(ids)
+    assert len(patch["sample_refs"]) == len(set(patch["sample_refs"])) == 3
+    assert document["coverage_requirements"]["failed_sample_refs"] == []
+
+
 def test_evidence_is_allocated_per_failed_evaluation(tmp_path):
     artifacts = _write_pipeline_inputs(tmp_path)
     evaluations_path = tmp_path / "evaluations.json"
@@ -328,7 +418,7 @@ def test_disconnected_failed_samples_become_separate_required_patches():
 
     patches = FieldEvidenceEngine._failed_patches(
         {"evaluation_id": "evaluation-1", "operator": ">=", "expected": 1.0},
-        {"measurement_id": "measurement-1"},
+        [{"measurement_id": "measurement-1"}],
         field_ref="field-1",
         field=field,
         scene=scene,
