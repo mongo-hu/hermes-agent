@@ -3667,7 +3667,7 @@ class DFMService:
                 if "feature_role" in required:
                     for choice in matching:
                         choice["feature_role"] = (selector or {}).get("feature_role", "body")
-                return matching or [{}]
+                return matching or [fixed]
 
             def candidates(selector):
                 feature_kind = str(selector.get("feature_kind") or "")

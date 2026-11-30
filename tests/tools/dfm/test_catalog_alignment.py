@@ -1314,7 +1314,7 @@ def test_schema5_operand_minimum_bundle_version_and_measurement_context():
     )
     skipped = store.compile("injection", {"material": "ABS"}, operations())
     assert not skipped.rule_bindings
-    assert skipped.skipped_checks[0].reason == "schema_bundle_version_unsupported"
+    assert skipped.skipped_checks[0].reason == "geometric_semantics_unsupported"
     assert store.geometric_scope_specs("injection") == ()
 
     # 2. Worker 3.4.2 (2.13.0) without context key bridges to dedicated Worker G ID.
@@ -1355,5 +1355,5 @@ def test_schema5_operand_minimum_bundle_version_and_measurement_context():
     )
     unsupported = store.compile("injection", {"material": "ABS"}, operations())
     assert not unsupported.rule_bindings
-    assert unsupported.skipped_checks[0].reason == "measurement_context_unsupported"
+    assert unsupported.skipped_checks[0].reason == "geometric_context_unsupported"
 

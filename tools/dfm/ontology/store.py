@@ -134,22 +134,28 @@ def _resolve_operand_capability(
     schema_bundle_version: str | None = None,
 ) -> tuple[str | None, dict[str, Any], dict[str, Any] | None]:
     """Resolve runtime geometric_id & fixed measurement_context against Worker capabilities."""
-    required_bundle = qualifiers.get("minimum_schema_bundle_version")
-    if required_bundle and schema_bundle_version:
-        actual_tuple = _schema_bundle_tuple(schema_bundle_version)
-        required_tuple = _schema_bundle_tuple(str(required_bundle))
-        if actual_tuple is not None and required_tuple is not None and actual_tuple < required_tuple:
-            return None, {}, {
-                "reason": "schema_bundle_version_unsupported",
-                "geometric_id": published_geometric_id,
-                "minimum_schema_bundle_version": str(required_bundle),
-                "actual_schema_bundle_version": schema_bundle_version,
-            }
     raw_context = qualifiers.get("measurement_context")
     measurement_context = dict(raw_context) if isinstance(raw_context, Mapping) and raw_context else {}
     if geometric_bindings is None:
         return published_geometric_id, measurement_context, None
     capability = geometric_bindings.get(published_geometric_id)
+    required_bundle = qualifiers.get("minimum_schema_bundle_version")
+    if required_bundle is not None:
+        actual_bundle = (
+            schema_bundle_version
+            if schema_bundle_version is not None
+            else (capability or {}).get("schema_bundle_version", "")
+        )
+        actual_tuple = _schema_bundle_tuple(actual_bundle)
+        required_tuple = _schema_bundle_tuple(str(required_bundle))
+        if actual_tuple is None or required_tuple is None or actual_tuple < required_tuple:
+            return None, {}, {
+                "reason": "geometric_semantics_unsupported",
+                "geometric_id": published_geometric_id,
+                "operand_alias": qualifiers.get("alias"),
+                "minimum_schema_bundle_version": str(required_bundle),
+                "actual_schema_bundle_version": actual_bundle if isinstance(actual_bundle, str) else "",
+            }
     if not measurement_context:
         if capability is None:
             return None, {}, {
@@ -158,14 +164,11 @@ def _resolve_operand_capability(
             }
         return published_geometric_id, {}, None
     # 1. Prefer passing measurement_context directly if the Worker's context_schema accepts it.
-    if capability is not None:
-        ctx_schema = dict(capability.get("context_schema") or {})
-        props = ctx_schema.get("properties") if isinstance(ctx_schema.get("properties"), Mapping) else {}
-        additional_allowed = ctx_schema.get("additionalProperties", True) is not False
-        if all(key in props or additional_allowed for key in measurement_context):
-            probe_schema = {k: v for k, v in ctx_schema.items() if k != "required"}
-            if Draft202012Validator(probe_schema).is_valid(measurement_context):
-                return published_geometric_id, measurement_context, None
+    if capability is not None and LocalOntologyStore._supported_measurement_context(
+        measurement_context,
+        capability.get("context_schema", {}),
+    ):
+        return published_geometric_id, measurement_context, None
     # 2. Otherwise bridge known published measurement_context qualifiers to dedicated Worker G IDs.
     try:
         context_key = tuple(sorted((str(k), v) for k, v in measurement_context.items()))
@@ -180,8 +183,9 @@ def _resolve_operand_capability(
             "geometric_id": published_geometric_id,
         }
     return None, {}, {
-        "reason": "measurement_context_unsupported",
+        "reason": "geometric_context_unsupported",
         "geometric_id": published_geometric_id,
+        "operand_alias": qualifiers.get("alias"),
         "measurement_context": measurement_context,
     }
 
@@ -1366,6 +1370,16 @@ class LocalOntologyStore:
                         "A USES_OPERAND relation requires alias and aggregation.",
                         {"relation_id": relation["relation_id"]},
                     )
+                if "measurement_context" in qualifiers and not isinstance(qualifiers["measurement_context"], dict):
+                    cls._invalid(
+                        "A measurement context must be an object of declared Worker options.",
+                        {"relation_id": relation["relation_id"]},
+                    )
+                minimum_bundle = qualifiers.get("minimum_schema_bundle_version")
+                if minimum_bundle is not None and (not isinstance(minimum_bundle, str)
+                    or re.fullmatch(r"\d+\.\d+\.\d+", minimum_bundle) is None):
+                    cls._invalid("A minimum Worker schema bundle must be a numeric release version.",
+                                 {"relation_id": relation["relation_id"]})
                 if schema_version >= 2 and _LEGACY_OPERAND_SELECTOR_KEYS.intersection(
                     qualifiers
                 ):
@@ -2059,6 +2073,10 @@ class LocalOntologyStore:
                 )
                 if unsupported is not None or resolved_geometric_id is None:
                     return None, {"check_id": check_id, **unsupported}
+            else:
+                raw_ctx = qualifiers.get("measurement_context")
+                if isinstance(raw_ctx, Mapping) and raw_ctx:
+                    resolved_measurement_context = dict(raw_ctx)
             target = cls._resolve_operand_target(
                 connection,
                 check_id,
@@ -2074,6 +2092,7 @@ class LocalOntologyStore:
                     alias=alias,
                     geometric_id=geometric_id,
                     aggregation=str(qualifiers.get("aggregation") or "identity"),
+                    context=dict(resolved_measurement_context),
                 )
             else:
                 metric_id = target["metric_id"]
@@ -2149,6 +2168,7 @@ class LocalOntologyStore:
                 )
             binding = GeometricRuleBinding(
                 geometric_id=primary.geometric_id,
+                context=dict(primary.context),
                 **common,
             )
         else:
@@ -2165,6 +2185,23 @@ class LocalOntologyStore:
             )
         binding.validate()
         return binding, selectors
+
+    @staticmethod
+    def _supported_measurement_context(context, schema) -> bool:
+        """Only declared measurement options may be frozen by a publication.
+
+        Directions and scope ownership are always supplied from the user's
+        reviewed snapshot, never overridden by ontology authoring metadata.
+        """
+        reserved = {"forming_scope_id", "draw_direction", "coordinate_system", "direction_source", "feature_role"}
+        if not isinstance(context, dict) or reserved.intersection(context) or not isinstance(schema, Mapping):
+            return False
+        properties = schema.get("properties", {})
+        if not isinstance(properties, Mapping) or set(context) - set(properties):
+            return False
+        # Required runtime fields may be populated later from reviewed scopes.
+        option_schema = {**schema, "required": [], "additionalProperties": False}
+        return Draft202012Validator(option_schema).is_valid(context)
 
     @classmethod
     def _resolve_operand_target(
@@ -2208,7 +2245,7 @@ class LocalOntologyStore:
                     "alias": alias,
                     "geometric_id": geometric_id,
                     "feature_kinds": published_feature_kinds,
-                    "measurement_context": fixed_context,
+                    **({"measurement_context": fixed_context} if fixed_context else {}),
                 }
             feature_kind = str(capability_binding["feature_kind"])
             if feature_kind != "*" and feature_kind not in published_feature_kinds:
@@ -2233,7 +2270,7 @@ class LocalOntologyStore:
                     capability_binding["requires_complete_inventory"]
                 ),
                 "context_schema": dict(capability_binding["context_schema"]),
-                "measurement_context": fixed_context,
+                **({"measurement_context": fixed_context} if fixed_context else {}),
             }
         if "worker_geometric_id" in metric_properties:
             feature_rows = connection.execute(

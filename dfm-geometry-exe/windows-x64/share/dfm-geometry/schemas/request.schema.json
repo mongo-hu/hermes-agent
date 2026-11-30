@@ -796,6 +796,7 @@
       "type": "object",
       "additionalProperties": false,
       "properties": {
+        "fillet_location": {"type": "string", "enum": ["outer_root", "hole_bottom"]},
         "sample_spacing_mm": {"type": "number", "exclusiveMinimum": 0},
         "mesh_deflection_mm": {"type": "number", "exclusiveMinimum": 0},
         "convergence_tolerance_mm": {"type": "number", "exclusiveMinimum": 0},

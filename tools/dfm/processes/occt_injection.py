@@ -71,6 +71,7 @@ def geometry_binding_index(scope: Mapping[str, Any]) -> dict[str, dict[str, Any]
                 {"geometric_id": geometric_id},
             )
         result[geometric_id] = {
+            "schema_bundle_version": str(scope.get("schema_bundle_version") or ""),
             "feature_kind": feature_kind,
             "scope_modes": [str(value) for value in scope_modes],
             "direction_modes": [str(value) for value in direction_modes],
@@ -98,10 +99,7 @@ def compile_occt_injection_plan(
             "The configured OCCT Worker is unavailable; v2 planning cannot continue.",
         )
     supported = geometry_binding_index(capability)
-    adapter.ontology_store.configure_geometric_bindings(
-        supported,
-        schema_bundle_version=capability.get("schema_bundle_version"),
-    )
+    adapter.ontology_store.configure_geometric_bindings(supported)
     base = adapter.compile(
         context,
         raw_parameters,

@@ -440,8 +440,8 @@
                   "aggregation": {"type": "string", "minLength": 1},
                   "required": {"type": "boolean"},
                   "operand_text": {"type": "string", "minLength": 1},
-                  "minimum_schema_bundle_version": {"type": "string", "pattern": "^[0-9]+\\.[0-9]+\\.[0-9]+$"},
-                  "measurement_context": {"type": "object", "minProperties": 1}
+                  "measurement_context": {"type": "object"},
+                  "minimum_schema_bundle_version": {"type": "string", "pattern": "^[0-9]+\\.[0-9]+\\.[0-9]+$"}
                 }
               }
             }

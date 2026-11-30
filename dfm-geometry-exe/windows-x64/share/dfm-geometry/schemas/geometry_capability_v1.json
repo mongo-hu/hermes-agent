@@ -65,7 +65,7 @@
     "partial",
     "failed"
   ],
-  "dependency_fingerprint": "567aaada6f68da1a0318e715e9394f9c4ae01df98a87aab42900d92a309614e4",
+  "dependency_fingerprint": "175f9a5dcdcde36558adf2f754626b7a81d6bab6c3bd9d8b3a52338100242088",
   "engine_version": "occt-dfm-geometry-3.4.2",
   "feature_kinds": [
     "blend",
@@ -161,12 +161,7 @@
       "feature_kind": "hollow_boss",
       "geometric_id": "G_HOLLOW_BOSS_BOTTOM_REF_THK",
       "requires_complete_inventory": [],
-      "requires_relationships": [
-        {
-          "target_feature_kind": "main_wall",
-          "type": "adjacent_main_wall"
-        }
-      ],
+      "requires_relationships": [],
       "result_schema": {
         "type": "number"
       },
@@ -342,6 +337,15 @@
       "canonical_unit": "mm",
       "context_schema": {
         "additionalProperties": false,
+        "properties": {
+          "fillet_location": {
+            "enum": [
+              "outer_root",
+              "hole_bottom"
+            ],
+            "type": "string"
+          }
+        },
         "type": "object"
       },
       "dimension": "length",
@@ -382,12 +386,7 @@
       "feature_kind": "hollow_boss",
       "geometric_id": "G_HOLLOW_BOSS_FILLET_REF_THK",
       "requires_complete_inventory": [],
-      "requires_relationships": [
-        {
-          "target_feature_kind": "main_wall",
-          "type": "adjacent_main_wall"
-        }
-      ],
+      "requires_relationships": [],
       "result_schema": {
         "type": "number"
       },
@@ -522,12 +521,7 @@
       "feature_kind": "hollow_boss",
       "geometric_id": "G_HOLLOW_BOSS_WALL_REF_THK",
       "requires_complete_inventory": [],
-      "requires_relationships": [
-        {
-          "target_feature_kind": "main_wall",
-          "type": "adjacent_main_wall"
-        }
-      ],
+      "requires_relationships": [],
       "result_schema": {
         "type": "number"
       },
