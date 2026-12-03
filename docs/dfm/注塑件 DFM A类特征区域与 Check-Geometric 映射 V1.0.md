@@ -1,6 +1,6 @@
 # 注塑件 DFM A类特征区域与 Check-Geometric 映射 V1.0
 
-状态：工程映射设计，非已发布能力清单。更新：2026-11-02。[开发导航](README.md)
+状态：工程映射设计，非已发布能力清单。更新：2026-12-03，补充当前薄钢规则与构建边界。[开发导航](README.md)
 
 本文维护 A 类 44 条来源需求的 Feature、部位、配对、Check 与 G 定义，不再维护完整流程或通信字段。流程见[主流程](dfm-main-workflow-explained.md)，来源边界见[统一需求台账](dfm-injection-requirements-and-coverage.md)，实现交付见[任务与验收](%E6%B3%A8%E5%A1%91%E4%BB%B6%20DFM%20%E7%89%B9%E5%BE%81%E8%AF%86%E5%88%AB%E4%B8%8E%E5%87%A0%E4%BD%95%E8%AE%A1%E7%AE%97%E5%BC%80%E5%8F%91%E4%BB%BB%E5%8A%A1%E6%B8%85%E5%8D%95%20V1.0.md)。
 
@@ -53,7 +53,7 @@
 | `C_BOSS_TO_OUTER_WALL_CLEARANCE` | 柱外壁/根与最近外壁的指定配对 | `G_BOSS_TO_OUTER_WALL_MIN_DIST` | A类11.04；不要用根部共边产生的零距离，也不要直接等同薄钢结论 |
 | `C_LOCAL_THICK_MASS` | 柱根实体域＋背面区域 | `G_LOCAL_THICK_MASS_EQ_THK_MAX`、`G_LOCAL_THICK_MASS_VOLUME` | A类01.04，现表缺少 |
 
-现有`C_HOLLOW_BOSS_THIN_STEEL`需要钢材类型、成型侧、钢料高度和支撑条件。产品几何可以先输出BOSS到外壁净距作为预筛，但“薄钢是否合格”应放在B类模具对象补齐后确认，不应占用A类11.04的几何净距Check。
+当前 V1.0.15 相邻薄钢检查使用 `C_HOLLOW_BOSS_SPACING`，依赖 `G_HOLLOW_BOSS_SPACING_WID` 与 `G_HOLLOW_BOSS_SPACING_HEIGHT`。Worker 在普通指标结束前自动求产品外部最小缝隙及同处局部高度，只保留 t < 10 mm 候选；Hermes 已同步自动结果校验，规则所需 G 与普通指标同批提交并进入既有求值器。此处不是 `G_BOSS_TO_OUTER_WALL_MIN_DIST` 的简单改名，也不是实际模具实体强度验证，不能与 A 类 11.04 合并。旧资料的 `C_HOLLOW_BOSS_THIN_STEEL` 不作为当前接入 ID。正式七类规则和三类六个已发布 G 见[薄钢核对](dfm-thin-steel-rule-alignment.md)。
 
 当前柱壁调用使用已声明的 `G_HOLLOW_BOSS_WALL_THK_MAX` 与 `G_HOLLOW_BOSS_WALL_REF_THK`。本表中的 `WALL_THK_FIELD/MIN`、`HOLE_DIA_EFFECTIVE`、`BOTTOM_THK_MIN` 等是待审核的扩展口径；不能仅替换 ID 前缀就向 Worker 派发。正式执行时，规则发布物和实际 capabilities 必须共同确认所选 G。
 
@@ -136,9 +136,9 @@
 | 当前未表示 | 21 | 厚肉/交汇、倒扣、卡扣、对称、止口、悬臂、孔筋距、深槽、超小特征等 |
 | 合计 | 44 | 其中01.09与12.03是同一业务概念的重复来源行 |
 
-现有Excel还存在以下结构性缺口：
+原始 Excel 对照时曾记录以下结构性缺口；执行前须与现行发布包再核对：
 
-- `C_RIB_SPACING`被用于“筋薄钢”占位，ID语义不一致；应撤销该映射，规则未定义前保持TBD，不要复用错误Check ID。
+- `C_RIB_SPACING` 在最新 V1.0.15 中已有正式规则，依赖 `G_RIB_SPACING_WID`、`G_RIB_SPACING_HEIGHT`，不再按旧“占位/TBD”建议撤销。Worker 新构建已发布这两个 G；它们检查外部缝隙，`G_RIB_HEIGHT` 不能代替该缝隙处高度。
 - `C_HOLLOW_BOSS_FILLET`同时容纳外根部和孔底圆角，建议拆成两个Check。
 - `G_HOLLOW_BOSS_FILLET_TOP_R`与“外根部圆角”的文字定义不一致。
 - 壁厚、拔模和圆角已有数值ID，但Geometric契约尚未完整说明内部区域选择、有效域、统计口径和见证几何。
@@ -156,7 +156,7 @@
 5. **保留泛型与几何子型**：01.07普通BOSS壁厚和11.01带孔 Boss 柱壁厚保留各自来源编号；同一几何目标已由具体子型规则覆盖时，不重复报告普通BOSS结论。规则选择依据结构类别与适用条件，不增加螺钉用途确认。
 6. **将09.01/09.02设为条件性A类**：只有存在已确认的比较区域/对称基准时执行；可以自动提出候选基准，但歧义时必须询问。
 7. **缺失结构由父Feature触发Geometric**：11.02不能只在已识别到筋时触发。应由BOSS触发“需要支撑筋”Check，再调用支撑筋数量Geometric；`support_rib_count=0`是合法结果，并返回空集合证据。
-8. **薄钢分层**：A类11.04只计算产品几何净距；真实薄钢规则在B类取得模具域、成型侧和钢材Factor后确认。
+8. **薄钢分层**：A 类 11.04 保持指定配对的产品几何净距。本期另设产品外部缝隙候选支路，按最小 t＋同处 H 及钢材规则判定预筛风险；实际模具钢料强度和完整悬伸风险仍属 B 类，不因产品缝隙计算完成而视为已验证。
 
 按此规范，44个来源行对应**41个执行层业务Check**：01.09/12.03合一、01.02/01.03合一、05.06/05.07合一。共享Check不影响报告继续显示原检查编号。
 

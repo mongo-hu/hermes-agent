@@ -1,10 +1,10 @@
 # Hermes：Geometric 契约接入与模型会话管理
 
-> 当前随仓交付 Worker **3.1.0** / `dfm.geometry/v2` / bundle **2.6.0**。保留分组审核、按依赖计算、本地基础场计算和通用交集拔模；新增 G 的外观分类及注解依赖声明见第 14 节。实际环境升级步骤见[部署指南](dfm-deployment-environment.md#34-已有-windows-环境升级)，下文旧版本记录仅说明对应历史验证。
+> 当前随仓包为 Worker **3.4.2** / `dfm.geometry/v2` / bundle **2.13.0**，已包含九类特征和六个正式薄钢 G。Hermes 校验、规则求值及运行包已完成接入，具体构建身份和验收见[薄钢核对清单](dfm-thin-steel-rule-alignment.md)。环境升级见[部署指南](dfm-deployment-environment.md#34-已有-windows-环境升级)。
 
-更新：2026-11-13。目标方案为“一轮识别、统一快照、面归属索引、按组确认后计算”。总体流程见[DFM 主流程](dfm-main-workflow-explained.md)，本篇负责 Hermes 的调用、缓存、确认和计划实现。
+更新：2026-12-03。目标方案为“一轮识别、统一快照、面归属索引、按组确认后计算”。总体流程见[DFM 主流程](dfm-main-workflow-explained.md)，本篇负责 Hermes 的调用、缓存、确认和计划实现。
 
-引擎 1.12.0、dfm.geometry/v2 / bundle 2.3.0 及规则 V1.0.11 的旧联调记录保留在第 10 节，1.13.x 的单轮改造记录保留在第 11 节。当前团队分支自带 Worker 3.1.0 / bundle 2.6.0，新增外观分类及标注依赖；整套 EXE、DLL 和 Schema 已随代码交付，正式规则在新 profile 的消费范围见[发布与消费核对](dfm-rule-catalog-database-design.md#9-实现核对与迁移边界)。保留的旧日常环境尚未切换。第 15 节记录上一合并基线，其他机器须完整安装匹配运行包，不能混用旧包。
+引擎 1.12.0 / bundle 2.3.0 的旧联调记录保留在第 10 节，1.13.x 的单轮改造记录保留在第 11 节，第 14、15 节记录后续能力和编排演变。历史通过记录只适用于对应构建；当前包、外部安装和开发构建分别核验，不能仅由相同引擎版本号推定能力相同。正式规则消费范围见[发布与消费核对](dfm-rule-catalog-database-design.md#9-实现核对与迁移边界)。
 
 [开发导航](README.md)
 
@@ -26,6 +26,26 @@ Hermes 负责决定“检查什么、需要算什么、结果是否符合要求�
 
 ## 2. 共同契约与 Hermes 的使用方式
 
+### 指标阶段自动薄钢收尾（2026-12-03）
+
+Hermes 已接入正式 G 校验及现有规则求值链路。计划仍声明 Check 依赖的薄钢 G，与其他指标合并到正常 `geometrics.compute` 批次，不增加专门的薄钢 RPC。同一快照还有未完成的 ready 片段时 `finalize_phase=false`，最后一个就绪批次为 true。Worker 在普通计算之后统一扫描，显式 G 消费与自动收尾共用一次结果，不重复求解。待审核、待输入片段不无限阻塞独立计算；Worker 检查薄钢自身需要的完整识别覆盖。
+
+Worker 在该批普通指标结束后、任务完成返回前自动扫描，进度通过原有 JobManager/Worker 通知传递。`results` 保持请求项覆盖，`automatic_results` 使用标准 Geometric 行并直接采用规则包 ID：
+
+| feature_kind | 最小间隙 t，mm | 同处局部高度 H，mm |
+| --- | --- | --- |
+| main_wall | G_WALL_SPACING_WID | G_WALL_SPACING_HEIGHT |
+| rib | G_RIB_SPACING_WID | G_RIB_SPACING_HEIGHT |
+| hollow_boss | G_HOLLOW_BOSS_SPACING_WID | G_HOLLOW_BOSS_SPACING_HEIGHT |
+
+每条局部缝隙的两行以相同 `quality.measurement_instance_id` 配对。H 取最小间隙见证位置的底部至开口高度，不复用整个筋高或柱高；t ≥ 10 mm 不保留逐条数据。未完善的凸台、普通柱、卡扣、其他增材暂不发布对应间距 G，其他结果场景后续处理。两类结果分别校验，不为自动行伪造已执行请求或业务规则绑定。
+
+`geometry/automatic_results.py` 按三类各自的宽、高配对校验六个正式 G，并核对实时能力声明、输入模型、快照、单位与 10 mm 边界；不接受旧通用 ID、未发布类别或跨类别拼接。自动行按快照保存到 Run 的 `geometric_results.json.automatic_results`，阶段状态保存为 `postprocessing`，增量批次和追加过程保留各快照数据。
+
+规则消费走既有绑定：计划已声明的 G 从 `results` 生成带真实 `plan_fragment_ref` 的测量，交给 EvaluationCase 按 `measurement_instance_id` 配对，再生成判定和问题。`automatic_results` 保存全快照的自动事实，不重复生成同一问题，也不为未计划的特征编造 Check。复用同一快照时命中扫描缓存，新修订快照重新计算；deferred/partial/failed 仍不能当成无风险。
+
+当前验证：67 项 Python 测试、25 项 Desktop 分组流程测试通过。新增真实 STEP 样件均为 1.2 mm 间隙，局部高度分别为 2 mm 和 8 mm，按硬钢分段规则分别通过和失败；一次 RPC、一次模型导入、宽高配对、单一问题和重复扫描缓存均已验证。使用安装目录 EXE 重跑相关端到端文件，12 项用例通过，未设置测试专用 Schema 路径。Python 测试统一通过 `scripts/run_tests.sh` 执行，`DFM_GEOMETRY_E2E_EXECUTABLE` 可指向实际安装的 EXE。此前 52 项为改名前记录，不混入本轮计数。
+
 ### 2.1 文档和接口如何维护
 
 两仓库的文档按职责分别编写，不要求全文相同：
@@ -37,7 +57,7 @@ Hermes 负责决定“检查什么、需要算什么、结果是否符合要求�
 | 可执行契约和联调样例 | Worker 仓库 `schemas/` 及契约测试样例统一维护并随版本发布 | 固定所接入的契约制品版本，运行消费端契约测试 |
 | 客户端、计划、规则、Viewer 和报告接入 | 当前 Hermes 文档 | 由 Hermes 实现和验证 |
 
-主契约为 `dfm.geometry/v2`。Worker 仓库发布的 `schemas/session-v2.schema.json` 是会话可执行契约的唯一来源，Hermes 当前团队分支接受 `2.5.0/2.6.0` Schema bundle，新外观分类还须核对具体 G 能力；双方确认公共接口变更后更新同一套定义和样例，不在 Hermes 手工维护另一套近似协议。
+主契约为 `dfm.geometry/v2`。Worker 仓库发布的 `schemas/session-v2.schema.json` 是会话可执行契约的唯一来源，Hermes 当前接受 `2.11.0/2.13.0` Schema bundle，具体能力以实际握手声明核对；双方确认公共接口变更后更新同一套定义和样例，不在 Hermes 手工维护另一套近似协议。
 
 契约版本用于校验通信格式；引擎构建及依赖指纹用于追溯与缓存。不能只检查 EXE 版本号，也不能以两篇说明文档的内容哈希相同作为兼容证明。
 

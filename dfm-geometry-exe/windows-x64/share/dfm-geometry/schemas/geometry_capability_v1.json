@@ -65,14 +65,16 @@
     "partial",
     "failed"
   ],
-  "dependency_fingerprint": "175f9a5dcdcde36558adf2f754626b7a81d6bab6c3bd9d8b3a52338100242088",
+  "dependency_fingerprint": "a66698523e2fd1a40684880d83659d1e599b80fbccc3e4f9339bef51f86e6753",
   "engine_version": "occt-dfm-geometry-3.4.2",
   "feature_kinds": [
     "blend",
     "chamfer",
     "hollow_boss",
+    "irregular_hole",
     "main_wall",
     "rib",
+    "round_hole",
     "solid_boss",
     "isolated"
   ],
@@ -85,65 +87,6 @@
     "failed"
   ],
   "geometrics": [
-    {
-      "canonical_unit": "degree",
-      "context_schema": {
-        "additionalProperties": false,
-        "properties": {
-          "coordinate_system": {
-            "const": "model"
-          },
-          "direction_source": {
-            "const": "user_confirmed"
-          },
-          "draw_direction": {
-            "items": {
-              "type": "number"
-            },
-            "maxItems": 3,
-            "minItems": 3,
-            "type": "array"
-          },
-          "feature_role": {
-            "minLength": 1,
-            "type": "string"
-          },
-          "forming_scope_id": {
-            "minLength": 1,
-            "type": "string"
-          }
-        },
-        "required": [
-          "forming_scope_id",
-          "draw_direction",
-          "coordinate_system",
-          "direction_source",
-          "feature_role"
-        ],
-        "type": "object"
-      },
-      "dimension": "angle",
-      "direction_modes": [
-        "main",
-        "local"
-      ],
-      "evidence_kinds": [
-        "geometry_refs",
-        "field_refs"
-      ],
-      "feature_kind": "*",
-      "geometric_id": "G_SCOPE_DRAFT_MIN",
-      "requires_complete_inventory": [],
-      "requires_relationships": [],
-      "result_schema": {
-        "type": "number"
-      },
-      "scope_modes": [
-        "intersection"
-      ],
-      "support_status": "supported",
-      "verification_status": "experimental"
-    },
     {
       "canonical_unit": "mm",
       "context_schema": {
@@ -438,6 +381,33 @@
         "field_refs"
       ],
       "feature_kind": "hollow_boss",
+      "geometric_id": "G_HOLLOW_BOSS_HOLE_BOTTOM_FILLET_R",
+      "requires_complete_inventory": [],
+      "requires_relationships": [],
+      "result_schema": {
+        "type": "number"
+      },
+      "scope_modes": [
+        "feature"
+      ],
+      "support_status": "supported",
+      "verification_status": "experimental"
+    },
+    {
+      "canonical_unit": "mm",
+      "context_schema": {
+        "additionalProperties": false,
+        "type": "object"
+      },
+      "dimension": "length",
+      "direction_modes": [
+        "none"
+      ],
+      "evidence_kinds": [
+        "geometry_refs",
+        "field_refs"
+      ],
+      "feature_kind": "hollow_boss",
       "geometric_id": "G_HOLLOW_BOSS_HOLE_DEPTH",
       "requires_complete_inventory": [],
       "requires_relationships": [],
@@ -485,17 +455,62 @@
       },
       "dimension": "length",
       "direction_modes": [
+        "main",
+        "local"
+      ],
+      "evidence_kinds": [
+        "geometry_refs"
+      ],
+      "feature_kind": "hollow_boss",
+      "geometric_id": "G_HOLLOW_BOSS_SPACING_HEIGHT",
+      "requires_complete_inventory": [
+        "main_wall",
+        "rib",
+        "hollow_boss",
+        "solid_boss",
+        "blend",
+        "chamfer",
+        "isolated"
+      ],
+      "requires_relationships": [],
+      "result_schema": {
+        "exclusiveMinimum": 0,
+        "type": "number"
+      },
+      "scope_modes": [
+        "feature"
+      ],
+      "support_status": "supported",
+      "verification_status": "experimental"
+    },
+    {
+      "canonical_unit": "mm",
+      "context_schema": {
+        "additionalProperties": false,
+        "type": "object"
+      },
+      "dimension": "length",
+      "direction_modes": [
         "none"
       ],
       "evidence_kinds": [
-        "geometry_refs",
-        "field_refs"
+        "geometry_refs"
       ],
       "feature_kind": "hollow_boss",
-      "geometric_id": "G_HOLLOW_BOSS_HOLE_BOTTOM_FILLET_R",
-      "requires_complete_inventory": [],
+      "geometric_id": "G_HOLLOW_BOSS_SPACING_WID",
+      "requires_complete_inventory": [
+        "main_wall",
+        "rib",
+        "hollow_boss",
+        "solid_boss",
+        "blend",
+        "chamfer",
+        "isolated"
+      ],
       "requires_relationships": [],
       "result_schema": {
+        "exclusiveMaximum": 10.0,
+        "exclusiveMinimum": 0,
         "type": "number"
       },
       "scope_modes": [
@@ -576,8 +591,8 @@
       "requires_complete_inventory": [],
       "requires_relationships": [],
       "result_schema": {
-        "maximum": 180,
-        "minimum": 0,
+        "maximum": 180.0,
+        "minimum": 0.0,
         "type": "number"
       },
       "scope_modes": [
@@ -606,7 +621,7 @@
       ],
       "requires_relationships": [],
       "result_schema": {
-        "minimum": 0,
+        "minimum": 0.0,
         "type": "number"
       },
       "scope_modes": [
@@ -752,6 +767,78 @@
       },
       "dimension": "length",
       "direction_modes": [
+        "main",
+        "local"
+      ],
+      "evidence_kinds": [
+        "geometry_refs"
+      ],
+      "feature_kind": "rib",
+      "geometric_id": "G_RIB_SPACING_HEIGHT",
+      "requires_complete_inventory": [
+        "main_wall",
+        "rib",
+        "hollow_boss",
+        "solid_boss",
+        "blend",
+        "chamfer",
+        "isolated"
+      ],
+      "requires_relationships": [],
+      "result_schema": {
+        "exclusiveMinimum": 0,
+        "type": "number"
+      },
+      "scope_modes": [
+        "feature"
+      ],
+      "support_status": "supported",
+      "verification_status": "experimental"
+    },
+    {
+      "canonical_unit": "mm",
+      "context_schema": {
+        "additionalProperties": false,
+        "type": "object"
+      },
+      "dimension": "length",
+      "direction_modes": [
+        "none"
+      ],
+      "evidence_kinds": [
+        "geometry_refs"
+      ],
+      "feature_kind": "rib",
+      "geometric_id": "G_RIB_SPACING_WID",
+      "requires_complete_inventory": [
+        "main_wall",
+        "rib",
+        "hollow_boss",
+        "solid_boss",
+        "blend",
+        "chamfer",
+        "isolated"
+      ],
+      "requires_relationships": [],
+      "result_schema": {
+        "exclusiveMaximum": 10.0,
+        "exclusiveMinimum": 0,
+        "type": "number"
+      },
+      "scope_modes": [
+        "feature"
+      ],
+      "support_status": "supported",
+      "verification_status": "experimental"
+    },
+    {
+      "canonical_unit": "mm",
+      "context_schema": {
+        "additionalProperties": false,
+        "type": "object"
+      },
+      "dimension": "length",
+      "direction_modes": [
         "none"
       ],
       "evidence_kinds": [
@@ -775,6 +862,65 @@
       "canonical_unit": "degree",
       "context_schema": {
         "additionalProperties": false,
+        "properties": {
+          "coordinate_system": {
+            "const": "model"
+          },
+          "direction_source": {
+            "const": "user_confirmed"
+          },
+          "draw_direction": {
+            "items": {
+              "type": "number"
+            },
+            "maxItems": 3,
+            "minItems": 3,
+            "type": "array"
+          },
+          "feature_role": {
+            "minLength": 1,
+            "type": "string"
+          },
+          "forming_scope_id": {
+            "minLength": 1,
+            "type": "string"
+          }
+        },
+        "required": [
+          "forming_scope_id",
+          "draw_direction",
+          "coordinate_system",
+          "direction_source",
+          "feature_role"
+        ],
+        "type": "object"
+      },
+      "dimension": "angle",
+      "direction_modes": [
+        "main",
+        "local"
+      ],
+      "evidence_kinds": [
+        "geometry_refs",
+        "field_refs"
+      ],
+      "feature_kind": "*",
+      "geometric_id": "G_SCOPE_DRAFT_MIN",
+      "requires_complete_inventory": [],
+      "requires_relationships": [],
+      "result_schema": {
+        "type": "number"
+      },
+      "scope_modes": [
+        "intersection"
+      ],
+      "support_status": "supported",
+      "verification_status": "experimental"
+    },
+    {
+      "canonical_unit": "degree",
+      "context_schema": {
+        "additionalProperties": false,
         "type": "object"
       },
       "dimension": "angle",
@@ -790,7 +936,7 @@
       "requires_relationships": [],
       "result_schema": {
         "maximum": 120.0,
-        "minimum": 0,
+        "minimum": 0.0,
         "type": "number"
       },
       "scope_modes": [
@@ -1059,6 +1205,78 @@
       "requires_complete_inventory": [],
       "requires_relationships": [],
       "result_schema": {
+        "type": "number"
+      },
+      "scope_modes": [
+        "feature"
+      ],
+      "support_status": "supported",
+      "verification_status": "experimental"
+    },
+    {
+      "canonical_unit": "mm",
+      "context_schema": {
+        "additionalProperties": false,
+        "type": "object"
+      },
+      "dimension": "length",
+      "direction_modes": [
+        "main",
+        "local"
+      ],
+      "evidence_kinds": [
+        "geometry_refs"
+      ],
+      "feature_kind": "main_wall",
+      "geometric_id": "G_WALL_SPACING_HEIGHT",
+      "requires_complete_inventory": [
+        "main_wall",
+        "rib",
+        "hollow_boss",
+        "solid_boss",
+        "blend",
+        "chamfer",
+        "isolated"
+      ],
+      "requires_relationships": [],
+      "result_schema": {
+        "exclusiveMinimum": 0,
+        "type": "number"
+      },
+      "scope_modes": [
+        "feature"
+      ],
+      "support_status": "supported",
+      "verification_status": "experimental"
+    },
+    {
+      "canonical_unit": "mm",
+      "context_schema": {
+        "additionalProperties": false,
+        "type": "object"
+      },
+      "dimension": "length",
+      "direction_modes": [
+        "none"
+      ],
+      "evidence_kinds": [
+        "geometry_refs"
+      ],
+      "feature_kind": "main_wall",
+      "geometric_id": "G_WALL_SPACING_WID",
+      "requires_complete_inventory": [
+        "main_wall",
+        "rib",
+        "hollow_boss",
+        "solid_boss",
+        "blend",
+        "chamfer",
+        "isolated"
+      ],
+      "requires_relationships": [],
+      "result_schema": {
+        "exclusiveMaximum": 10.0,
+        "exclusiveMinimum": 0,
         "type": "number"
       },
       "scope_modes": [

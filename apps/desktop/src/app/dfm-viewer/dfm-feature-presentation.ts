@@ -28,6 +28,8 @@ export const FEATURE_LABELS: Record<string, string> = {
   chamfer: '倒角',
   convex_hull: '凸包面集',
   drilled_hole: '钻孔',
+  round_hole: '圆孔',
+  irregular_hole: '异形孔',
   isolated: '孤立特征',
   rib: '加强筋',
   shaft: '轴类特征',

@@ -8,6 +8,22 @@ def bounded_batch(*args, **kwargs):
     return next_geometric_batch(*args, max_requests=8, **kwargs)
 
 
+def test_only_last_batch_for_a_snapshot_completes_its_metric_phase():
+    first = fragment("first", "G_A")
+    second = fragment("second", "G_B")
+    waiting = fragment("waiting", "G_C", status="waiting_input")
+    other_snapshot = fragment("other", "G_D", snapshot="s2")
+    current_plan = plan(first, second, waiting, other_snapshot)
+    batch = next_geometric_batch(current_plan, set(), max_requests=1)
+    assert batch is not None
+    assert not batch.completes_snapshot_phase(current_plan, set())
+    completed = set(batch.fragment_refs)
+    last = next_geometric_batch(current_plan, completed, max_requests=1)
+    assert last is not None
+    assert last.snapshot_id == first.snapshot_id
+    assert last.completes_snapshot_phase(current_plan, completed)
+
+
 def fragment(
     identity,
     g,

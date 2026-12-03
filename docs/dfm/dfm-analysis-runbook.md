@@ -1,10 +1,7 @@
 ---
-
-> 当前合并基线（2026-11-03）：Worker **3.0.0** / `dfm.geometry/v2` / bundle **2.5.0**。采用分组审核、按依赖计算；取消 `reviews.commit` 和 Worker 快照全局 `review` 门槛，保留本地预计算、通用交集拔模及预算。下文 1.13.0 的安装哈希和 Desktop 验收属于历史记录；本次适配及验证见[整合记录](dfm-geometric-session-contract.md#12-本地算法与远端编排整合)。
-
 title: "DFM 运行数据与故障排查"
 status: implementation-reference
-updated: 2026-11-03
+updated: 2026-12-03
 type: runbook
 ---
 
@@ -12,9 +9,11 @@ type: runbook
 
 [开发导航](README.md) · [安装和 doctor](dfm-deployment-environment.md)
 
+> 当前随仓包为 Worker **3.4.2** / `dfm.geometry/v2` / bundle **2.13.0**，已含九类特征、六个薄钢 G 及匹配的 Hermes 消费。排查时核对实际能力、构建指纹与配置路径；更新后重启后台，旧项目重新识别并生成计划，详见[薄钢核对](dfm-thin-steel-rule-alignment.md)。
+
 本文说明现有实现的数据入口和排查方法，不定义新的分析流程。总体流程见[主流程](dfm-main-workflow-explained.md)，常驻会话与增量编排按[会话接入设计](dfm-geometric-session-contract.md)实施。
 
-当前本地验证版本为引擎 1.13.0 / dfm.geometry/v2 / bundle 2.5.0，Hermes 实际运行目录已完整更新；单轮识别、三类分组、两类面编辑、整组确认、报告前高亮及异步 HTML 已通过真实 Electron 联调。验证身份、测试入口和缺口见会话文档第 11 节；第 10 节仅作旧版本追溯。自然语言聊天全场景和正式发布包另行验收。排查时仍须记录实际 Hermes 源码、Worker 构建、规则发布身份和样本，不能假定用户安装目录已经更新。
+引擎 1.13.0、旧 bundle 及 Electron 交互验收记录保留在会话文档第 10、11 节，只用于追溯对应构建。当前验收仍须记录 Hermes 源码、Worker 构建、规则发布身份和样本，不能假定用户安装目录已经更新，也不能用旧端到端通过记录证明新薄钢 G 已被消费。
 
 遇到 `geometry_schema_bundle_invalid`，先比较实际配置的 EXE `capabilities` 与 `tools/dfm/runtime/process.py` 的版本要求，再核对配套 Schema。应安装同版完整运行目录，不通过降低版本校验、改写能力输出或 fallback 绕过。
 

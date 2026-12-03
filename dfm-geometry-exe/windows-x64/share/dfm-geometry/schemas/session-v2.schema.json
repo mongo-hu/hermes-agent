@@ -862,6 +862,11 @@
         "model_scan": {
           "type": "boolean",
           "description": "After confirmation, scan whole-model material thickness and confirmed main-direction draft independently of feature recognition."
+        },
+        "finalize_phase": {
+          "type": "boolean",
+          "default": true,
+          "description": "Finalize this snapshot's metric phase after ordinary calculations; runs automatic thin-steel analysis without requesting thin-steel Gs. Set false for intermediate batches."
         }
       },
       "allOf": [

@@ -1,0 +1,137 @@
+# 薄钢规则包与 Worker 技术指标核对及调整清单
+
+更新：2026-12-03。本文按最新 Worker 修改记录已完成项与待接入项；构建产物、安装版本和 Hermes 接入状态分别说明。
+
+## 1. 核对结论与依据
+
+最新规则包已有薄钢内容。本期相邻结构缝隙对应 **7 个 Check、14 条规则、14 个 G**；另有圆孔自身、槽自身两个 Check，各两条规则，合计 **9 个 Check、18 条规则**。
+
+Worker 与 Hermes 已对齐主体壁、筋、带孔 Boss 的六个正式 G，运行包也已同步。高度取最小缝隙处的局部高度，单位 mm，只保留 t < 10 mm 的候选。既有计划、求值器与 Finding 链路已用真实 STEP 验证；凸台、普通柱、卡扣及其他增材随对应识别能力后续完善。
+
+| 核对项 | 实查结果 |
+| --- | --- |
+| 远程 latest | `RS_INJECTION_MOLDING_BASE@V1.0.15`，Schema 5，released |
+| 发布时间 | `2026-11-26T09:53:55.319281Z`；远程元数据的 released_at 未附时区，包内 published_at 明确为 Z |
+| 本地当前数据库 | 同一 V1.0.15，安装时间 `2026-12-02T04:43:40.794995Z` |
+| 内容 SHA-256 | `cf883da1bc797e7dcc95e714d36a2d424dca71500351bb0444c79ab722709db2` |
+| 一致性检查 | 远程包通过哈希和现行 Schema 校验；本地数据库哈希、归档 JSON 与远程内容一致；配置未固定旧 snapshot |
+| 本轮构建 Worker | `occt-dfm-geometry-3.4.2`，bundle 2.13.0；`out/build/session-v2/dfm-geometry.exe` |
+| 本轮构建指纹 | `a66698523e2fd1a40684880d83659d1e599b80fbccc3e4f9339bef51f86e6753` |
+| 当前公开薄钢 G | WALL、RIB、HOLLOW_BOSS 三类的 `*_SPACING_WID`、`*_SPACING_HEIGHT`，共六个，见第 2 节 |
+| 直接解析结果 | 用现有 Hermes `_resolve_operand_capability()` 与本轮能力核对，三类六个 G 均直接匹配；其余八个间距 G 暂不发布 |
+| 本机安装状态 | `D:/workspace/occt-worker/out/install/hermes-subprocess/bin/dfm-geometry.exe` 已安装本轮构建 |
+| Hermes 随仓包 | `dfm-geometry-exe/windows-x64/dfm-geometry.exe` 已同步完整 EXE、DLL 和 Schema，59 个文件哈希一致；静态能力与 EXE 一致 |
+| EXE SHA-256 | `9883312aeabeb8d10948054a983f76144b3868163c696c54eb5c311be8a9e195` |
+| Hermes 接入状态 | 六个 G 的自动结果校验已同步；规则依赖同批提交，经既有测量、EvaluationCase 与 Finding 链路消费，自动事实副本不重复计问题 |
+
+读取地址为配置的 Mold 后端 `/v1/dfm/publications/latest` 及其 artifact_url。当前数据库为 `%HERMES_HOME%/workspace/dfm/ontology/dfm-ontology.sqlite3`，对应包位于 `ontology/packages/RS_INJECTION_MOLDING_BASE@V1.0.15.json`。
+
+审查副本和机械核对结果在本机 `D:/workspace/Mold/work/dfm-rule-audit/`。`remote-latest.json`、`latest-package.json`、`thin-steel-extract.json` 保存规则包核对依据；`worker-spacing-alignment.json` 是本轮六个 G 的解析结果。`alignment-check.json` 是改名前安装版的历史核对记录，不代表新构建能力。此位置不是部署目录。
+
+## 2. 已发布的相邻缝隙指标
+
+下表每个 Check 均有 `_001`、`_002` 两条规则，分别选择淬火硬钢、预硬钢。两个操作数的 aggregation 都是 `identity`。
+
+| Check | 业务结构 | 宽度 G | 高度 G | 与当前 Worker 的对应情况 |
+| --- | --- | --- | --- | --- |
+| `C_WALL_SPACING` | 主体壁 | `G_WALL_SPACING_WID` | `G_WALL_SPACING_HEIGHT` | 已接入；`wall` 由 Hermes 规范为 `main_wall` |
+| `C_RIB_SPACING` | 筋与相邻结构 | `G_RIB_SPACING_WID` | `G_RIB_SPACING_HEIGHT` | 已接入，类别为 `rib` |
+| `C_HOLLOW_BOSS_SPACING` | 带孔 Boss | `G_HOLLOW_BOSS_SPACING_WID` | `G_HOLLOW_BOSS_SPACING_HEIGHT` | 已接入，类别为 `hollow_boss` |
+| `C_PILLAR_SPACING` | 普通柱 | `G_PILLAR_SPACING_WID` | `G_PILLAR_SPACING_HEIGHT` | 包内是 `pillar`；Worker 是实心柱候选 `solid_boss`，尚未按本体完整分类，不能直接等同 |
+| `C_PAD_SPACING` | 普通凸台 | `G_PAD_SPACING_WID` | `G_PAD_SPACING_HEIGHT` | 包内是 `pad`；当前 Worker 未公开此类型，不能直接用 `solid_boss` 替代 |
+| `C_HOOK_SPACING` | 卡扣 | `G_HOOK_SPACING_WID` | `G_HOOK_SPACING_HEIGHT` | 包内是 `hook`；当前 Worker 未公开此类型 |
+| `C_EXTRA_ADD_SPACING` | 其他增材 | `G_EXTRA_ADD_SPACING_WID` | `G_EXTRA_ADD_SPACING_HEIGHT` | 包内是 `extra_add`；Worker 的 `isolated` 是未识别连通残余，不等同于已确认的剩余增材 |
+
+上述 14 个目录 G 都声明 `dimension=length`、`canonical_unit=mm`。本轮 Worker 发布其中六个；能力、显式请求和自动返回直接使用同一正式 ID，不新增通用 G 到本体 G 的别名映射。包内没有 `G_RIB_SPACING_MIN`，以本表的 `*_SPACING_WID` 为准。
+
+Worker 公开类别为 `blend`、`chamfer`、`hollow_boss`、`main_wall`、`rib`、`solid_boss`、`isolated`、`round_hole`、`irregular_hole`，共九类。圆孔、异形孔不作为本期薄钢输出类别；圆角、倒角参与过渡和截面边界，不独立拥有薄钢 G。即使某个 `isolated` 区域参与了间隙计算，也不能据此宣称已支持卡扣、普通凸台或其他增材的业务分类。
+
+## 3. 实际规则如何判定
+
+七类 Check 的表达式经替换 G 名称后仅有两套，分别对应两种钢材。`acceptance_criteria_json` 外层为 OR，内层为 AND；宽度分段条件和 H/t 判定都在验收表达式内，`conditions_json` 只选择钢材，符合当前表设计。
+
+| 钢材 | t 的区间，mm | 合格条件 |
+| --- | --- | --- |
+| 淬火硬钢 | `1 ≤ t < 1.5` | `H/t ≤ 2` |
+| 淬火硬钢 | `1.5 ≤ t < 3` | `H/t ≤ 3` |
+| 淬火硬钢 | `3 ≤ t < 10` | `H/t ≤ 5` |
+| 淬火硬钢 | `t ≥ 10` | 宽度条件直接通过 |
+| 预硬钢 | `1.5 ≤ t < 2` | `H/t ≤ 2` |
+| 预硬钢 | `2 ≤ t < 3.5` | `H/t ≤ 3` |
+| 预硬钢 | `3.5 ≤ t < 10` | `H/t ≤ 5` |
+| 预硬钢 | `t ≥ 10` | 宽度条件直接通过 |
+
+完整操作数情况下，淬火硬钢 t < 1 mm、预硬钢 t < 1.5 mm 均不满足任何合格分支。H/t 是 Agent 根据两个 mm 技术指标运算的无量纲比值，无须 Worker 新增比值计算器。本次不建议变更工程阈值。
+
+`F_TOOL_STEEL_TYPE` 是规则选择因素，缺少钢材时不能擅自选择规则或默认一个类型。几何计算不依赖钢材，应先自动计算候选，再按业务需要补充钢材并判定。
+
+## 4. 已确认的测量口径
+
+| 项目 | 当前包的描述 | 当前实现 | 调整要求 |
+| --- | --- | --- | --- |
+| t | “临近钢料宽度” | 已识别结构侧面之间、位于塑料外部且无遮挡的局部三维最小净距 | 在本体 definition 中明确本期采用产品外部缝隙作为薄钢候选；不能当成产品壁厚、孔间塑料厚度或已验证模具实体厚度 |
+| H | “临近钢料高度” | 最小 t 见证位置所在竖截面中，沿确认退出方向，从共同底部至开口的投影高度 | 已确认采用此处高度；不复用整个筋高、柱高或模型包围盒高度 |
+| H 的可计算条件 | 未详细定义 | 当前要求两侧开口高度相符、能够确定共同底部；否则高度缺失 | 保留非 ok 状态和原因，不填 0，不用整个特征高度替代 |
+| 一条缝隙的代表值 | 本期约定已明确 | 每个局部通道取最小 t 与该处 H | 按同一 `measurement_instance_id` 配对；本期不搜索整段最大 H/t |
+
+例如同一条局部缝隙测得最小 t=0.8 mm，该位置的底部至开口高度 H=8 mm，则宽、高两行共享物理实例 ID。H 不随意替换为其他位置的高度。Worker 的 `quality.height_definition` 为 `local_section_at_minimum_gap_floor_to_confirmed_opening`。本期不扩大到整段最不利 H/t；其他结果场景后续处理，已有未解析状态保持。t ≥ 10 mm 不保留的约定继续有效。
+
+## 5. 圆孔、槽自身规则须独立处理
+
+| Check | 已发布规则 | 依赖 G | 与本期缝隙扫描的关系 |
+| --- | --- | --- | --- |
+| `C_HOLE_THIN_STEEL` | `R_HOLE_THIN_STEEL_001`、`_002` | `G_HOLE_DIA_MIN`、`G_HOLE_HEIGHT`、`G_HOLE_BOTTOM_THK` | 检查圆孔对应的小型芯尺寸/深径比，不能用外部间隙 t、H 代替 |
+| `C_SLOT_THIN_STEEL` | `R_SLOT_THIN_STEEL_001`、`_002` | `G_SLOT_WID_MIN`、`G_SLOT_HEIGHT`、`G_SLOT_BOTTOM_THK` | 检查槽自身宽度、深宽比及底部情况，不能无条件把通用间隙宽、高直接改名使用 |
+
+两类 `_001` 均要求最小直径或槽宽 ≥0.8 mm。`_002` 按直径/槽宽是否小于 5 mm、底厚是否为 0，采用高宽比/深径比 ≤2、3、4、6 的四个分支；它们不是前述两种钢材的 2、3、5 分段规则。
+
+`G_HOLE_TO_HOLE_MIN`、`G_SLOT_TO_SLOT_MIN`、`G_HOLE_SPACING_MIN`、`G_SLOT_SPACING_MIN` 是其他净距或边距概念，也不能仅因名称含 SPACING 就接入薄钢扫描。本期继续排除孔径及孔间距离。圆孔、槽自身的四条规则保持独立业务范围，需对应算法和定义后另行接入。
+
+## 6. 完成状态与后续接入
+
+已采用本体 G ID 作为唯一公开身份，Worker 内部复用一个薄钢求解器。两端不再设计第二套业务编号转换。以下将本轮完成、下一步接入和后续扩展分开记录。
+
+| 状态/优先级 | 调整项 | 责任与具体交付 | 完成判据 |
+| --- | --- | --- | --- |
+| 已完成 | Worker 公开 G 对齐 | 三类六个 G 已用于 Capability、请求路由和自动返回；旧通用 G 不再发布，缓存与求解仍共享 | 构建能力与规则包直接匹配；跨类别请求返回 not_applicable，未注册 G 返回 unsupported |
+| 已确认 | t、H 测量定义 | 本期为产品外部最小间隙及同处局部高度；本体 definition 的正式发布说明由本体团队同步 | 不新增规则表、不改变现有工程阈值，不扩大到整段最大 H/t |
+| 已完成 | 规则消费接通 | 计划声明 Check 所需 G，与普通指标同批提交；Worker 扫描一次，`results` 进入既有测量绑定和 EvaluationCase，`automatic_results` 单独校验、保存 | 一个物理实例只生成一条判定；无额外薄钢 RPC，不为未计划事实编造 Check 或片段 |
+| 已完成 | 自动结果校验 | 三类各自配对，核对实时能力声明、模型、快照、mm、有限值及 t<10；拒绝旧通用 G、未知类别及跨类别拼接 | 六个 G 可接收，跨 GAP 不错配，普通请求覆盖校验保持严格 |
+| 已保留 | 10 mm 筛选与当前状态 | Worker 严格保留 t<10；已有 deferred/partial/failed 状态继续返回，过滤数据不伪造为 10 或 0 | 本轮不扩展空结果场景；空数组不能直接当作规则通过 |
+| 后续 | 空普通批次及空候选消费 | 当前 Worker 只有 model_scan=true 才允许 items=[]；空批次完成和空候选的业务消费另行完善 | 记录当前边界，本轮不修改此流程 |
+| 后续 | 普通柱、凸台、卡扣、其他增材 | 待相应识别版本开发完善后，再补分类、侧面角色和对应薄钢 G；不把 solid_boss、isolated 直接改名 | 有独立分类及面部位证据后，再发布对应八个 G |
+| P1 | 明确业务选择因素 | Hermes 在存在需判定候选时按需取得 F_TOOL_STEEL_TYPE；钢材缺失时保留待输入，几何阶段独立运行 | 同一组 t、H 可因钢材不同选择不同规则；缺少钢材不伪造通过或阻塞独立几何扫描 |
+| P1 | 圆孔/槽自身单列 | 本体明确自身型芯尺寸检查与外部缝隙检查的分类；对应团队独立补孔径/槽宽、深度、底厚能力 | 四条自身规则不错误消费 `*_SPACING_WID/HEIGHT` 或初版通用薄钢值 |
+
+规则包侧以补充定义和分类说明为主，更新时仍按已有不可变发布机制发新版本。七类相邻规则的现有 OR-of-AND 表达式、钢材条件、单位和工程阈值没有发现需要因本次算法而直接改写的问题。
+
+## 7. 验证与后续顺序
+
+本轮 Agent 回归共 67 项 Python 测试、25 项 Desktop 分组流程测试通过。两个新增真实 STEP 用例覆盖 SQLite 规则编译、同批请求、宽高配对、判定、问题及缓存；使用安装目录 EXE 重跑相关端到端文件，12 项用例通过。Worker 重构合并验证为 114 个原生用例、12174 条断言及 21 个 v2 会话契约用例。此前 52 项 Hermes 测试仅作改名前记录。
+
+1. 当前配置路径保持不变；重启 Hermes 后台，使新 Python 代码与 Worker 运行包同时生效。
+2. 旧构建的已审核快照和计划不能静默跨指纹恢复；旧项目应重新识别、确认并生成计划，不改写原证据或旧结果。
+3. 其他类别随识别能力完善后再扩展；其他结果场景、圆孔和槽自身另行安排。
+
+| 验收场景 | 预期 |
+| --- | --- |
+| 三类当前结构 | Worker 六个 G 与目录身份一致，Hermes 依规则声明依赖并消费 |
+| t=1.2、H=2 | 淬火硬钢按第一分支通过；预硬钢因 t<1.5 不满足合格分支；不改变几何值 |
+| 同一 Feature 两个 GAP、一个 GAP 两个 Feature | 以物理实例配对分别运算，不能混合取宽、高；计算和几何证据可复用 |
+| t=9.999 / 10.000 / 10.001 | 只保留第一项；其他项只有范围/完成摘要，不伪造 G 数值 |
+| 缺方向、缺底部、高低开口 | H 缺失并保留原因；需要 H/t 的分支不可按 H=0 判断 |
+| 缺钢材 | 几何仍完成；规则选择等待必要输入 |
+| 识别覆盖不足、取消、预算耗尽 | 阶段状态可追溯，不把空结果当无风险 |
+| 一条通道其他位置的高度不同 | 本期只取最小间隙位置的高度，不扩大测量范围 |
+| 空普通批次或其他空结果场景 | 后续任务，不计为本轮已实现 |
+
+## 8. 已核对的实现入口
+
+- Hermes [目录能力解析](../../tools/dfm/ontology/store.py)：本轮构建的三类六个 G 可直接匹配；其余八个尚未发布。
+- Hermes [特征类型读取](../../tools/dfm/ontology/catalog_contract.py)：已规范 wall→main_wall；未将 pillar/pad/extra_add 强行映射。
+- Hermes [自动结果校验](../../tools/dfm/geometry/automatic_results.py)：六个正式 ID、按类别及物理实例配对、实时能力核对。
+- Hermes [OCCT 分析器](../../tools/dfm/analyzers/occt.py)：计划结果绑定真实片段；自动事实另存，不重复生成业务问题。
+- Hermes [EvaluationCase](../../tools/dfm/evaluation/cases.py)：现有 identity 操作数按 measurement_instance_id 分组，本轮沿用该链路完成宽高配对与规则判定。
+- Worker：`src/modules/injection/thin_steel/thin_steel.cpp` 的 Capability、侧面归属、height_at；`src/application/session/session_compute.cpp` 的自动收尾与空 items 校验。
+
+规则包核对包含远程/本地身份及哈希、发布 Schema、七组规则表达式归一化比较；最新构建另验证了六个 G 的直接解析。未修改阈值、活动规则包或数据库记录。Worker 算法和具体构建验证以其仓库的 `docs/gap-width-analysis-design.md` 为准。

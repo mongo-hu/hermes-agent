@@ -1,7 +1,7 @@
 ---
 title: "DFM 部署环境定义"
 status: implementation-reference
-updated: 2026-11-27
+updated: 2026-12-03
 type: deployment-guide
 ---
 
@@ -13,11 +13,13 @@ type: deployment-guide
 
 当前随仓交付 Worker 3.4.2 / `dfm.geometry/v2` / bundle 2.13.0，采用单轮识别、分组确认和按依赖计算。Schema 5 规则的几何门槛、外观分类和独立比较对象见[会话记录](dfm-geometric-session-contract.md)与[规则契约](dfm-rule-catalog-database-design.md)。同为引擎 3.4.2 的旧安装可能仍是 bundle 2.11.0，必须同时核对能力、bundle 和文件哈希。PythonOCC 仅在选择内部参考后端时需要，不要求 C++ 引擎安装进 Agent 的 Python 环境。
 
+2026-12-03 薄钢增量已同步：开发构建、`out/install/hermes-subprocess` 与 Hermes 随仓目录均为指纹 `a66698523e2fd1a40684880d83659d1e599b80fbccc3e4f9339bef51f86e6753`，版本仍为 3.4.2 / 2.13.0。完整运行包的 59 个文件逐一核对哈希，包含九类特征和六个正式薄钢 G；Hermes 校验及既有规则消费已接通。当前配置的 `dfm-geometry-exe/windows-x64/dfm-geometry.exe` 路径无需改变，重启 Hermes 后台即可加载新包。旧项目应重新识别、确认并生成计划，不能静默恢复旧构建的审查快照。具体身份和验收见[薄钢核对](dfm-thin-steel-rule-alignment.md)。
+
 `available` 表示依赖与能力探测成功，不等于算法已获工程认证。不要将参考结果或旧 Capability 直接当作生产发布依据。
 
 ## 1. 版本基线
 
-当前版本核对（2026-11-27）：
+2026-11-27 基线记录（薄钢新构建差异见上文）：
 
 | 位置 | 实测或源码要求 | 用途 |
 | --- | --- | --- |
@@ -25,7 +27,7 @@ type: deployment-guide
 | Worker 当前安装输出 | 引擎 3.4.2 / bundle 2.13.0 | 随 EXE 交付同版 DLL、Schema 和许可证 |
 | Hermes `dfm-geometry-exe/windows-x64/dfm-geometry.exe` | 引擎 3.4.2 / bundle 2.13.0 | 安装输出 `bin/` 的文件放在该目录根部，`share/` 保持子目录；默认 executable 路径不变 |
 
-本轮 59 个安装输出已与随包目录逐文件核对；EXE 的 SHA-256 为 `ae5f2566ca648fae8ab07c49a760ba49ec696cd8fb1b13b940e175db0ffd372c`，dependency fingerprint 为 `db9de905d51508025da20049de8006a2edc027a876f0818efd3ba9f4edbcfcfb`。包包含团队 `46393562` 的 BOSS 测量与参考壁厚修复及本轮位置绑定；不能只凭同为 3.4.2 / 2.13.0 判断制品相同。旧运行目录和已有项目不自动替换。安装包不再携带旧 `dfm-geometry-worker.exe` 及旧 gRPC `protocol/` 制品；当前外部链路使用 `dfm-geometry.exe` 的 stdio v2 会话。
+上述基线当时的 59 个安装输出曾与随包目录逐文件核对；EXE 的 SHA-256 为 `ae5f2566ca648fae8ab07c49a760ba49ec696cd8fb1b13b940e175db0ffd372c`，dependency fingerprint 为 `db9de905d51508025da20049de8006a2edc027a876f0818efd3ba9f4edbcfcfb`。这是历史验证身份，不代表当前随仓包或薄钢新构建。旧运行目录和已有项目不自动替换。安装包不再携带旧 `dfm-geometry-worker.exe` 及旧 gRPC `protocol/` 制品；当前外部链路使用 `dfm-geometry.exe` 的 stdio v2 会话。
 
 安装时交付完整目录中的 EXE、DLL 和 Schema；不能只把版本号或一个 EXE 替换掉。先验证独立安装目录，再修改 `dfm.geometry.executable` 并重启持有旧 Worker 的 Hermes 后台。详细构建与安装步骤由 Worker 仓库维护。
 

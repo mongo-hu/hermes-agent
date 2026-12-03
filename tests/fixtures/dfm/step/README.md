@@ -8,3 +8,9 @@ Its SHA-256 is
 The profile freezes the values in `injection.legacy-baseline@1.0.0`. The
 fixture is used only for compatibility and vertical-slice acceptance; its
 findings are not a customer or regulatory standard.
+
+`thin_steel_gap_low.step` and `thin_steel_gap_high.step` are synthetic
+rectangular solids with an open 1.2 mm slot. Their local floor-to-opening
+heights are 2 mm and 8 mm. They verify that the Agent keeps gap/height pairs
+from the native Worker together when evaluating spacing rules. They require
+no PythonOCC installation at test runtime.

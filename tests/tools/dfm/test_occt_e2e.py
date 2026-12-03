@@ -686,6 +686,8 @@ def test_one_persistent_model_serves_discovery_and_direct_g_computation(tmp_path
             project_dir=project_dir,
         )
         assert discovery.worker_snapshot_id.startswith("snapshot_")
+        if "round_hole" in pool.acquire("project-v2").session.capability["feature_kinds"]:
+            assert any(feature.kind == "round_hole" for feature in discovery.features)
         assert not hasattr(discovery, "regions")
         assert all("region_refs" not in item.to_dict() for item in discovery.features)
         wall = next(item for item in discovery.features if item.kind == "main_wall")
@@ -865,6 +867,10 @@ def test_one_persistent_model_serves_discovery_and_direct_g_computation(tmp_path
         )
         assert payload["contract_version"] == "dfm.geometry/v2"
         assert len(calls) == 1
+        assert calls[0]["finalize_phase"] is True
+        assert confirmed_scope["snapshot_id"] in payload["postprocessing"]
+        assert payload["postprocessing"][confirmed_scope["snapshot_id"]]["status"] in {"deferred", "completed", "partial"}
+        assert confirmed_scope["snapshot_id"] in payload["automatic_results"]
         shared_results = [row for row in payload["results"] if row["geometric_id"] == "G_WALL_CORNER_ANGLE"]
         by_source = {}
         for row in shared_results:

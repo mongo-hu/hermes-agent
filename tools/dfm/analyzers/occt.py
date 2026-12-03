@@ -22,6 +22,7 @@ from ..contracts import (
 from ..errors import DFMError
 from ..geometry.artifact_metadata import inspect_geometry_file
 from ..geometry.result_identity import ResultCoverage, measurement_instance_id
+from ..geometry.automatic_results import validate_automatic_results
 from ..runtime.process import (
     GeometrySession,
     SESSION_CONTRACT,
@@ -350,11 +351,13 @@ class OcctAnalyzer:
     def _compute_batch(
         self, context: AnalyzerContext, cancellation: CancellationToken,
         live_snapshot_id: str, items: list[dict], *, include_scan: bool,
+        finalize_phase: bool = True,
     ) -> tuple[str, dict[str, Any]]:
         submitted = self.session_pool.call(
             context.project_id,
             "geometrics.compute",
-            {"snapshot_id": live_snapshot_id, "items": items, "model_scan": include_scan},
+            {"snapshot_id": live_snapshot_id, "items": items, "model_scan": include_scan,
+             "finalize_phase": finalize_phase},
         )
         external_job_id = str(submitted["job_id"])
         if context.event_sink is not None:
@@ -490,6 +493,8 @@ class OcctAnalyzer:
         path = output_dir / "geometric_results.json"
         results: list[GeometricResultRecord] = []
         model_scans: dict[str, Any] = {}
+        automatic_results: dict[str, Any] = {}
+        postprocessing: dict[str, Any] = {}
         if path.is_file():
             try:
                 existing_payload = read_result_document(path, "geometric_results")
@@ -502,6 +507,8 @@ class OcctAnalyzer:
                 ):
                     raise ValueError("result identity mismatch")
                 model_scans = dict(existing_payload.get("model_scans", {}))
+                automatic_results = dict(existing_payload.get("automatic_results", {}))
+                postprocessing = dict(existing_payload.get("postprocessing", {}))
                 results = [
                     GeometricResultRecord.from_dict(item)
                     for item in existing_payload["results"]
@@ -533,9 +540,11 @@ class OcctAnalyzer:
                 for geometric_id in item["geometric_ids"]
             }
             model_scan = model_scans.get(live_snapshot_id)
+            finalize_phase = batch.completes_snapshot_phase(context.plan, processed)
             try:
                 external_job_id, completed = self._compute_batch(
-                    context, cancellation, live_snapshot_id, items, include_scan=model_scan is None
+                    context, cancellation, live_snapshot_id, items, include_scan=model_scan is None,
+                    finalize_phase=finalize_phase,
                 )
             except DFMError as exc:
                 # The 2.13 whole-model draft scan requires a fully assigned forming plan.
@@ -545,7 +554,8 @@ class OcctAnalyzer:
                     raise
                 cancellation.raise_if_cancelled()
                 external_job_id, completed = self._compute_batch(
-                    context, cancellation, live_snapshot_id, items, include_scan=False
+                    context, cancellation, live_snapshot_id, items, include_scan=False,
+                    finalize_phase=finalize_phase,
                 )
                 model_scan = {"status": "deferred", "reason": exc.code, "detail": exc.message}
             if completed.get("snapshot_id") != live_snapshot_id:
@@ -562,6 +572,7 @@ class OcctAnalyzer:
                 "snapshot_id",
                 "status",
                 "results",
+                "automatic_results",
                 "artifacts",
                 "diagnostics",
             }
@@ -622,6 +633,18 @@ class OcctAnalyzer:
                     results_by_binding[_result_binding_key(record)] = record
                     batch_results.append(record)
             result_coverage.require_complete()
+            automatic = validate_automatic_results(
+                completed.get("automatic_results", []), snapshot_id=live_snapshot_id,
+                input_sha256=input_record.sha256,
+                geometric_bindings={row["geometric_id"]: row for row in live_capability.get("geometrics", [])},
+            )
+            stage_status = completed.get("diagnostics", {}).get("thin_steel")
+            if not finalize_phase and automatic:
+                raise DFMError("geometry_protocol_invalid", "An intermediate batch returned finalization measurements.")
+            if finalize_phase:
+                automatic_results[live_snapshot_id] = automatic
+                if stage_status is not None:
+                    postprocessing[live_snapshot_id] = stage_status
             for raw in raw_artifacts:
                 if (
                     not isinstance(raw, Mapping)
@@ -694,6 +717,8 @@ class OcctAnalyzer:
                     "input_sha256": input_record.sha256,
                     "fragment_refs": sorted(batch.fragment_refs),
                     "model_scan": model_scan,
+                    "automatic_results": automatic,
+                    "postprocessing": stage_status,
                     "results": [item.to_dict() for item in batch_results],
                 },
             )
@@ -735,6 +760,8 @@ class OcctAnalyzer:
                 "input_sha256": input_record.sha256,
                 "results": [item.to_dict() for item in results],
                 "model_scans": model_scans,
+                "automatic_results": automatic_results,
+                "postprocessing": postprocessing,
             },
         )
         return [

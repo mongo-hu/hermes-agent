@@ -55,6 +55,19 @@ class GeometricBatch:
                 result.setdefault(key, []).append(fragment)
         return result
 
+    def completes_snapshot_phase(self, plan: PlanRecord, completed: Collection[str]) -> bool:
+        """Only the last ordinary batch for this snapshot triggers automatic work.
+
+        Pending review/input fragments do not indefinitely block independent
+        postprocessing; the Worker still validates the recognition inventory.
+        """
+        finished = set(completed) | self.fragment_refs
+        return not any(
+            fragment.snapshot_id == self.snapshot_id and fragment.status == "ready"
+            and fragment.fragment_id not in finished
+            for fragment in plan.active_plan_fragments()
+        )
+
     def items(self) -> list[dict]:
         groups: dict[tuple[str, str], dict] = {}
         for fragment in self.fragments:

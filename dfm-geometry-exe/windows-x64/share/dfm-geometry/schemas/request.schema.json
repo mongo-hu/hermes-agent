@@ -292,6 +292,8 @@
         "hollow_boss",
         "blend",
         "chamfer",
+        "round_hole",
+        "irregular_hole",
         "isolated"
       ]
     },

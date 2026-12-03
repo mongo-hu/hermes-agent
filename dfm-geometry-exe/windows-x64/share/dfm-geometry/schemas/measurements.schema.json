@@ -10,6 +10,11 @@
     "snapshot_id": {"type": "string", "minLength": 1},
     "status": {"const": "completed"},
     "results": {"type": "array", "items": {"$ref": "#/$defs/geometricResult"}},
+    "automatic_results": {
+      "type": "array",
+      "description": "Automatic phase-finalization measurements, independent of requested rule operands; catalog G_WALL/RIB/HOLLOW_BOSS_SPACING_WID and SPACING_HEIGHT rows paired at the minimum-gap location, plus unresolved supports.",
+      "items": {"$ref": "#/$defs/geometricResult"}
+    },
     "artifacts": {"type": "array", "items": {"$ref": "#/$defs/artifact"}},
     "diagnostics": {"type": "object"}
   },
