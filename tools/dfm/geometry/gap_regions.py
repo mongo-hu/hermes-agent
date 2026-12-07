@@ -1,8 +1,9 @@
-"""Present coincident gap witnesses once while retaining each Check verdict."""
+"""Present each physical gap once while retaining every source Check verdict."""
 
 import hashlib
 import json
 import math
+import re
 
 from .automatic_results import THIN_STEEL_IDS
 
@@ -23,7 +24,33 @@ def gap_witness(row):
 
 
 def gap_region_id(row):
-    """Only coalesce the same snapshot and coincident 3D witness, never equal widths."""
+    """Use the Worker's topology/channel identity; legacy records keep a narrow fallback."""
+    if row.get("geometric_id") not in THIN_STEEL_IDS or row.get("status") != "ok":
+        return None
+    region = (row.get("quality") or {}).get("gap_region")
+    if region is not None:
+        from ..errors import DFMError
+        def string_ids(value, *, allow_empty=True):
+            return (isinstance(value, list) and (allow_empty or bool(value))
+                    and all(isinstance(i, str) and i for i in value) and len(value) == len(set(value)))
+        direction = region.get("draw_direction") if isinstance(region, dict) else None
+        if (not isinstance(region, dict) or region.get("identity_version") != "topology-channel/1"
+            or not isinstance(region.get("region_id"), str)
+            or re.fullmatch(r"gap_region_[0-9a-f]{24}", region["region_id"]) is None
+            or not isinstance(region.get("side_face_indices"), list) or len(region["side_face_indices"]) != 2
+            or any(not isinstance(side, list) or not side or any(
+                isinstance(i, bool) or not isinstance(i, int) or i < 1 for i in side
+            ) for side in region["side_face_indices"])
+            or not isinstance(region.get("floor_face_indices"), list)
+            or any(isinstance(i, bool) or not isinstance(i, int) or i < 1 for i in region["floor_face_indices"])
+            or not string_ids(region.get("forming_scope_ids"))
+            or not string_ids(region.get("source_component_ids"), allow_empty=False)
+            or "draw_direction" not in region
+            or (direction is not None and (not isinstance(direction, list) or len(direction) != 3
+                or any(isinstance(v, bool) or not isinstance(v, (int, float)) or not math.isfinite(v) for v in direction)))
+            or (row.get("quality") or {}).get("measurement_instance_id") not in region.get("source_component_ids", [])):
+            raise DFMError("geometry_protocol_invalid", "Invalid Worker gap region identity.")
+        return region["region_id"]
     points = gap_witness(row)
     refs = (row.get("evidence") or {}).get("geometry_refs") or []
     if not points or not refs:
@@ -58,6 +85,7 @@ def attach_gap_regions(issues, measurements):
             key = (row.get("feature_id"), row["quality"].get("measurement_instance_id"),
                    row["provenance"].get("source_snapshot_id"))
             pair = paired[key]
+            issue["source_snapshot_id"] = row["provenance"].get("source_snapshot_id")
             issue["gap_measurements"] = {
                 name: {"value": r.get("value") if r.get("status") == "ok" else None,
                        "status": r.get("status"), "reason": r.get("reason"), "unit": r.get("unit")}
@@ -65,21 +93,63 @@ def attach_gap_regions(issues, measurements):
             }
 
 
+def _unique_dicts(values):
+    return list({json.dumps(v, sort_keys=True): v for v in values}.values())
+
+
+def _related_checks(members):
+    checks = {}
+    for row in members:
+        check_id = row.get("check_id") or row.get("issue_type_id")
+        check = checks.setdefault(check_id, {"check_id": check_id,
+            "label": row.get("issue_type_label") or check_id, "rules": [], "evaluation_ids": []})
+        metric = row.get("metric") or row
+        identity = {k: metric.get(k) for k in ["rule_id", "rule_version", "rule_hash", "actual", "actual_unit", "expected", "operator"]}
+        rule = next((r for r in check["rules"] if r["verdict"] == identity), None)
+        if rule is None:
+            rule = {"verdict": identity, "evaluation_ids": []}
+            check["rules"].append(rule)
+        evaluation_id = row.get("id") or row.get("evaluation_id")
+        check["evaluation_ids"].append(evaluation_id)
+        rule["evaluation_ids"].append(evaluation_id)
+    return list(checks.values())
+
+
 def group_gap_issues(issues):
-    """Collapse only report navigation/pages; all source verdicts remain in related_issues."""
+    """One presentation shared by list, counts, report prose and unioned 3D support."""
     displayed, grouped = [], {}
     for issue in issues:
         region = issue.get("physical_region_id")
         if not region:
             displayed.append(issue)
             continue
-        if region not in grouped:
+        key = (issue.get("source_snapshot_id"), region)
+        if key not in grouped:
             representative = {**issue, "related_issues": []}
-            grouped[region] = representative
+            grouped[key] = representative
             displayed.append(representative)
-        grouped[region]["related_issues"].append(issue)
-    for issue in grouped.values():
-        labels = list(dict.fromkeys(row.get("issue_type_label") or row.get("check_id")
-                                    for row in issue["related_issues"]))
-        issue["title"] = "薄钢区域 · " + "、".join(labels)
+        grouped[key]["related_issues"].append(issue)
+    for ordinal, issue in enumerate(grouped.values(), start=1):
+        members = issue["related_issues"]
+        # Width and height stay paired to ONE source observation. Never combine
+        # the minimum width of one sample with the maximum height of another.
+        def rank(row):
+            pair = row.get("gap_measurements", {})
+            width = pair.get("width", {}).get("value")
+            return (width if isinstance(width, (int, float)) else math.inf,
+                    pair.get("height", {}).get("status") != "ok")
+        issue.update(min(members, key=rank))
+        issue["related_issues"] = members
+        issue["related_checks"] = _related_checks(members)
+        issue["title"] = f"薄钢区域 {ordinal}"
+        issue["issue_type_id"], issue["issue_type_label"] = "thin_steel", "薄钢问题"
+        issue["source_evaluation_ids"] = [r.get("id") or r.get("evaluation_id") for r in members]
+        issue["feature_refs"] = sorted({ref for r in members for ref in r.get("feature_refs", [])})
+        refs = _unique_dicts([ref for r in members for ref in r.get("geometry_refs", r.get("localization", {}).get("geometry_refs", []))])
+        triangles = _unique_dicts([ref for r in members for ref in r.get("triangle_refs", r.get("localization", {}).get("triangle_refs", []))])
+        issue["geometry_refs"], issue["triangle_refs"] = refs, triangles
+        issue["localization"] = {**issue.get("localization", {}), "geometry_refs": refs, "triangle_refs": triangles}
+        # One representative screenshot per region; all originals stay in the
+        # related verdicts. This avoids a gallery of the same view per Check.
+        issue["images"] = list(issue.get("images") or [])[:1]
     return displayed

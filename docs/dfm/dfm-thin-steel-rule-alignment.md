@@ -4,7 +4,7 @@
 
 ## 1. 核对结论与依据
 
-2026-12-07：`gap.stp` 真实复算保留六条失败规则判定，归组为两处薄钢风险区域；间隙约 0.316、0.323 mm，同处高度为 13、8 mm。报告补齐嵌套面引用、无标量场测量线截图、正式 Check 中文分类及可滚动统计；Desktop 按物理区域折叠关联判定。跨面仅合并重合三维见证，不按相同数值合并。原始 Check 判定不丢失，扫描 partial 也不改为通过。
+2026-12-07：`gap.stp` 真实复算保留六条失败规则判定，归组为两处薄钢风险区域；间隙约 0.316、0.323 mm，同处高度为 13、8 mm。报告补齐嵌套面引用、无标量场测量线截图及统一薄钢分类。当前使用 Worker `quality.gap_region` 的拓扑通道身份，替代仅按重合见证归组；Desktop、报告统计、明细、结论、建议及 Agent 文案输入共用同一展示分组。每处只显示一次，关联 Check 折叠保留，3D 定位高亮来源面并集。原始 Check 判定不丢失，扫描 partial 也不改为通过。
 
 审查基线规则包已有薄钢内容。本期相邻结构缝隙对应 **7 个 Check、14 条规则、14 个 G**；另有圆孔自身、槽自身两个 Check，各两条规则，合计 **9 个 Check、18 条规则**。
 
@@ -18,12 +18,12 @@ Worker 与 Hermes 已对齐主体壁、筋、带孔 Boss 的六个正式 G，运
 | 内容 SHA-256 | `cf883da1bc797e7dcc95e714d36a2d424dca71500351bb0444c79ab722709db2` |
 | 一致性检查 | 远程包通过哈希和现行 Schema 校验；本地数据库哈希、归档 JSON 与远程内容一致；配置未固定旧 snapshot |
 | 本轮构建 Worker | `occt-dfm-geometry-3.4.2`，bundle 2.13.0；`out/build/session-v2/dfm-geometry.exe` |
-| 本轮构建指纹 | `ed75bbd1ed538e12fa50fc8a29ebb42595b3549373d00546f2b20970884fcf2b` |
+| 本轮构建指纹 | `c00ec08654c2456c7143b14ebaa7faba5b5dd4d7b003fc20cd3d2db9ecf60f28` |
 | 当前公开薄钢 G | WALL、RIB、HOLLOW_BOSS 三类的 `*_SPACING_WID`、`*_SPACING_HEIGHT`，共六个，见第 2 节 |
 | 直接解析结果 | 用现有 Hermes `_resolve_operand_capability()` 与本轮能力核对，三类六个 G 均直接匹配；其余八个间距 G 暂不发布 |
 | 本机安装状态 | `D:/workspace/occt-worker/out/install/hermes-subprocess/bin/dfm-geometry.exe` 已安装本轮构建 |
 | Hermes 随仓包 | `dfm-geometry-exe/windows-x64/dfm-geometry.exe` 已同步完整 EXE、DLL 和 Schema，59 个文件哈希一致；静态能力与 EXE 一致 |
-| EXE SHA-256 | `1564528cd7cfc08163fed90824f4f76c65d17652a29772ed1b5eecb634afc7dc` |
+| EXE SHA-256 | `0ddfe80e6f5662653069160ad4868c156834778940474f848b3536b789c9041f` |
 | Hermes 接入状态 | 六个 G 的自动结果校验已同步；规则依赖同批提交，经既有测量、EvaluationCase 与 Finding 链路消费，自动事实副本不重复计问题 |
 
 读取地址为配置的 Mold 后端 `/v1/dfm/publications/latest` 及其 artifact_url。当前数据库为 `%HERMES_HOME%/workspace/dfm/ontology/dfm-ontology.sqlite3`，对应包位于 `ontology/packages/RS_INJECTION_MOLDING_BASE@V1.0.15.json`。
@@ -73,7 +73,7 @@ Worker 公开类别为 `blend`、`chamfer`、`hollow_boss`、`main_wall`、`rib`
 | --- | --- | --- | --- |
 | t | “临近钢料宽度” | 已识别结构侧面之间、位于塑料外部且无遮挡的局部三维最小净距 | 在本体 definition 中明确本期采用产品外部缝隙作为薄钢候选；不能当成产品壁厚、孔间塑料厚度或已验证模具实体厚度 |
 | H | “临近钢料高度” | 最小 t 见证位置所在竖截面中，沿确认退出方向，从共同底部至开口的投影高度 | 已确认采用此处高度；不复用整个筋高、柱高或模型包围盒高度 |
-| H 的可计算条件 | 未详细定义 | 当前要求两侧开口高度相符、能够确定共同底部；否则高度缺失 | 保留非 ok 状态和原因，不填 0，不用整个特征高度替代 |
+| H 的可计算条件 | 未详细定义 | 验证两侧有效共同区间及共同底部，取较短侧有效开口；不要求两侧等高 | 无法确认共同支撑时保留非 ok 状态和原因，不填 0，不用整个特征高度替代 |
 | 一条缝隙的代表值 | 本期约定已明确 | 每个局部通道取最小 t 与该处 H | 按同一 `measurement_instance_id` 配对；本期不搜索整段最大 H/t |
 
 例如同一条局部缝隙测得最小 t=0.8 mm，该位置的底部至开口高度 H=8 mm，则宽、高两行共享物理实例 ID。H 不随意替换为其他位置的高度。Worker 的 `quality.height_definition` 为 `local_section_at_minimum_gap_floor_to_confirmed_opening`。本期不扩大到整段最不利 H/t；其他结果场景后续处理，已有未解析状态保持。t ≥ 10 mm 不保留的约定继续有效。
@@ -109,7 +109,11 @@ Worker 公开类别为 `blend`、`chamfer`、`hollow_boss`、`main_wall`、`rib`
 
 ## 7. 验证与后续顺序
 
-2026-12-07 修复验证：Agent 报告、证据和 Viewer 共 64 项 Python 回归通过，安装版 Worker 相关端到端文件 12 项通过；Desktop 相关测试 32 项及 TypeScript 构建类型检查通过。Worker 薄钢原生回归 29 个用例、370 条断言，v2 契约 21 项通过。真实 `gap.stp` 复算、HTML 浏览器检查和三维定位通过，截图及两处区域均可见。
+2026-12-07 物理区域归组验证：Agent 报告、编辑上下文、证据和 Viewer 共 52 项 Python 回归通过，安装版 Worker 相关端到端文件 12 项通过；Desktop 相关测试 35 项通过，包含服务端代表项变化、初始及点击定位来源面并集。Worker 薄钢原生回归 30 个用例、380 条断言，v2 契约 21 项及 Schema 一致性通过。真实 `gap.stp` 复算保留 51 条失败判定，展示为 47 个问题，其中薄钢 6 条归为 2 处，各关联 2 项 Check。
+
+Desktop 完整 `npm run build --workspace apps/desktop` 通过，包含 TypeScript、Vite、Electron 打包与产物检查。真实 HTML 浏览器验收通过：47 个问题页中只有 2 个薄钢页，摘要计数与结论一致；Boss 区域定位包含面 13、18、19、20，证据图正常加载，Preview 编辑包装保留全部 50 页且无脚本错误。测试没有启用人工 Electron 聊天全流程验收，3 项该类条件用例按配置跳过。
+
+此前同日高度与截图修复为 64 项 Python、32 项 Desktop、29 个原生用例和 21 项契约回归；属于 `/5` 构建记录，不与本轮测试计数相加。
 
 历史记录：2026-12-03 为 67 项 Python、25 项 Desktop 回归及安装版相关端到端 12 项；当时 Worker 重构合并验证为 114 个原生用例、12174 条断言及 21 个 v2 契约用例。此前 52 项 Hermes 测试为改名前记录，不混入本轮计数。
 
@@ -123,7 +127,10 @@ Worker 公开类别为 `blend`、`chamfer`、`hollow_boss`、`main_wall`、`rib`
 | t=1.2、H=2 | 淬火硬钢按第一分支通过；预硬钢因 t<1.5 不满足合格分支；不改变几何值 |
 | 同一 Feature 两个 GAP、一个 GAP 两个 Feature | 以物理实例配对分别运算，不能混合取宽、高；计算和几何证据可复用 |
 | t=9.999 / 10.000 / 10.001 | 只保留第一项；其他项只有范围/完成摘要，不伪造 G 数值 |
-| 缺方向、缺底部、高低开口 | H 缺失并保留原因；需要 H/t 的分支不可按 H=0 判断 |
+| 缺方向、缺共同底部 | H 缺失并保留原因；需要 H/t 的分支不可按 H=0 判断 |
+| 高低开口但有效区间重合 | 共同底部至较短侧有效开口计算 H，不使用较长侧总高度 |
+| 一处缝隙关联多项 Check、柱面拆分 | 原始测量及判定保留，物理区域只展示一次；相同来源判定折叠，定位合并全部支撑面 |
+| 同一面对存在两个不连通通道 | 两个区域分别展示，不因侧面和底面相同或最小值相同而误合并 |
 | 缺钢材 | 几何仍完成；规则选择等待必要输入 |
 | 识别覆盖不足、取消、预算耗尽 | 阶段状态可追溯，不把空结果当无风险 |
 | 一条通道其他位置的高度不同 | 本期只取最小间隙位置的高度，不扩大测量范围 |

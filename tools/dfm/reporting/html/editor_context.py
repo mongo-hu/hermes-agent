@@ -9,6 +9,7 @@ from hashlib import sha256
 import json
 
 from ...errors import DFMError
+from ...geometry.gap_regions import group_gap_issues
 
 REPORT_CONTEXT_MAX_CHARS = 6500
 _RECORD_MAX_CHARS = 3200
@@ -47,6 +48,15 @@ def _editor_value(value):
 def editor_runtime(runtime):
     result = {key: value for key, value in runtime.items() if key not in {"resources", "result_manifest"}}
     result["report"] = {key: value for key, value in runtime.get("report", {}).items() if key != "result_manifest"}
+    report = result["report"]
+    if isinstance(report.get("issues"), list):
+        report["issues"] = [
+            {key: value for key, value in issue.items() if key != "related_issues"}
+            for issue in group_gap_issues(report["issues"])
+        ]
+        # The editorial list is already grouped. Raw sources and every Check's
+        # numeric verdict remain in source_evaluation_ids and related_checks.
+        report.pop("display_issues", None)
     return _editor_value(result)
 
 
@@ -103,6 +113,7 @@ def report_editor_context(result, *, cursor=None):
             "combine all required_issue_ids and all Runtime facts across pages. For split text, concatenate by text_offset. "
             "Geometry counts and face assignment classes summarize display evidence only; numerical outcomes, coverage, "
             "uncertainty, issue IDs and drawing notes are preserved. Full rendering evidence remains server-side. "
+            "A thin-steel region is one issue; related_checks are its source checks, not extra issues. "
             "Do not use terminal/read-file. Partial or indeterminate checks never imply a pass."
         ),
     }

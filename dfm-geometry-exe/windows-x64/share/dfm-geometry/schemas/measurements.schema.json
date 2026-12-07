@@ -50,7 +50,7 @@
             "field_refs": {"type": "array", "uniqueItems": true, "items": {"type": "string", "minLength": 1}}
           }
         },
-        "quality": {"type": ["object", "null"]},
+        "quality": {"type": ["object", "null"], "properties": {"gap_region": {"$ref": "https://hermes.local/dfm/geometry/session-v2.schema.json#/$defs/gap_region"}}},
         "reason": {"type": ["string", "null"]},
         "provenance": {
           "type": "object",

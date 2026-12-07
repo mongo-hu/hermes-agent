@@ -4,6 +4,7 @@ import {
   classifyViewerIssueType,
   formatViewerValue,
   groupViewerGapRegions,
+  presentViewerIssues,
   summarizeViewerIssueTypes
 } from './dfm-viewer-issues'
 
@@ -31,6 +32,19 @@ const CHECK_LABELS_ZH = {
 }
 
 describe('thin steel regions', () => {
+  it('uses one card and the union of both split supports without joining other snapshots', () => {
+    const raw = [
+      { check_id: 'C_WALL_SPACING', physical_region_id: 'R1', source_snapshot_id: 'S1', geometry_refs: [{index:19}] },
+      { check_id: 'C_HOLLOW_BOSS_SPACING', physical_region_id: 'R1', source_snapshot_id: 'S1', geometry_refs: [{index:20}] },
+      { check_id: 'C_RIB_SPACING', physical_region_id: 'R2', source_snapshot_id: 'S1', geometry_refs: [{index:15}] },
+      { check_id: 'C_WALL_SPACING', physical_region_id: 'R1', source_snapshot_id: 'S2', geometry_refs: [{index:19}] }
+    ]
+    const display = presentViewerIssues(raw)
+    expect(display).toHaveLength(3)
+    expect(display[0].geometry_refs).toEqual([{index:19}, {index:20}])
+    expect(summarizeViewerIssueTypes(display)).toEqual([{issue_type_id:'thin_steel', label:'薄钢问题', count:3}])
+    expect(raw).toHaveLength(4)
+  })
   it('groups coincident regions without dropping related Check verdicts', () => {
     const wall = { check_id: 'C_WALL_SPACING', physical_region_id: 'gap-1' }
     const boss = { check_id: 'C_HOLLOW_BOSS_SPACING', physical_region_id: 'gap-1' }

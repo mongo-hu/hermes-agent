@@ -22,6 +22,7 @@ from agent.context_references import parse_context_references
 from hermes_constants import get_hermes_home
 
 from .analyzers.base import AnalyzerContext, CancellationToken
+from .geometry.gap_regions import group_gap_issues
 from .analyzers.fusion import GLOBAL_OBSERVATION_KINDS
 from .analyzers.occt import discover_geometry_executable
 from .analyzers.registry import AnalyzerRegistry, build_default_registry
@@ -6026,7 +6027,7 @@ class DFMService:
                 "report_input_invalid",
                 "The HTML report Runtime contains duplicate issue IDs.",
             )
-        return ids
+        return [issue["id"] for issue in group_gap_issues(issues)]
 
     def close(self) -> None:
         if self._ontology_background_sync is not None:

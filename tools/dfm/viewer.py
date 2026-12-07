@@ -20,7 +20,7 @@ from .measurement_evaluability import manual_review_results
 from .feature_exclusions import active_features, excluded_feature_ids, without_excluded_relationships
 from .geometry.artifact_metadata import inspect_geometry_file
 from .issue_types import classify_issue_type, summarize_issue_types
-from .geometry.gap_regions import attach_gap_regions
+from .geometry.gap_regions import attach_gap_regions, group_gap_issues
 from .runtime.result_documents import SMALL_RESULT_KINDS, read_result_document
 
 
@@ -241,6 +241,11 @@ def materialize_viewer_manifest(
             "actual": evaluation.get("actual"),
             "expected": evaluation.get("expected"),
             "operator": str(evaluation.get("operator") or ""),
+            "rule_id": evaluation.get("rule_id"),
+            "rule_version": evaluation.get("rule_version"),
+            "rule_hash": evaluation.get("rule_hash"),
+            "actual_unit": evaluation.get("actual_unit"),
+            "feature_refs": list(evaluation.get("feature_refs", [])),
             "measurement_ids": measurement_ids,
             "geometry_refs": refs,
             "triangle_refs": triangle_refs,
@@ -275,6 +280,7 @@ def materialize_viewer_manifest(
         issues.append(issue)
 
     attach_gap_regions(issues, measurements)
+    display_issues = group_gap_issues(issues)
     features: list[dict[str, Any]] = []
     for item in features_payload.get("features", []):
         if not isinstance(item, dict) or not item.get("feature_id"):
@@ -357,9 +363,11 @@ def materialize_viewer_manifest(
         ),
         "manual_review_count": len(review_results),
         "manual_review_results": review_results,
-        "issue_count": len(issues),
-        "issue_type_counts": summarize_issue_types(issues),
+        "issue_count": len(display_issues),
+        "failed_evaluation_count": len(issues),
+        "issue_type_counts": summarize_issue_types(display_issues),
         "issues": issues,
+        "issue_groups": display_issues,
         "feature_count": len(features),
         "features": features,
     }

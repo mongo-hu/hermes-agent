@@ -290,8 +290,9 @@ def normalize_contracts(llm_path, runtime_path):
         for item in report_issues
         if isinstance(item, dict) and item.get("id")
     }
-    missing_copy = sorted(set(runtime_by_id) - set(copy_by_id))
-    orphan_copy = sorted(set(copy_by_id) - set(runtime_by_id))
+    displayed_ids = {issue["id"] for issue in group_gap_issues(report_issues)}
+    missing_copy = sorted(displayed_ids - set(copy_by_id))
+    orphan_copy = sorted(set(copy_by_id) - displayed_ids)
     if missing_copy or orphan_copy:
         details = []
         if missing_copy:
@@ -324,7 +325,7 @@ def normalize_contracts(llm_path, runtime_path):
         if issue.get("images") or issue.get("image"):
             continue
         metadata = global_metadata_by_id[issue_id]
-        issue_type_id, issue_type_label = classify_issue_type(
+        issue_type_id, issue_type_label = ("thin_steel", "薄钢问题") if issue.get("physical_region_id") else classify_issue_type(
             issue.get("check_id") or issue.get("issue_type_id"), issue.get("code")
         )
         global_issues.append(
@@ -425,6 +426,14 @@ def _metric_expected(metric):
 
 
 def _metric_summary(issue):
+    if issue.get("related_checks"):
+        pair = issue.get("gap_measurements", {})
+        width, height = pair.get("width", {}), pair.get("height", {})
+        values = []
+        if width.get("status") == "ok": values.append(f"最小间隙 {compact_number(width['value'])} mm")
+        if height.get("status") == "ok": values.append(f"同处高度 {compact_number(height['value'])} mm")
+        values.append(f"{len(issue['related_checks'])} 项关联检查未通过，详见折叠判定")
+        return "；".join(values) + "。"
     metric = issue.get("metric")
     if not isinstance(metric, dict):
         return str(issue.get("message") or "未提供结构化判定结果。")
@@ -449,6 +458,8 @@ def _metric_summary(issue):
 
 def _issue_recommendation(issue):
     """Prefer the published rule's advice; use its threshold when none exists."""
+    if issue.get("physical_region_id"):
+        return "调整该缝隙或相邻结构，并按关联规则复核最小间隙及同处局部高度。"
     recommendation = str(issue.get("recommendation") or "").strip()
     if recommendation and recommendation != "Correct the highlighted geometry and rerun the same plan.":
         return recommendation
@@ -553,7 +564,7 @@ def generate_html(llm_jsonl_path, runtime_jsonl_path, output_html_path, vendor_d
     # Split issues based on images
     issues_with_evidence = []
     issues_without_evidence = []
-    for issue in issues:
+    for issue in display_issues:
         raw_images = issue.get("images")
         values = list(raw_images) if isinstance(raw_images, list) else []
         if issue.get("image") and issue.get("image") not in values:
@@ -572,7 +583,9 @@ def generate_html(llm_jsonl_path, runtime_jsonl_path, output_html_path, vendor_d
 
     # Compact UI index used by issue navigation and the readable trace drawer.
     issue_ui_data = {}
-    for issue in issues:
+    ui_issues = {i["id"]: i for i in issues}
+    ui_issues.update({i["id"]: i for i in display_issues})
+    for issue in ui_issues.values():
         issue_id = str(issue.get("id") or "DFM")
         code = str(issue.get("code") or "")
         metric = issue.get("metric") if isinstance(issue.get("metric"), dict) else {}
@@ -581,10 +594,10 @@ def generate_html(llm_jsonl_path, runtime_jsonl_path, output_html_path, vendor_d
         image_names = list(issue.get("images") or []) if isinstance(issue.get("images"), list) else []
         if issue.get("image") and issue.get("image") not in image_names:
             image_names.append(issue.get("image"))
-        issue_type_id, issue_type_label = classify_issue_type(
+        issue_type_id, issue_type_label = ("thin_steel", "薄钢问题") if issue.get("physical_region_id") else classify_issue_type(
             issue.get("check_id") or issue.get("issue_type_id"), code
         )
-        triangle_refs = []
+        triangle_refs = list(issue.get("triangle_refs") or [])
         seen_triangles = set()
         for patch in patches_by_issue.get(issue_id, []):
             for ref in patch.get("triangle_refs", []):
@@ -1215,16 +1228,16 @@ def generate_html(llm_jsonl_path, runtime_jsonl_path, output_html_path, vendor_d
 
     # A failed Check is a problem. Severity is deliberately not used by the
     # current report; classify the failed results by business Check instead.
-    issue_type_counts = summarize_issue_types(issues)
+    issue_type_counts = summarize_issue_types(display_issues)
     type_palette = ["D92D20", "087E8B", "7A5AF8", "DC6803", "1570A6", "667085"]
     issue_type_colors = {
         item["issue_type_id"]: type_palette[index % len(type_palette)]
         for index, item in enumerate(issue_type_counts)
     }
-    summary_cards = [("问题总数", len(issues), "14213D")]
+    summary_cards = [("问题总数", len(display_issues), "14213D")]
     gap_regions = {i["physical_region_id"] for i in issues if i.get("physical_region_id")}
     if gap_regions:
-        summary_cards.append(("薄钢风险区域", len(gap_regions), "D92D20"))
+        summary_cards.append(("未通过判定", len(issues), "667085"))
     summary_cards.extend(
         (
             item["label"],
@@ -1346,7 +1359,7 @@ def generate_html(llm_jsonl_path, runtime_jsonl_path, output_html_path, vendor_d
     page = 3
     issue_ids = [str(item.get("id") or "DFM") for item in display_issues]
     for issue_index, issue in enumerate(display_issues):
-        issue_type_id, issue_type_label = classify_issue_type(
+        issue_type_id, issue_type_label = ("thin_steel", "薄钢问题") if issue.get("physical_region_id") else classify_issue_type(
             issue.get("check_id") or issue.get("issue_type_id"),
             issue.get("code"),
         )
@@ -1460,14 +1473,16 @@ def generate_html(llm_jsonl_path, runtime_jsonl_path, output_html_path, vendor_d
             if width or height:
                 height_text = f'{compact_number(height["value"])} mm' if height.get("status") == "ok" else "待确定"
                 metrics_html += f'<div style="font-size:9pt;color:#475467">间隙 t：{compact_number(width.get("value"))} mm<br>局部高度 H：{height_text}</div>'
+            checks = issue.get("related_checks", [])
             rows = ''.join(
                 '<li><button type="button" style="border:0;background:none;color:#087E8B;cursor:pointer;text-align:left" '
-                f'onclick="openTraceDrawer(\'{html_lib.escape(row["id"], quote=True)}\')">'
-                f'{html_lib.escape(row.get("issue_type_label") or row["check_id"])} · '
-                f'{html_lib.escape(str(row["metric"].get("rule_id", "")))}</button></li>'
-                for row in related
+                f'onclick="openTraceDrawer(\'{html_lib.escape(row["evaluation_ids"][0], quote=True)}\')">'
+                f'{html_lib.escape(str(check["label"]))} · '
+                f'{html_lib.escape(str(row["verdict"].get("rule_id") or "判定"))}'
+                f'（来源 {len(row["evaluation_ids"])} 条）</button></li>'
+                for check in checks for row in check["rules"]
             )
-            metrics_html += f'<details style="font-size:9pt;max-height:90px;overflow:auto"><summary>关联规则：{len(related)} 条独立判定</summary><ul style="padding-left:12px">{rows}</ul></details>'
+            metrics_html += f'<details style="font-size:9pt;max-height:90px;overflow:auto"><summary>关联检查：{len(checks)} 项 · 原始判定 {len(related)} 条</summary><ul style="padding-left:12px">{rows}</ul></details>'
         metrics_html += '</div>\n'
         html += metrics_html
 
@@ -1549,7 +1564,8 @@ def generate_html(llm_jsonl_path, runtime_jsonl_path, output_html_path, vendor_d
     summary_paragraph = (
         f"本次共完成 {stats.get('measurement_count', 0)} 项几何测量、"
         f"{stats.get('evaluation_count', 0)} 项规则评估，"
-        f"其中 {len(issues)} 项未通过。每个问题页均列出本次实测值、单位、"
+        + (f"其中 {len(issues)} 项判定未通过，归组为 {len(display_issues)} 个问题。" if gap_regions else f"其中 {len(issues)} 项未通过。")
+        + "每个问题页均列出本次实测值、单位、"
         "规则阈值和对应的模型溯源；无截图不代表没有测量结果。"
         + (
             " 本报告为阶段结果，仍有待确认、未覆盖或无法判定的检查项，不能视为全部通过。"
@@ -1560,12 +1576,12 @@ def generate_html(llm_jsonl_path, runtime_jsonl_path, output_html_path, vendor_d
     core_risks_html = "".join(
         f'<li style="margin-bottom:8px;"><strong>{html_lib.escape(str(issue.get("title") or issue.get("check_id") or issue.get("code") or "DFM"))}</strong>：'
         f'{html_lib.escape(_metric_summary(issue))}</li>'
-        for issue in issues
+        for issue in display_issues
     )
     optimization_roadmap_html = "".join(
         f'<li style="margin-bottom:8px;"><strong>{html_lib.escape(str(issue.get("title") or issue.get("check_id") or "DFM"))}</strong>：'
         f'{html_lib.escape(_issue_recommendation(issue))}</li>'
-        for issue in issues
+        for issue in display_issues
     )
     if not issues:
         core_risks_html = (
@@ -1625,9 +1641,7 @@ def generate_html(llm_jsonl_path, runtime_jsonl_path, output_html_path, vendor_d
 
     # --- NO EVIDENCE MODAL ---
     skipped_items_html = ""
-    global_issues = insights.get("global_issues", [])
-    if not global_issues:
-        global_issues = issues_without_evidence # Fallback
+    global_issues = issues_without_evidence
 
     for idx, iss in enumerate(global_issues):
         s_title = iss.get("title", iss.get("rule_id", "未命名规则"))
@@ -1636,7 +1650,7 @@ def generate_html(llm_jsonl_path, runtime_jsonl_path, output_html_path, vendor_d
             iss.get("code"),
         )
         s_color = issue_type_colors.get(s_type_id, "D92D20")
-        s_desc = iss.get("description", "无详细说明")
+        s_desc = _metric_summary(iss)
 
         iss_json = json.dumps(iss, ensure_ascii=False)
         iss_b64 = base64.b64encode(iss_json.encode('utf-8')).decode('utf-8')

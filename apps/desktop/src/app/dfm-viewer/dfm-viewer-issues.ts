@@ -4,6 +4,7 @@ export interface IssueTypeSource {
   issue_type_label?: string
   metric_id?: string
   physical_region_id?: string
+  source_snapshot_id?: string
 }
 
 export interface ViewerIssueTypeCount {
@@ -61,6 +62,7 @@ export function formatViewerValue(value: unknown): string {
 }
 
 export function classifyViewerIssueType(issue: IssueTypeSource): [string, string] {
+  if (issue.physical_region_id) return ['thin_steel', '薄钢问题']
   const checkId = issue.check_id?.trim() ?? ''
   const metricId = issue.metric_id?.trim() ?? ''
   const issueTypeId = issue.issue_type_id?.trim() || checkId || metricId || 'check.unknown'
@@ -128,9 +130,30 @@ export function groupViewerGapRegions<T extends IssueTypeSource>(issues: T[]) {
   const groups = new Map<string, T[]>()
   for (const issue of issues) {
     if (!issue.physical_region_id) continue
-    const members = groups.get(issue.physical_region_id) ?? []
+    const key = JSON.stringify([issue.source_snapshot_id ?? '', issue.physical_region_id])
+    const members = groups.get(key) ?? []
     members.push(issue)
-    groups.set(issue.physical_region_id, members)
+    groups.set(key, members)
   }
   return Array.from(groups, ([regionId, members]) => ({ regionId, members }))
+}
+
+export function presentViewerIssues<T extends IssueTypeSource & { geometry_refs: unknown[]; triangle_refs?: unknown[] }>(issues: T[]): T[] {
+  const grouped = new Map<string, T>()
+  const presented: T[] = []
+  const unique = (refs: unknown[]) => Array.from(new Map(refs.map(ref => [JSON.stringify(ref), ref])).values())
+  for (const issue of issues) {
+    if (!issue.physical_region_id) { presented.push(issue); continue }
+    const key = JSON.stringify([issue.source_snapshot_id ?? '', issue.physical_region_id])
+    const prior = grouped.get(key)
+    if (prior) {
+      prior.geometry_refs = unique([...prior.geometry_refs, ...issue.geometry_refs])
+      prior.triangle_refs = unique([...(prior.triangle_refs ?? []), ...(issue.triangle_refs ?? [])])
+    } else {
+      const representative = { ...issue }
+      grouped.set(key, representative)
+      presented.push(representative)
+    }
+  }
+  return presented
 }

@@ -70,11 +70,11 @@ def classify_issue_type(check_id: object, metric_id: object) -> tuple[str, str]:
 
 
 def summarize_issue_types(issues: Iterable[Mapping[str, Any]]) -> list[dict[str, Any]]:
-    """Count failed issues by business Check without consulting severity."""
+    """Count presented issues by Check or physical gap, without severity."""
 
     counts: dict[str, dict[str, Any]] = {}
     for issue in issues:
-        issue_type_id, label = classify_issue_type(
+        issue_type_id, label = ("thin_steel", "薄钢问题") if issue.get("physical_region_id") else classify_issue_type(
             issue.get("check_id") or issue.get("issue_type_id"),
             issue.get("metric_id") or issue.get("code"),
         )

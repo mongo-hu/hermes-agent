@@ -37,6 +37,7 @@ import {
   classifyViewerIssueType,
   formatViewerValue,
   groupViewerGapRegions,
+  presentViewerIssues,
   summarizeViewerIssueTypes,
   type ViewerIssueTypeCount
 } from './dfm-viewer-issues'
@@ -54,6 +55,13 @@ interface ViewerIssue {
   issue_type_id?: string
   issue_type_label?: string
   physical_region_id?: string
+  source_snapshot_id?: string
+  related_checks?: {
+    check_id: string
+    label: string
+    evaluation_ids: string[]
+    rules: { verdict: { rule_id?: string; actual?: unknown; expected?: unknown; operator?: string; actual_unit?: string }; evaluation_ids: string[] }[]
+  }[]
   title: string
 }
 
@@ -80,6 +88,7 @@ interface ViewerManifest {
   issue_count: number
   issue_type_counts?: ViewerIssueTypeCount[]
   issues: ViewerIssue[]
+  issue_groups?: ViewerIssue[]
   scene_path: string
   scope_id: string
   project_revision?: number
@@ -771,7 +780,7 @@ export function DfmViewerPane({ embedded = false, showPopout = embedded, target,
         setScene(nextScene)
         setTopologyFaces(topology.faces)
         setTopologyEdges(topology.edges ?? [])
-        const initialIssueId = nextManifest.issues[0]?.evaluation_id ?? null
+        const initialIssueId = (nextManifest.issue_groups ?? presentViewerIssues(nextManifest.issues))[0]?.evaluation_id ?? null
         const initialFeatureId = initialIssueId ? null : (nextManifest.features?.[0]?.feature_id ?? null)
         setActiveIssueId(initialIssueId)
         setActiveFeatureId(initialFeatureId)
@@ -789,8 +798,6 @@ export function DfmViewerPane({ embedded = false, showPopout = embedded, target,
       cancelled = true
     }
   }, [reloadRequest, target.manifestPath, target.projectId, target.revision, target.status, editingGeometry])
-
-  const activeIssue = manifest?.issues.find(issue => issue.evaluation_id === activeIssueId) ?? null
 
   const activeFeatures = useMemo(() => {
     const highlighted = new Set(highlightedFeatureIds)
@@ -881,14 +888,16 @@ export function DfmViewerPane({ embedded = false, showPopout = embedded, target,
     }
   }, [analysisCompleted, clarificationRequestId])
 
+  const displayIssues = useMemo(() => manifest?.issue_groups ?? presentViewerIssues(manifest?.issues ?? []), [manifest])
+  const activeIssue = displayIssues.find(issue => issue.evaluation_id === activeIssueId) ?? null
   const issueFacesById = useMemo(
     () =>
       new Map(
-        (manifest?.issues ?? []).map(
+        displayIssues.map(
           issue => [issue.evaluation_id, resolveGeometryRefFaceIndices(issue.geometry_refs)] as const
         )
       ),
-    [manifest]
+    [displayIssues]
   )
 
   const featureFacesById = useMemo(
@@ -901,20 +910,8 @@ export function DfmViewerPane({ embedded = false, showPopout = embedded, target,
     [manifest]
   )
 
-  const issueTypeCounts = useMemo(() => {
-    if (manifest?.issue_type_counts?.length) {
-      return manifest.issue_type_counts.map(item => {
-        const [, label] = classifyViewerIssueType({
-          issue_type_id: item.issue_type_id,
-          issue_type_label: item.label
-        })
-
-        return { ...item, label }
-      })
-    }
-
-    return summarizeViewerIssueTypes(manifest?.issues ?? [])
-  }, [manifest])
+  const displayIssueCount = displayIssues.length
+  const issueTypeCounts = useMemo(() => summarizeViewerIssueTypes(displayIssues), [displayIssues])
 
   const gapRegions = useMemo(() => groupViewerGapRegions(manifest?.issues ?? []), [manifest])
 
@@ -1007,14 +1004,14 @@ export function DfmViewerPane({ embedded = false, showPopout = embedded, target,
       }
 
       setReviewNavigation(null)
-      const issue = manifest?.issues.find(item => issueFacesById.get(item.evaluation_id)?.has(faceIndex))
+      const issue = displayIssues.find(item => issueFacesById.get(item.evaluation_id)?.has(faceIndex))
 
       if (issue) {
         setActiveIssueId(issue.evaluation_id)
         setReviewPaneTab('issues')
       }
     },
-    [directionDraft, preparingReview, savingFeature, reviewBusy, editingFeatureId, editingScopeId, editingScopeRole, editingAnnotation, faceNavigationIndex, issueFacesById, manifest,
+    [directionDraft, preparingReview, savingFeature, reviewBusy, editingFeatureId, editingScopeId, editingScopeRole, editingAnnotation, faceNavigationIndex, issueFacesById, displayIssues,
       latestReviewContext, topologyFaces, topologyEdges, highlightSelection, clearHighlight]
   )
 
@@ -1178,7 +1175,7 @@ export function DfmViewerPane({ embedded = false, showPopout = embedded, target,
         : current
           ? {
               ...current,
-              ...(context.viewer_manifest ? { status: 'discovery' as const, issues: [], issue_count: 0, issue_type_counts: [], manual_review_results: [], manual_review_count: 0 } : {}),
+              ...(context.viewer_manifest ? { status: 'discovery' as const, issues: [], issue_groups: [], issue_count: 0, issue_type_counts: [], manual_review_results: [], manual_review_count: 0 } : {}),
               project_revision: context.revision,
               snapshot_id: context.snapshot_id,
               review_groups: context.review_groups,
@@ -1228,11 +1225,11 @@ export function DfmViewerPane({ embedded = false, showPopout = embedded, target,
   useEffect(() => {
     if (!manifest || editingGeometry || savingFeature) {return}
 
-    if ((activeIssueId && !manifest.issues.some(issue => issue.evaluation_id === activeIssueId)) ||
+    if ((activeIssueId && !displayIssues.some(issue => issue.evaluation_id === activeIssueId)) ||
       (activeFeatureId && !manifest.features?.some(feature => feature.feature_id === activeFeatureId))) {
       clearHighlight()
     }
-  }, [manifest, activeIssueId, activeFeatureId, editingGeometry, savingFeature, clearHighlight])
+  }, [manifest, displayIssues, activeIssueId, activeFeatureId, editingGeometry, savingFeature, clearHighlight])
 
   useEffect(() => {
     if (!highlightSelection || !latestReviewContext || editingGeometry || savingFeature) {return}
@@ -1279,7 +1276,7 @@ export function DfmViewerPane({ embedded = false, showPopout = embedded, target,
 
     if (context.session_restored) {
       if (context.viewer_manifest) {workingViewer.current = { externalPath: target.manifestPath, path: context.viewer_manifest, projectId }}
-      setManifest(current => current ? { ...current, status: 'discovery', issues: [], issue_count: 0, issue_type_counts: [], manual_review_results: [], manual_review_count: 0 } : current)
+      setManifest(current => current ? { ...current, status: 'discovery', issues: [], issue_groups: [], issue_count: 0, issue_type_counts: [], manual_review_results: [], manual_review_count: 0 } : current)
       setReviewNotice('几何会话已恢复，请按当前识别结果继续编辑和确认。')
     } else if (context.review_refreshed) {
       setReviewNotice('审核状态已更新，已使用当前区域打开编辑。')
@@ -1447,7 +1444,7 @@ export function DfmViewerPane({ embedded = false, showPopout = embedded, target,
         Object.fromEntries(Object.entries(previous).filter(([id]) => id !== directionDraft.scope.forming_scope_id)))
 
       if (context.direction_status !== 'forming_direction_unchanged') {
-        setManifest(current => current ? { ...current, status: 'discovery', issues: [], issue_count: 0, issue_type_counts: [], manual_review_results: [], manual_review_count: 0 } : current)
+        setManifest(current => current ? { ...current, status: 'discovery', issues: [], issue_groups: [], issue_count: 0, issue_type_counts: [], manual_review_results: [], manual_review_count: 0 } : current)
       }
 
       setDirectionDraft(null)
@@ -1542,7 +1539,7 @@ export function DfmViewerPane({ embedded = false, showPopout = embedded, target,
               ...current,
               project_revision: result.revision,
               ...(result.unchanged ? {} : { status: 'discovery' as const, review_status: 'pending' as const,
-                issues: [], issue_count: 0, issue_type_counts: [], manual_review_results: [], manual_review_count: 0 }),
+                issues: [], issue_groups: [], issue_count: 0, issue_type_counts: [], manual_review_results: [], manual_review_count: 0 }),
               features: current.features?.map(feature =>
                 feature.feature_id === editingFeatureId && result.geometry_refs
                   ? {
@@ -1758,7 +1755,7 @@ export function DfmViewerPane({ embedded = false, showPopout = embedded, target,
               ? '预览'
               : status === 'discovery'
                 ? `${manifest.features?.length ?? 0} 个候选 · ${confirmedFeatures.length} 已确认`
-                : manifest.issue_count + ' 问题 · ' + (manifest.features?.length ?? 0) + ' 特征'}
+                : displayIssueCount + ' 问题 · ' + (manifest.features?.length ?? 0) + ' 特征'}
           </span>
         </div>
       </header>
@@ -1883,7 +1880,7 @@ export function DfmViewerPane({ embedded = false, showPopout = embedded, target,
             >
               问题明细
               <span className="rounded-full bg-red-500/15 px-1.5 py-0.5 text-[9px] text-red-100">
-                {manifest.issue_count}
+                {displayIssueCount}
               </span>
             </button>
           </div>
@@ -1928,7 +1925,7 @@ export function DfmViewerPane({ embedded = false, showPopout = embedded, target,
                 <div className="mb-2 flex items-center justify-between">
                   <h2 className="text-xs font-semibold text-red-100">问题分类与明细</h2>
                   <span className="rounded-full bg-red-500/15 px-2 py-0.5 text-[10px] text-red-200">
-                    {manifest.issue_count}
+                    {displayIssueCount}
                   </span>
                 </div>
                 <DfmManualReviewNotice results={manifest.manual_review_results ?? []}
@@ -1953,22 +1950,40 @@ export function DfmViewerPane({ embedded = false, showPopout = embedded, target,
                   </div>
                 ) : (
                   <div className="grid gap-2">
-                    {gapRegions.map((region, index) => (
+                    {gapRegions.map((region, index) => {
+                      const first = region.members[0]
+                      const display = displayIssues.find(issue => issue.physical_region_id === first.physical_region_id && issue.source_snapshot_id === first.source_snapshot_id) ?? first
+                      const checks: NonNullable<ViewerIssue['related_checks']> = display.related_checks ?? Array.from(new Map(region.members.map(issue => [issue.check_id, {
+                        check_id: issue.check_id ?? '', label: classifyViewerIssueType({ ...issue, physical_region_id: undefined })[1],
+                        evaluation_ids: region.members.filter(row => row.check_id === issue.check_id).map(row => row.evaluation_id),
+                        rules: Array.from(new Map(region.members.filter(row => row.check_id === issue.check_id).map(row => {
+                          const verdict = { actual: row.actual, expected: row.expected, operator: row.operator }
+                          return [JSON.stringify(verdict), { verdict, evaluation_ids: [row.evaluation_id] }]
+                        })).values())
+                      }])).values())
+                      return (
                       <details className="rounded-lg border border-amber-400/30 bg-amber-500/5 p-2.5" key={region.regionId}>
                         <summary className="cursor-pointer text-xs text-amber-100">
-                          薄钢区域 {index + 1} · {region.members.length} 条关联判定
+                          薄钢区域 {index + 1} · {checks.length} 项关联检查
                         </summary>
                         <button className="mt-2 rounded bg-amber-500/15 px-2 py-1 text-xs text-amber-100"
-                          type="button" onClick={() => handleIssueSelect(region.members[0])}>定位此区域</button>
-                        {region.members.map(issue => (
-                          <button className="mt-2 block w-full text-left text-[11px] text-slate-300"
-                            type="button" key={issue.evaluation_id} onClick={() => handleIssueSelect(issue)}>
-                            {classifyViewerIssueType(issue)[1]}：实际 {formatViewerValue(issue.actual)}，要求 {issue.operator} {formatViewerValue(issue.expected)}
-                          </button>
+                          type="button" onClick={() => handleIssueSelect(display)}>定位此区域</button>
+                        {checks.map(check => (
+                          <div className="mt-2 text-[11px] text-slate-300" key={check.check_id}>
+                            <button className="block w-full text-left" type="button" onClick={() => handleIssueSelect(display)}>
+                              {check.label} · {check.rules.length} 条规则 · {check.evaluation_ids.length} 条来源
+                            </button>
+                            {check.rules.map((rule, ruleIndex) => (
+                              <div className="mt-1 pl-2 text-slate-400" key={ruleIndex}>
+                                {rule.verdict.rule_id ? `${rule.verdict.rule_id}：` : ''}实际 {formatViewerValue(rule.verdict.actual)}，要求 {rule.verdict.operator} {formatViewerValue(rule.verdict.expected)} {rule.verdict.actual_unit ?? ''}
+                              </div>
+                            ))}
+                          </div>
                         ))}
                       </details>
-                    ))}
-                    {manifest.issues.filter(issue => !issue.physical_region_id).map((issue, index) => {
+                      )
+                    })}
+                    {displayIssues.filter(issue => !issue.physical_region_id).map((issue, index) => {
                       const selected = issue.evaluation_id === activeIssueId
 
                       const refs =

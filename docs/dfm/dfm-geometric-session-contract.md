@@ -50,9 +50,24 @@ Worker 在该批普通指标结束后、任务完成返回前自动扫描，进�
 
 薄钢报告修复（2026-12-07）：报告与 Viewer 均读取 `evidence.geometry_refs`。没有标量场的薄钢结果使用 Hermes 证据模式 `geometric_witness`，`field_ref=null`，保存最窄测量线、原始拓扑及网格身份；不伪造标量场。截图红线是测量见证，黄色支撑面及对应三维高亮仍为 preliminary。
 
-展示字段 `physical_region_id` 只对同模型、同拓扑、同审查快照及重合三维见证归组；不能仅因宽度相等或 Feature 相同而合并。原始结果、规则判定和统计保留，HTML 将关联判定放到同一薄钢区域页，Desktop 以折叠组展示。`gap_measurements` 提供同实例的 t/H 状态和数值，不改写规则实际依赖。`stats.thin_steel_region_count` 单独统计物理风险区域。
+Worker 在 `quality.gap_region` 提供物理区域身份，Hermes 将 `region_id` 投影为 `physical_region_id`，按 `(source_snapshot_id, physical_region_id)` 归组未通过的判定。身份来自两侧支撑面、共同底面、成型归属和通道连通关系，不依赖最窄点是否恰好重合。相同面的独立通道、不同方向、不同审核快照继续分开；跨分面缺少连通证明时保守保留多区。旧历史记录没有此元数据时仍可按原重合见证方式展示，格式错误的新元数据直接拒绝，不静默回退。
 
-Worker `thin-steel-projection/5` 在最窄截面验证共同侧壁区间和底面后，采用有效共同开口计算 H，不再要求两侧等高。完整运行包已同步为指纹 `ed75bbd1ed538e12fa50fc8a29ebb42595b3549373d00546f2b20970884fcf2b`；引擎 3.4.2、bundle 2.13.0 不变。旧构建的审核快照及计划需要重新生成。
+`geometry/gap_regions.py::group_gap_issues()` 是报告与 Viewer 共用的展示投影。保留原始 `issues`、测量 ID、规则和证据；另生成 `display_issues` / Viewer `issue_groups`：
+
+| 字段 | 口径 |
+| --- | --- |
+| `stats.failed_count` / Viewer `failed_evaluation_count` | 原始失败判定数，可追溯，不按展示去重 |
+| `stats.issue_count` / Viewer `issue_count` | 展示问题数，薄钢按物理区域只计一次，其他问题维持原口径 |
+| `stats.thin_steel_region_count` | 失败的物理缝隙区域数，区别于 Worker 扫描到的候选数 |
+| `issue_type_counts` | 对展示分组统计；薄钢统一为 `thin_steel` / 薄钢问题 |
+| `related_checks` | 每个关联 Check 一项；相同规则版本、判定值和阈值折叠来源列表，不同判定继续保留 |
+| `source_evaluation_ids` | 全部原始失败判定 ID |
+| `geometry_refs` / `triangle_refs` | 区域所有来源的支撑并集；Desktop 与 HTML 定位同一范围 |
+| `gap_measurements` | 代表实例配对的 t/H 状态与数值，不把不同位置的最小 t 和最大 H 拼接 |
+
+所有展示环节共用该分组：Desktop 列表、计数和定位；Markdown、HTML 摘要、问题页、结论和建议；Agent 报告编辑上下文和 `required_issue_ids`。编辑阶段只要求每个区域一份文案，关联 Check 的数值判定保留在上下文；服务端完整 Runtime 和溯源抽屉仍保留全部原始记录。Desktop 优先消费 `issue_groups`，并在修订失效时与原始问题一起清空，避免旧分组残留。
+
+Worker `thin-steel-projection/6` 延续共同开口的局部 H 口径，不要求两侧等高。完整运行包 59 个文件已同步，指纹 `c00ec08654c2456c7143b14ebaa7faba5b5dd4d7b003fc20cd3d2db9ecf60f28`，EXE SHA-256 `0ddfe80e6f5662653069160ad4868c156834778940474f848b3536b789c9041f`；引擎 3.4.2、bundle 2.13.0 不变。旧构建的审核快照及计划需要重新生成。Worker 字段的唯一 Schema 随运行包发布，本仓库不手抄维护第二份。
 
 ### 2.1 文档和接口如何维护
 

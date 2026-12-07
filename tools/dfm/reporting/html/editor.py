@@ -18,6 +18,7 @@ from uuid import uuid4
 
 from ...errors import DFMError
 from .template import load_single_jsonl
+from ...geometry.gap_regions import group_gap_issues
 
 RUNTIME_DIR = Path(__file__).with_name('editor_runtime')
 DOCUMENT_SLOT = '__HERMES_DFM_DOCUMENT_JSON__'
@@ -113,7 +114,8 @@ def wrap_editor_report(source: Path, llm_path: Path, runtime_path: Path, output:
                 # Canonical contract names, not service-internal candidate names.
                 'inputHashes': {'llm_content.jsonl': hashlib.sha256(llm_path.read_bytes()).hexdigest(),
                                 'runtime_data.jsonl': hashlib.sha256(runtime_path.read_bytes()).hexdigest()},
-                'issueIds': sorted(issue['id'] for issue in runtime['report']['issues']),
+                'issueIds': sorted(issue['id'] for issue in group_gap_issues(runtime['report']['issues'])),
+                'sourceEvaluationIds': sorted(issue['id'] for issue in runtime['report']['issues']),
             },
         },
     }

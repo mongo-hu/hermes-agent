@@ -305,7 +305,8 @@ def materialize_html_runtime(
     model_metrics = [
         {"label": "测量特征总数", "value": stats.get("measurement_count", 0)},
         {"label": "评估特征总数", "value": stats.get("evaluation_count", 0)},
-        {"label": "未通过项总数", "value": stats.get("failed_count", 0)},
+        {"label": "问题总数", "value": stats.get("issue_count", stats.get("failed_count", 0))},
+        {"label": "未通过判定总数", "value": stats.get("failed_count", 0)},
         {"label": "无法判定项总数", "value": stats.get("indeterminate_count", 0)},
         {"label": "需人工复核测量数", "value": stats.get("manual_review_measurement_count", 0)},
     ]

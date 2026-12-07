@@ -12,7 +12,7 @@ from typing import Any
 from ..contracts import ArtifactRecord, PlanRecord
 from ..errors import DFMError
 from ..issue_types import classify_issue_type, summarize_issue_types
-from ..geometry.gap_regions import attach_gap_regions
+from ..geometry.gap_regions import attach_gap_regions, group_gap_issues
 from ..runtime.result_documents import SMALL_RESULT_KINDS, read_result_document
 
 
@@ -230,6 +230,7 @@ def materialize_result_reports(
         issues.append(issue)
 
     attach_gap_regions(issues, measurements)
+    display_issues = group_gap_issues(issues)
 
     output_dir = project_dir / "runs" / run_id / "artifacts"
     coverage_gaps = result_manifest_payload.get("coverage_gaps", [])
@@ -291,8 +292,9 @@ def materialize_result_reports(
             ),
             "evaluation_count": len(evaluations_payload.get("evaluations", [])),
             "failed_count": len(issues),
-            "thin_steel_region_count": len({i["physical_region_id"] for i in issues if i.get("physical_region_id")}),
-            "issue_type_counts": summarize_issue_types(issues),
+            "issue_count": len(display_issues),
+            "thin_steel_region_count": sum(bool(i.get("physical_region_id")) for i in display_issues),
+            "issue_type_counts": summarize_issue_types(display_issues),
             "indeterminate_count": len(indeterminate_checks),
             "manual_review_measurement_count": len(review_results),
         },
@@ -384,6 +386,7 @@ def materialize_result_reports(
             else None
         ),
         "issues": issues,
+        "display_issues": display_issues,
         "manual_review_results": review_results,
         "indeterminate_checks": indeterminate_checks,
     }
@@ -398,6 +401,7 @@ def materialize_result_reports(
         f"- Process: {plan.process}",
         f"- Scope: {plan.scope_id}@{plan.scope_version}",
         f"- Failed checks: {len(issues)}",
+        f"- Displayed issues: {len(display_issues)}",
         f"- Indeterminate checks: {len(indeterminate_checks)}",
         f"- Analysis coverage: {'complete' if coverage_complete else 'partial'}",
         f"- Coverage gaps: {len(coverage_gaps)}",
@@ -410,7 +414,25 @@ def materialize_result_reports(
         ),
         "",
     ]
-    for issue in issues:
+    for issue in display_issues:
+        if issue.get("physical_region_id"):
+            pair = issue.get("gap_measurements", {})
+            lines.extend([
+                f"## {issue['title']}", "",
+                f"- Minimum gap: {pair.get('width', {}).get('value', 'unknown')} mm",
+                f"- Height at minimum gap: {pair.get('height', {}).get('value', 'unknown')} mm",
+                f"- Source evaluations: {', '.join(issue['source_evaluation_ids'])}",
+                f"- Evidence: {', '.join(issue['images']) or 'none'}", "",
+            ])
+            for check in issue["related_checks"]:
+                lines.append(f"- {check['label']}: {len(check['rules'])} rule(s), {len(check['evaluation_ids'])} source(s)")
+                for rule in check["rules"]:
+                    verdict = rule["verdict"]
+                    lines.append(f"  - {verdict['rule_id']}@{verdict['rule_version']}: "
+                                 f"{verdict['actual']} {verdict['operator']} {verdict['expected']} "
+                                 f"{verdict['actual_unit'] or ''}")
+            lines.append("")
+            continue
         lines.extend([
             f"## {issue['title']}",
             "",

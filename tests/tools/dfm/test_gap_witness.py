@@ -134,7 +134,7 @@ def test_html_groups_gap_pages_but_preserves_every_check_trace(tmp_path):
         issues.append(issue)
     runtime["report"]["issues"] = issues
     runtime["report"]["stats"].update(failed_count=3, evaluation_count=3)
-    llm["issues"] = [{"issue_id": r["id"], "title": r["title"], "description": "Measured gap failed."} for r in issues]
+    llm["issues"] = [{"issue_id": r["id"], "title": r["title"], "description": "Measured gap failed."} for r in group_gap_issues(issues)]
     runtime_path.write_text(json.dumps(runtime), encoding="utf-8")
     llm_path.write_text(json.dumps(llm), encoding="utf-8")
     html_path = tmp_path/"grouped.html"
@@ -143,5 +143,81 @@ def test_html_groups_gap_pages_but_preserves_every_check_trace(tmp_path):
     assert html.count('class="slide finding-slide"') == 2
     assert '"boss": "wall"' in html  # A hidden sibling's evidence link resolves to its region page.
     assert '"id": "boss"' in html and '"id": "wall"' in html
-    assert "关联规则：2 条独立判定" in html
-    assert "薄钢风险区域" in html and "--summary-stat-columns:4" in html
+    assert "关联检查：2 项 · 原始判定 2 条" in html
+    assert "薄钢问题" in html and "--summary-stat-columns:3" in html
+    conclusion = html.split('id="report-conclusion"', 1)[1].split('<!-- NO EVIDENCE', 1)[0]
+    assert conclusion.count('<strong>薄钢区域 1</strong>') == 2  # Once in risks, once in actions.
+    assert conclusion.count('<strong>薄钢区域 2</strong>') == 2
+
+
+def native_region(row, identity="gap_region_" + "c"*24):
+    row["quality"]["gap_region"] = {
+        "region_id": identity, "identity_version": "topology-channel/1",
+        "side_face_indices": [[1], [2]], "floor_face_indices": [],
+        "forming_scope_ids": ["MAIN"], "draw_direction": [0,0,1],
+        "source_component_ids": [row["quality"]["measurement_instance_id"]],
+    }
+    return row
+
+
+def test_worker_region_is_stable_when_the_extreme_witness_moves_and_snapshots_remain_isolated(tmp_path):
+    row, _, _ = fixture(tmp_path)
+    native_region(row)
+    shifted = deepcopy(row)
+    shifted.update(result_id="shifted", feature_id="boss", geometric_id="G_HOLLOW_BOSS_SPACING_WID")
+    shifted["quality"]["gap_section"]["witness_a"][1] += 2
+    assert gap_region_id(shifted) == gap_region_id(row)
+    revised = deepcopy(row)
+    revised.update(result_id="revised")
+    revised["provenance"]["source_snapshot_id"] = "new-snapshot"
+    measurements = {r["result_id"]: r for r in [row, shifted, revised]}
+    issues = [{"id": key, "metric": {"measurement_ids": [key]}, "check_id": "C_WALL_SPACING"} for key in measurements]
+    attach_gap_regions(issues, measurements)
+    groups = group_gap_issues(issues)
+    assert len(groups) == 2
+    assert len(groups[0]["related_issues"]) == 2
+
+
+def test_region_presentation_unions_supports_and_folds_duplicate_check_sources():
+    issues = []
+    for identity, check, face in [("w1", "C_WALL_SPACING", 19), ("w2", "C_WALL_SPACING", 20),
+                                  ("b1", "C_HOLLOW_BOSS_SPACING", 19), ("b2", "C_HOLLOW_BOSS_SPACING", 20)]:
+        issues.append({"id": identity, "physical_region_id": "region", "source_snapshot_id": "snapshot",
+            "check_id": check, "issue_type_label": check, "metric": {"rule_id": check, "actual": .3, "expected": 1.5},
+            "localization": {"geometry_refs": [{"kind": "face", "index": face}], "triangle_refs": []},
+            "gap_measurements": {"width": {"value": .3, "status": "ok"}, "height": {"value": 8, "status": "ok"}}})
+    group = group_gap_issues(issues)[0]
+    assert len(group["related_issues"]) == 4
+    assert len(group["related_checks"]) == 2
+    assert all(len(check["rules"]) == 1 and len(check["rules"][0]["evaluation_ids"]) == 2 for check in group["related_checks"])
+    assert {r["index"] for r in group["geometry_refs"]} == {19, 20}
+    assert len(issues) == 4
+
+
+def test_report_editor_requests_one_copy_per_region_and_retains_all_rule_verdicts():
+    from tools.dfm.reporting.html.editor_context import editor_runtime
+    from tools.dfm.service import DFMService
+    issues = [{"id": identity, "physical_region_id": "region", "check_id": check,
+               "metric": {"rule_id": check, "actual": value, "expected": 1.5}}
+              for identity, check, value in [("w1", "C_WALL_SPACING", .3), ("w2", "C_WALL_SPACING", .4),
+                                              ("b1", "C_HOLLOW_BOSS_SPACING", .3)]]
+    runtime = {"report": {"issues": issues, "display_issues": group_gap_issues(issues)}}
+    before = deepcopy(runtime)
+    ids = DFMService._report_issue_ids(runtime)
+    projected = editor_runtime(runtime)["report"]
+    assert len(ids) == 1 and ids == [projected["issues"][0]["id"]]
+    assert "display_issues" not in projected
+    group = projected["issues"][0]
+    assert len(group["related_checks"]) == 2 and "related_issues" not in group
+    assert len(group["related_checks"][0]["rules"]) == 2  # Distinct actual values stay visible.
+    assert group["source_evaluation_ids"] == ["w1", "w2", "b1"]
+    assert runtime == before
+
+
+@pytest.mark.parametrize("field,value", [("source_component_ids", None), ("forming_scope_ids", "MAIN"),
+                                         ("draw_direction", [0, float("nan"), 1])])
+def test_malformed_worker_region_never_falls_back_to_witness_grouping(tmp_path, field, value):
+    row, _, _ = fixture(tmp_path)
+    native_region(row)["quality"]["gap_region"][field] = value
+    with pytest.raises(DFMError, match="Invalid Worker gap region"):
+        gap_region_id(row)

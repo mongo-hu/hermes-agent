@@ -4,6 +4,19 @@
   "title": "OCCT geometry session bundle 2.13.0",
   "$ref": "#/$defs/capabilities",
   "$defs": {
+    "gap_region": {
+      "type": "object", "additionalProperties": false,
+      "required": ["region_id", "identity_version", "side_face_indices", "floor_face_indices", "forming_scope_ids", "draw_direction", "source_component_ids"],
+      "properties": {
+        "region_id": {"type": "string", "pattern": "^gap_region_[0-9a-f]{24}$"},
+        "identity_version": {"const": "topology-channel/1"},
+        "side_face_indices": {"type": "array", "minItems": 2, "maxItems": 2, "items": {"type": "array", "minItems": 1, "uniqueItems": true, "items": {"type": "integer", "minimum": 1}}},
+        "floor_face_indices": {"type": "array", "uniqueItems": true, "items": {"type": "integer", "minimum": 1}},
+        "forming_scope_ids": {"type": "array", "uniqueItems": true, "items": {"type": "string", "minLength": 1}},
+        "draw_direction": {"oneOf": [{"type": "null"}, {"type": "array", "minItems": 3, "maxItems": 3, "items": {"type": "number"}}]},
+        "source_component_ids": {"type": "array", "minItems": 1, "uniqueItems": true, "items": {"type": "string", "minLength": 1}}
+      }
+    },
     "id": {
       "type": "string",
       "minLength": 1
@@ -948,6 +961,7 @@
           ],
           "properties": {
             "appearance_class": {"enum": ["appearance", "non_appearance"]},
+            "gap_region": {"$ref": "#/$defs/gap_region"},
             "appearance_classification_reason": {"enum": ["mixed_support_classes", "measurement_support_missing"]}
           },
           "not": {"type": "object", "required": ["appearance_class", "appearance_classification_reason"]}

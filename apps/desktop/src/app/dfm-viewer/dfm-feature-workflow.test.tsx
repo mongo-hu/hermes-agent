@@ -688,6 +688,55 @@ describe('candidate confirmation and feature editing', () => {
     expect(screen.getByRole('tab', { name: /特征点/ })).toBeTruthy()
   })
 
+  it.each(['fallback', 'server'] as const)('presents each thin-steel region once and locates unioned source faces (%s)', async projection => {
+    vi.stubGlobal('ResizeObserver', class { observe() {} disconnect() {} })
+    vi.stubGlobal('requestAnimationFrame', () => 0)
+    vi.stubGlobal('cancelAnimationFrame', () => {})
+    Object.defineProperty(Element.prototype, 'scrollIntoView', { configurable: true, value: vi.fn() })
+    const refs = [1, 2, 3, 4].map(index => ({ kind: 'face', index }))
+    const issues = [
+      ['wall-1', 'C_WALL_SPACING', 'region-a', 0],
+      ['wall-2', 'C_WALL_SPACING', 'region-a', 1],
+      ['boss-1', 'C_HOLLOW_BOSS_SPACING', 'region-a', 1],
+      ['boss-2', 'C_HOLLOW_BOSS_SPACING', 'region-a', 0],
+      ['rib-1', 'C_RIB_SPACING', 'region-b', 2],
+      ['wall-3', 'C_WALL_SPACING', 'region-b', 3]
+    ].map(([evaluation_id, check_id, physical_region_id, face]) => ({
+      evaluation_id, check_id, physical_region_id, source_snapshot_id: 'snapshot-a',
+      geometry_refs: [refs[Number(face)]], triangle_refs: [], message: 'Gap failed',
+      localization_status: 'preliminary'
+    }))
+    const manifest = { contract_version: 'hermes.dfm.viewer/v2', status: 'completed', features: [],
+      issues, issue_count: 6, scene_path: 'scene.json', topology_path: 'topology.json',
+      ...(projection === 'server' ? { issue_groups: [
+        { ...issues[1], geometry_refs: refs.slice(0, 2) }, // Representative differs from the first raw source.
+        { ...issues[4], geometry_refs: refs.slice(2, 4) }
+      ] } : {}) }
+    const scene = { schema_version: 2, render_mesh_snapshot: { triangle_count: 8 }, primitives: [{
+      primitive_id: 'body',
+      vertices: refs.flatMap((_, i) => [[i * 2, 0, 0], [i * 2 + 1, 0, 0], [i * 2 + 1, 1, 0], [i * 2, 1, 0]]),
+      triangles: refs.flatMap((_, i) => [[i * 4, i * 4 + 1, i * 4 + 2], [i * 4, i * 4 + 2, i * 4 + 3]])
+    }] }
+    const topology = { schema_version: 2, faces: refs.map((geometry_ref, i) => ({ geometry_ref,
+      triangle_refs: [i * 2, i * 2 + 1].map(triangle_id => ({ primitive_id: 'body', triangle_id })) })) }
+    Object.defineProperty(window, 'hermesDesktop', { configurable: true, value: {
+      readJsonFile: vi.fn(async (path: string) => path.endsWith('scene.json') ? scene : path.endsWith('topology.json') ? topology : manifest)
+    } })
+    render(<DfmViewerPane target={{ manifestPath: '/example/viewer.json', status: 'completed' }} />)
+    const first = await screen.findByText('薄钢区域 1 · 2 项关联检查')
+    expect(faceMaterials()).toEqual([1, 1, 0, 0])
+    expect(screen.getAllByText(/薄钢区域 \d · 2 项关联检查/)).toHaveLength(2)
+    expect(screen.getAllByRole('button', { name: '定位此区域' })).toHaveLength(2)
+    const group = first.closest('details')!
+    group.open = true
+    expect(within(group).getAllByRole('button')).toHaveLength(3)
+    expect(within(group).getAllByText(/2 条来源/)).toHaveLength(2)
+    fireEvent.click(within(group).getByRole('button', { name: '定位此区域' }))
+    expect(faceMaterials()).toEqual([1, 1, 0, 0])
+    expect(issues).toHaveLength(6)
+    expect(issues[0].geometry_refs).toEqual([refs[0]])
+  })
+
   it.each(['removed', 'changed'] as const)('preserves the edit baseline and draft when another window has %s the feature', async change => {
     vi.stubGlobal('ResizeObserver', class { observe() {} disconnect() {} })
     vi.stubGlobal('requestAnimationFrame', () => 0)
