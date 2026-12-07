@@ -76,8 +76,10 @@ def catalog_feature_kind(properties: Mapping[str, Any]) -> str:
         return ""
     # FEATURE_WALL is published as 主体壁 in both property profiles. Normalize
     # its runtime binding only; never rewrite the immutable publication/hash.
-    # General boss/hole concepts must not be narrowed to solid/drilled variants.
-    return "main_wall" if kind == "wall" else kind
+    # The current catalog defines HOLE as circular holes and SLOT as non-round
+    # holes/slots. These are recognition classes, independent of drilling usage.
+    # Generic boss still must not be narrowed to a solid boss.
+    return {"wall": "main_wall", "hole": "round_hole", "slot": "irregular_hole"}.get(kind, kind)
 
 
 def _legacy_schema4_properties(payload: Mapping[str, Any]) -> bool:

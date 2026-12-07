@@ -1,6 +1,6 @@
 # DFM 系统架构与主流程
 
-> 当前随仓包为 Worker **3.4.2** / `dfm.geometry/v2` / bundle **2.13.0**。九类特征与三类六个薄钢 G 已同步运行包，Hermes 校验和规则求值已接通。当前状态见[会话契约](dfm-geometric-session-contract.md)与[薄钢核对](dfm-thin-steel-rule-alignment.md)，下文旧构建验收仅用于追溯。
+> 当前接入 Worker **3.4.2** / `dfm.geometry/v2` / bundle **2.13.0**。九类识别、外部缝隙六个 G 与孔/槽自身六个 G 已接入校验和规则求值。运行包身份及验收见[会话契约](dfm-geometric-session-contract.md)与[薄钢核对](dfm-thin-steel-rule-alignment.md)，下文旧构建验收仅用于追溯。
 
 更新：2026-12-03。本文规定“一轮识别、快照统一存储、按组确认、按依赖计算”的开发流程。常驻模型、规则求值和异步报告沿用既有框架。默认运行目录为 Hermes 自带的 `dfm-geometry-exe/windows-x64`，实际可由配置选择外部安装。开发构建不等于默认运行包；算法范围与验收须核对实际 capabilities 和构建指纹。旧两轮记录仅供迁移追溯。
 
@@ -194,7 +194,9 @@ Worker 按 `snapshot_id + feature_id + geometric_id + context` 查对象与部�
 
 数值、质量、见证点、拓扑证据和来源一起返回。G 结果独立于特征快照保存，计算结束仍绑定输入快照；不会仅为增加一个测量值派生新特征版本。共享有效 G 结果并按有界批次发布，失败或不适用保留原因，不填零。工程口径见[带孔 Boss 柱实例](注塑件%20DFM%20A类特征区域与%20Check-Geometric%20映射%20V1.0.md#2-用带孔-boss-柱还原完整模型)。
 
-薄钢在普通指标阶段结束前自动收尾，不增加单独扫描请求。Worker 复用最终快照和已加载模型，保留外部间隙 t < 10 mm 候选，H 取最小缝隙处的局部高度；宽、高按物理实例配对。计划声明 Check 依赖的正式 G，与普通指标同批提交，`results` 进入现有求值器；`automatic_results` 另存全快照自动事实，不重复计问题。当前只发布主体壁、筋、带孔 Boss 三类薄钢 G，其他类别后续完善。字段及验收见[会话契约](dfm-geometric-session-contract.md#指标阶段自动薄钢收尾2026-12-03)。
+薄钢在普通指标阶段结束前自动收尾，不增加单独扫描请求。Worker 复用最终快照和已加载模型，保留外部间隙 t < 10 mm 候选，H 取最小缝隙处的局部高度；宽、高按物理实例配对。计划声明 Check 依赖的正式 G，与普通指标同批提交，`results` 进入现有求值器；`automatic_results` 另存全快照自动事实，不重复计问题。外部缝隙当前发布主体壁、筋、带孔 Boss 三类 G，其他增材类别后续完善。字段及验收见[会话契约](dfm-geometric-session-contract.md#指标阶段自动薄钢收尾2026-12-03)。
+
+圆孔与槽自身另有孔芯计算：从已识别空腔测量最小孔径/槽宽、孔深/槽深和底厚；通孔验证后底厚为 0，未知底部保留缺失。该分支不采用外部缝隙的 10 mm 上限，规则由 `C_HOLE_THIN_STEEL`、`C_SLOT_THIN_STEEL` 判断。同样复用模型和缓存、在指标阶段收尾，并沿用区域归组和定位。范围见[孔/槽自身接入](dfm-geometric-session-contract.md#孔槽自身薄钢接入2026-12-07)。
 
 ## 08 执行规则：技术指标组成业务结论
 

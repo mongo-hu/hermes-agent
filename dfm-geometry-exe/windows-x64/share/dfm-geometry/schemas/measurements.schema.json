@@ -12,7 +12,7 @@
     "results": {"type": "array", "items": {"$ref": "#/$defs/geometricResult"}},
     "automatic_results": {
       "type": "array",
-      "description": "Automatic phase-finalization measurements, independent of requested rule operands; catalog G_WALL/RIB/HOLLOW_BOSS_SPACING_WID and SPACING_HEIGHT rows paired at the minimum-gap location, plus unresolved supports.",
+      "description": "Automatic phase-finalization facts: external spacing width/height pairs and independent round-hole/slot core width/depth/bottom triples, including unresolved outcomes. Only external spacing uses the 10 mm retention bound.",
       "items": {"$ref": "#/$defs/geometricResult"}
     },
     "artifacts": {"type": "array", "items": {"$ref": "#/$defs/artifact"}},
@@ -50,7 +50,7 @@
             "field_refs": {"type": "array", "uniqueItems": true, "items": {"type": "string", "minLength": 1}}
           }
         },
-        "quality": {"type": ["object", "null"], "properties": {"gap_region": {"$ref": "https://hermes.local/dfm/geometry/session-v2.schema.json#/$defs/gap_region"}}},
+        "quality": {"type": ["object", "null"], "properties": {"gap_region": {"$ref": "https://hermes.local/dfm/geometry/session-v2.schema.json#/$defs/gap_region"}, "core_region": {"$ref": "https://hermes.local/dfm/geometry/session-v2.schema.json#/$defs/core_region"}}},
         "reason": {"type": ["string", "null"]},
         "provenance": {
           "type": "object",
@@ -64,6 +64,7 @@
         }
       },
       "allOf": [
+        {"$ref": "https://hermes.local/dfm/geometry/session-v2.schema.json#/$defs/core_result_constraints"},
         {
           "if": {"properties": {"status": {"const": "ok"}}},
           "then": {

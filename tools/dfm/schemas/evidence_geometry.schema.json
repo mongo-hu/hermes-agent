@@ -24,6 +24,7 @@
           "measurement_ids": {"type": "array", "items": {"type": "string"}},
           "field_ref": {"type": ["string", "null"], "minLength": 1},
           "witness_segment": {"type": "array", "minItems": 2, "maxItems": 2, "items": {"$ref": "#/$defs/vector3"}},
+          "witness_kind": {"enum": ["gap_width", "core_width"]},
           "scene_ref": {"type": "string", "minLength": 1},
           "topology_map_ref": {"type": "string", "minLength": 1},
           "topology_snapshot_ref": {"type": "string", "minLength": 1},

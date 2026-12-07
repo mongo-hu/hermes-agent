@@ -639,6 +639,9 @@ class OcctAnalyzer:
                 geometric_bindings={row["geometric_id"]: row for row in live_capability.get("geometrics", [])},
             )
             stage_status = completed.get("diagnostics", {}).get("thin_steel")
+            core_status = completed.get("diagnostics", {}).get("hole_core")
+            if core_status is not None:
+                stage_status = {**(stage_status or {}), "hole_core": core_status}
             if not finalize_phase and automatic:
                 raise DFMError("geometry_protocol_invalid", "An intermediate batch returned finalization measurements.")
             if finalize_phase:

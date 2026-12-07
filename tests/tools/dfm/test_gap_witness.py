@@ -60,6 +60,7 @@ def test_gap_without_scalar_field_generates_measured_segment_image_and_report_lo
     validate(geometry, json.loads(schema.read_text(encoding="utf-8")))
     patch = geometry["failed_patches"][0]
     assert patch["coverage_mode"] == "geometric_witness"
+    assert patch["witness_kind"] == "gap_width"
     assert patch["field_ref"] is None and not patch["sample_refs"]
     assert patch["witness_segment"] == [[0, 1, 3], [.3, 1, 3]]
     plan = PlanRecord("plan", "step", ["occt_cpp"], "ready", "now", process="injection")
@@ -220,4 +221,22 @@ def test_malformed_worker_region_never_falls_back_to_witness_grouping(tmp_path, 
     row, _, _ = fixture(tmp_path)
     native_region(row)["quality"]["gap_region"][field] = value
     with pytest.raises(DFMError, match="Invalid Worker gap region"):
+        gap_region_id(row)
+
+
+@pytest.mark.parametrize("change", ["external_g", "wrong_kind", "missing_core", "both_identities", "zero_axis"])
+def test_core_identity_cannot_be_used_for_external_spacing_or_a_different_hole_class(tmp_path, change):
+    row, _, _ = fixture(tmp_path)
+    row["geometric_id"] = "G_HOLE_DIA_MIN"
+    row["quality"]["core_region"] = {
+        "region_id": "core_region_" + "c"*24, "identity_version": "hole-core/1",
+        "feature_kind": "round_hole", "face_indices": [1, 2], "axis_direction": [0,0,1],
+    }
+    assert gap_region_id(row) == row["quality"]["core_region"]["region_id"]
+    if change == "external_g": row["geometric_id"] = "G_WALL_SPACING_WID"
+    elif change == "wrong_kind": row["quality"]["core_region"]["feature_kind"] = "irregular_hole"
+    elif change == "missing_core": row["quality"].pop("core_region")
+    elif change == "both_identities": native_region(row)
+    else: row["quality"]["core_region"]["axis_direction"] = [0,0,0]
+    with pytest.raises(DFMError, match="Invalid Worker core region"):
         gap_region_id(row)

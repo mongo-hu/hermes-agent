@@ -1,6 +1,6 @@
 # Hermes：Geometric 契约接入与模型会话管理
 
-> 当前随仓包为 Worker **3.4.2** / `dfm.geometry/v2` / bundle **2.13.0**，已包含九类特征和六个正式薄钢 G。Hermes 校验、规则求值及运行包已完成接入，具体构建身份和验收见[薄钢核对清单](dfm-thin-steel-rule-alignment.md)。环境升级见[部署指南](dfm-deployment-environment.md#34-已有-windows-环境升级)。
+> 当前接入 Worker **3.4.2** / `dfm.geometry/v2` / bundle **2.13.0**，包含九类识别、外部缝隙六个 G 和孔/槽自身六个 G。实际运行包身份和验收见[薄钢核对清单](dfm-thin-steel-rule-alignment.md)。环境升级见[部署指南](dfm-deployment-environment.md#34-已有-windows-环境升级)。
 
 更新：2026-12-03。目标方案为“一轮识别、统一快照、面归属索引、按组确认后计算”。总体流程见[DFM 主流程](dfm-main-workflow-explained.md)，本篇负责 Hermes 的调用、缓存、确认和计划实现。
 
@@ -40,13 +40,15 @@ Worker 在该批普通指标结束后、任务完成返回前自动扫描，进�
 
 每条局部缝隙的两行以相同 `quality.measurement_instance_id` 配对。H 取最小间隙见证位置的底部至开口高度，不复用整个筋高或柱高；t ≥ 10 mm 不保留逐条数据。未完善的凸台、普通柱、卡扣、其他增材暂不发布对应间距 G，其他结果场景后续处理。两类结果分别校验，不为自动行伪造已执行请求或业务规则绑定。
 
-`geometry/automatic_results.py` 按三类各自的宽、高配对校验六个正式 G，并核对实时能力声明、输入模型、快照、单位与 10 mm 边界；不接受旧通用 ID、未发布类别或跨类别拼接。自动行按快照保存到 Run 的 `geometric_results.json.automatic_results`，阶段状态保存为 `postprocessing`，增量批次和追加过程保留各快照数据。
+`geometry/automatic_results.py` 按类别校验外部缝隙的宽/高二元组及下述孔/槽自身三元组，并核对实时能力、模型、快照和单位；10 mm 边界仅适用于外部缝隙。不接受未发布 G 或跨类别拼接。自动行按快照保存到 Run 的 `geometric_results.json.automatic_results`，阶段状态保存为 `postprocessing`，增量批次和追加过程保留各快照数据。
 
 规则消费走既有绑定：计划已声明的 G 从 `results` 生成带真实 `plan_fragment_ref` 的测量，交给 EvaluationCase 按 `measurement_instance_id` 配对，再生成判定和问题。`automatic_results` 保存全快照的自动事实，不重复生成同一问题，也不为未计划的特征编造 Check。复用同一快照时命中扫描缓存，新修订快照重新计算；deferred/partial/failed 仍不能当成无风险。
 
 当前验证：67 项 Python 测试、25 项 Desktop 分组流程测试通过。新增真实 STEP 样件均为 1.2 mm 间隙，局部高度分别为 2 mm 和 8 mm，按硬钢分段规则分别通过和失败；一次 RPC、一次模型导入、宽高配对、单一问题和重复扫描缓存均已验证。使用安装目录 EXE 重跑相关端到端文件，12 项用例通过，未设置测试专用 Schema 路径。Python 测试统一通过 `scripts/run_tests.sh` 执行，`DFM_GEOMETRY_E2E_EXECUTABLE` 可指向实际安装的 EXE。此前 52 项为改名前记录，不混入本轮计数。
 
 ### 薄钢定位与物理区域展示（2026-12-07）
+
+孔/槽自身的补充接口及消费规则见下节；本节 `gap_region` 为外部缝隙身份，`core_region` 为孔芯身份，两者不相互冒用。
 
 薄钢报告修复（2026-12-07）：报告与 Viewer 均读取 `evidence.geometry_refs`。没有标量场的薄钢结果使用 Hermes 证据模式 `geometric_witness`，`field_ref=null`，保存最窄测量线、原始拓扑及网格身份；不伪造标量场。截图红线是测量见证，黄色支撑面及对应三维高亮仍为 preliminary。
 
@@ -67,7 +69,34 @@ Worker 在 `quality.gap_region` 提供物理区域身份，Hermes 将 `region_id
 
 所有展示环节共用该分组：Desktop 列表、计数和定位；Markdown、HTML 摘要、问题页、结论和建议；Agent 报告编辑上下文和 `required_issue_ids`。编辑阶段只要求每个区域一份文案，关联 Check 的数值判定保留在上下文；服务端完整 Runtime 和溯源抽屉仍保留全部原始记录。Desktop 优先消费 `issue_groups`，并在修订失效时与原始问题一起清空，避免旧分组残留。
 
-Worker `thin-steel-projection/6` 延续共同开口的局部 H 口径，不要求两侧等高。完整运行包 59 个文件已同步，指纹 `c00ec08654c2456c7143b14ebaa7faba5b5dd4d7b003fc20cd3d2db9ecf60f28`，EXE SHA-256 `0ddfe80e6f5662653069160ad4868c156834778940474f848b3536b789c9041f`；引擎 3.4.2、bundle 2.13.0 不变。旧构建的审核快照及计划需要重新生成。Worker 字段的唯一 Schema 随运行包发布，本仓库不手抄维护第二份。
+Worker `thin-steel-projection/6` 延续共同开口的局部 H 口径，不要求两侧等高；孔芯算法为 `hole-core/2`。当前完整运行包 59 个文件已同步，指纹 `61992abb3bcd3a8b5aed61b6ca54197650b283c9ccbd49fffe20b99ed8f5210d`，EXE SHA-256 `bbbf6ee03edbbc354b24346206362fa99848257362e8eccdbfa5b7517e94b89b`；引擎 3.4.2、bundle 2.13.0 不变。旧构建的审核快照及计划需要重新生成。Worker 字段的唯一 Schema 随运行包发布，本仓库不手抄维护第二份。
+
+### 孔/槽自身薄钢接入（2026-12-07）
+
+| 本体类别 | Worker 类别 | Check | 技术指标 |
+| --- | --- | --- | --- |
+| `hole` | `round_hole` | `C_HOLE_THIN_STEEL` | `G_HOLE_DIA_MIN`、`G_HOLE_HEIGHT`、`G_HOLE_BOTTOM_THK` |
+| `slot` | `irregular_hole` | `C_SLOT_THIN_STEEL` | `G_SLOT_WID_MIN`、`G_SLOT_HEIGHT`、`G_SLOT_BOTTOM_THK` |
+
+映射由 `ontology/catalog_contract.py::catalog_feature_kind()` 完成，依据当前规则包“圆孔归 HOLE、非圆孔归 SLOT”的定义；不改写已发布包、数据库内容或哈希。复杂异形孔可以匹配槽检查，但超出当前几何求解范围时必须保留 unsupported，不能当作通过。
+
+圆孔使用自身轴线，无额外方向 context；槽使用已确认的主/局部方向。计划按真实 Feature 和正式 G 编制，三项宽/深/底厚共享测量实例。原有 OR-of-AND 判定表达式照常执行，不在 Agent 重写 0.8 mm 或 2/3/4/6 分支阈值。
+
+普通请求结束前自动计算孔芯事实，放入 `automatic_results`，不额外发起孔芯 RPC。`diagnostics.hole_core` 保存到 `postprocessing[snapshot_id].hole_core`，与既有外部缝隙阶段的完成状态分开读取。只对计划中的结果执行规则，自动副本不重复生成问题。
+
+自动结果校验要求完整三元组、有效能力、同一快照、mm 和有限数值；底厚允许 0，但必须声明 `hole_type=through` 及已验证通孔的零值定义。宽和深不得为 0，孔/槽自身不采用外部间隙的 10 mm 筛选。
+
+Worker 的 `quality.core_region` 映射为展示 `physical_region_id`，`core_section` 提供横向见证线，按快照隔离。报告和 Desktop 继续共用区域分组，文案使用孔径/槽宽、孔深/槽深及底厚；一个孔芯触发多条规则仍只显示一个区域。无标量场时复用测量线截图，不伪造面片数值场。
+
+证据制品的可选 `witness_kind=core_width` 用于区分孔芯横向尺寸与 `gap_width` 外部净距，截图标题和图例分别呈现。区域消费校验 G 与孔类别匹配、身份互斥及有效轴线，避免不同类型数据串用。
+
+原生算法与唯一 Schema 由 Worker 仓库维护。矩形槽使用快速路径，多边形、L 形及平面拔模槽使用底部有效截面；反拔模补充端部截面，曲面在多个高度及局部窄处加密。算法边界详见[规则核对清单](dfm-thin-steel-rule-alignment.md#5-圆孔槽自身规则与测量)。
+
+同一特征可以返回多个局部三元组。Hermes 按 `(feature_id, measurement_instance_id, snapshot_id)` 配对三个 G，再独立执行规则；不能把一个区的宽度与另一个区的高度混用。`core_region` 标识完整物理孔芯，多个局部实例仍可在 Desktop/HTML 中显示为一个孔芯区域并保留全部判定。自动事实只归档，不重复执行规则。
+
+`core_section.section_policy` 区分底部有效截面和补充截面，`section_projection_mm` 记录截取位置。真实槽深不减去截面避让容差；槽底圆角以实际相切证据确定有效侧壁起点。Worker 的算法版本为 hole-core/2，物理区域身份格式仍为 hole-core/1，不新增公开 G 或另一套本体编号。
+
+曲面、斜底或预算不足时，Worker 保留已验证局部数值，并另返回 `_coverage` 实例的三个 unsupported 行。Hermes 保留这些未完成判定，不能仅因其余局部通过就把整个特征写成合格。自动三元组校验同时检查核心区域、测量线与方向一致，槽宽值须与真实测量线长度对应。
 
 ### 2.1 文档和接口如何维护
 

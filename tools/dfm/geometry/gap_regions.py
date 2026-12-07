@@ -5,13 +5,18 @@ import json
 import math
 import re
 
-from .automatic_results import THIN_STEEL_IDS
+from .automatic_results import CORE_KINDS, THIN_STEEL_GEOMETRICS, THIN_STEEL_IDS
+
+
+def thin_steel_section(row):
+    quality = row.get("quality") or {}
+    return quality.get("core_section") or quality.get("gap_section") or {}
 
 
 def gap_witness(row):
     if row.get("geometric_id") not in THIN_STEEL_IDS or row.get("status") != "ok":
         return None
-    section = (row.get("quality") or {}).get("gap_section") or {}
+    section = thin_steel_section(row)
     points = [section.get("witness_a"), section.get("witness_b")]
     if any(not isinstance(p, list) or len(p) != 3 or any(
         isinstance(v, bool) or not isinstance(v, (int, float)) or not math.isfinite(v)
@@ -27,6 +32,23 @@ def gap_region_id(row):
     """Use the Worker's topology/channel identity; legacy records keep a narrow fallback."""
     if row.get("geometric_id") not in THIN_STEEL_IDS or row.get("status") != "ok":
         return None
+    core = (row.get("quality") or {}).get("core_region")
+    expected_core_kind = next((kind for kind in CORE_KINDS
+                               if row["geometric_id"] in THIN_STEEL_GEOMETRICS[kind]), None)
+    if core is not None or expected_core_kind is not None:
+        from ..errors import DFMError
+        if (not isinstance(core, dict) or core.get("identity_version") != "hole-core/1"
+            or not isinstance(core.get("region_id"), str)
+            or re.fullmatch(r"core_region_[0-9a-f]{24}", core["region_id"]) is None
+            or expected_core_kind is None or core.get("feature_kind") != expected_core_kind
+            or (row.get("quality") or {}).get("gap_region") is not None
+            or not isinstance(core.get("face_indices"), list) or not core["face_indices"]
+            or any(isinstance(i, bool) or not isinstance(i, int) or i < 1 for i in core["face_indices"])
+            or not isinstance(core.get("axis_direction"), list) or len(core["axis_direction"]) != 3
+            or any(isinstance(v, bool) or not isinstance(v, (int, float)) or not math.isfinite(v) for v in core["axis_direction"])
+            or math.sqrt(sum(v*v for v in core["axis_direction"])) <= 1e-12):
+            raise DFMError("geometry_protocol_invalid", "Invalid Worker core region identity.")
+        return core["region_id"]
     region = (row.get("quality") or {}).get("gap_region")
     if region is not None:
         from ..errors import DFMError
@@ -74,7 +96,9 @@ def attach_gap_regions(issues, measurements):
             continue
         key = (row.get("feature_id"), (row.get("quality") or {}).get("measurement_instance_id"),
                (row.get("provenance") or {}).get("source_snapshot_id"))
-        paired.setdefault(key, {})["width" if row["geometric_id"].endswith("_WID") else "height"] = row
+        identity = row["geometric_id"]
+        role = "bottom" if identity.endswith("_BOTTOM_THK") else "width" if identity.endswith(("_WID", "_WID_MIN", "_DIA_MIN")) else "height"
+        paired.setdefault(key, {})[role] = row
     for issue in issues:
         ids = issue.get("measurement_ids", issue.get("metric", {}).get("measurement_ids", []))
         regions = {identity for key in ids if (row := measurements.get(key))
@@ -86,6 +110,9 @@ def attach_gap_regions(issues, measurements):
                    row["provenance"].get("source_snapshot_id"))
             pair = paired[key]
             issue["source_snapshot_id"] = row["provenance"].get("source_snapshot_id")
+            core = (row.get("quality") or {}).get("core_region")
+            if core:
+                issue["thin_steel_kind"] = core["feature_kind"]
             issue["gap_measurements"] = {
                 name: {"value": r.get("value") if r.get("status") == "ok" else None,
                        "status": r.get("status"), "reason": r.get("reason"), "unit": r.get("unit")}

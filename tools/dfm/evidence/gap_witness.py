@@ -4,7 +4,7 @@ import hashlib
 import math
 
 from ..errors import DFMError
-from ..geometry.gap_regions import gap_region_id, gap_witness
+from ..geometry.gap_regions import gap_region_id, gap_witness, thin_steel_section
 from ..geometry.snapshot_hash import render_mesh_content_sha256, topology_content_sha256
 
 
@@ -64,7 +64,7 @@ def gap_witness_patches(evaluation, measurements, artifacts, read, input_sha256,
                     or not 0 <= index < len(primitive.get("triangles", []))):
                     raise DFMError("evidence_snapshot_mismatch", "Gap supports do not belong to the render mesh.")
                 triangles[(triangle["primitive_id"], index)] = triangle
-        section = row["quality"]["gap_section"]
+        section = thin_steel_section(row)
         direction = section.get("draw_direction", [0, 0, 0])
         if (not isinstance(direction, list) or len(direction) != 3
             or any(isinstance(v, bool) or not isinstance(v, (int, float)) or not math.isfinite(v) for v in direction)):
@@ -78,6 +78,7 @@ def gap_witness_patches(evaluation, measurements, artifacts, read, input_sha256,
         patches.append({
             "patch_id": f"patch_{stable}", "evaluation_id": evaluation["evaluation_id"],
             "coverage_mode": "geometric_witness", "field_ref": None,
+            "witness_kind": "core_width" if (row.get("quality") or {}).get("core_region") else "gap_width",
             "measurement_ids": sorted(r["measurement_id"] for r in rows),
             "scene_ref": scene_artifact.artifact_id, "topology_map_ref": topology_artifact.artifact_id,
             "topology_snapshot_ref": topology_id, "render_mesh_snapshot_ref": mesh_id,

@@ -83,3 +83,53 @@ def test_automatic_measurements_must_be_published_for_their_feature_kind():
                                        geometric_bindings=wrong)
     with pytest.raises(DFMError):
         validate_automatic_results(data, snapshot_id="snapshot1", input_sha256="a"*64, geometric_bindings={})
+
+
+@pytest.mark.parametrize("family,width_id", [("HOLE", "G_HOLE_DIA_MIN"), ("SLOT", "G_SLOT_WID_MIN")])
+def test_core_results_keep_width_depth_bottom_tuple_and_allow_verified_through_zero(family, width_id):
+    data = rows()
+    bottom = deepcopy(data[0])
+    data.append(bottom)
+    for row, identity, value in zip(data, [width_id, f"G_{family}_HEIGHT", f"G_{family}_BOTTOM_THK"], [12, 80, 0]):
+        row.update(geometric_id=identity, value=value)
+        core_quality(row, "round_hole" if family == "HOLE" else "irregular_hole", 12)
+    data[2]["quality"].update(hole_type="through", bottom_definition="verified_through_opening_zero_sentinel")
+    assert validate(data) == data  # The external-gap 10 mm filter does not apply.
+    missing = deepcopy(data)
+    missing.pop()
+    with pytest.raises(DFMError): validate(missing)
+    data[0]["value"] = 0
+    with pytest.raises(DFMError): validate(data)
+
+
+def test_zero_core_bottom_requires_verified_through_evidence():
+    data = rows()
+    data.append(deepcopy(data[0]))
+    for row, identity, value in zip(data, ["G_HOLE_DIA_MIN", "G_HOLE_HEIGHT", "G_HOLE_BOTTOM_THK"], [1.2, 4, 0]):
+        row.update(geometric_id=identity, value=value)
+    with pytest.raises(DFMError): validate(data)
+
+
+def core_quality(row, kind, width):
+    row["quality"].update(
+        core_region={"region_id": "core_region_" + "a" * 24, "identity_version": "hole-core/1",
+                     "feature_kind": kind, "face_indices": [1, 2, 3], "axis_direction": [0, 0, 1]},
+        core_section={"witness_a": [0, 0, 2], "witness_b": [width, 0, 2], "draw_direction": [0, 0, 1]})
+
+
+def test_slot_local_instances_keep_their_own_width_depth_bottom_and_shared_physical_core():
+    data = []
+    for instance, width, depth in [("local_a", .7, 8), ("local_b", 1.1, 15)]:
+        family = rows(instance=instance)
+        family.append(deepcopy(family[0]))
+        for row, identity, value in zip(family, ["G_SLOT_WID_MIN", "G_SLOT_HEIGHT", "G_SLOT_BOTTOM_THK"], [width, depth, 2]):
+            row.update(geometric_id=identity, value=value)
+            core_quality(row, "irregular_hole", width)
+        data.extend(family)
+    assert validate(data) == data
+    wrong = deepcopy(data)
+    wrong[1]["quality"]["core_section"]["witness_b"] = [1.1, 0, 2]
+    with pytest.raises(DFMError): validate(wrong)
+    wrong = deepcopy(data)
+    wrong[0]["value"] = 1.1
+    with pytest.raises(DFMError): validate(wrong)

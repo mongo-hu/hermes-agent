@@ -65,7 +65,7 @@
     "partial",
     "failed"
   ],
-  "dependency_fingerprint": "c00ec08654c2456c7143b14ebaa7faba5b5dd4d7b003fc20cd3d2db9ecf60f28",
+  "dependency_fingerprint": "61992abb3bcd3a8b5aed61b6ca54197650b283c9ccbd49fffe20b99ed8f5210d",
   "engine_version": "occt-dfm-geometry-3.4.2",
   "feature_kinds": [
     "blend",
@@ -87,6 +87,87 @@
     "failed"
   ],
   "geometrics": [
+    {
+      "canonical_unit": "mm",
+      "context_schema": {
+        "additionalProperties": false,
+        "type": "object"
+      },
+      "dimension": "length",
+      "direction_modes": [
+        "none"
+      ],
+      "evidence_kinds": [
+        "geometry_refs"
+      ],
+      "feature_kind": "round_hole",
+      "geometric_id": "G_HOLE_BOTTOM_THK",
+      "requires_complete_inventory": [],
+      "requires_relationships": [],
+      "result_schema": {
+        "minimum": 0.0,
+        "type": "number"
+      },
+      "scope_modes": [
+        "feature"
+      ],
+      "support_status": "supported",
+      "verification_status": "experimental"
+    },
+    {
+      "canonical_unit": "mm",
+      "context_schema": {
+        "additionalProperties": false,
+        "type": "object"
+      },
+      "dimension": "length",
+      "direction_modes": [
+        "none"
+      ],
+      "evidence_kinds": [
+        "geometry_refs"
+      ],
+      "feature_kind": "round_hole",
+      "geometric_id": "G_HOLE_DIA_MIN",
+      "requires_complete_inventory": [],
+      "requires_relationships": [],
+      "result_schema": {
+        "minimum": 0.0,
+        "type": "number"
+      },
+      "scope_modes": [
+        "feature"
+      ],
+      "support_status": "supported",
+      "verification_status": "experimental"
+    },
+    {
+      "canonical_unit": "mm",
+      "context_schema": {
+        "additionalProperties": false,
+        "type": "object"
+      },
+      "dimension": "length",
+      "direction_modes": [
+        "none"
+      ],
+      "evidence_kinds": [
+        "geometry_refs"
+      ],
+      "feature_kind": "round_hole",
+      "geometric_id": "G_HOLE_HEIGHT",
+      "requires_complete_inventory": [],
+      "requires_relationships": [],
+      "result_schema": {
+        "minimum": 0.0,
+        "type": "number"
+      },
+      "scope_modes": [
+        "feature"
+      ],
+      "support_status": "supported",
+      "verification_status": "experimental"
+    },
     {
       "canonical_unit": "mm",
       "context_schema": {
@@ -913,6 +994,168 @@
       },
       "scope_modes": [
         "intersection"
+      ],
+      "support_status": "supported",
+      "verification_status": "experimental"
+    },
+    {
+      "canonical_unit": "mm",
+      "context_schema": {
+        "additionalProperties": false,
+        "properties": {
+          "coordinate_system": {
+            "const": "model"
+          },
+          "direction_source": {
+            "const": "user_confirmed"
+          },
+          "draw_direction": {
+            "items": {
+              "type": "number"
+            },
+            "maxItems": 3,
+            "minItems": 3,
+            "type": "array"
+          },
+          "forming_scope_id": {
+            "minLength": 1,
+            "type": "string"
+          }
+        },
+        "required": [
+          "forming_scope_id",
+          "draw_direction",
+          "coordinate_system",
+          "direction_source"
+        ],
+        "type": "object"
+      },
+      "dimension": "length",
+      "direction_modes": [
+        "main",
+        "local"
+      ],
+      "evidence_kinds": [
+        "geometry_refs"
+      ],
+      "feature_kind": "irregular_hole",
+      "geometric_id": "G_SLOT_BOTTOM_THK",
+      "requires_complete_inventory": [],
+      "requires_relationships": [],
+      "result_schema": {
+        "minimum": 0.0,
+        "type": "number"
+      },
+      "scope_modes": [
+        "feature"
+      ],
+      "support_status": "supported",
+      "verification_status": "experimental"
+    },
+    {
+      "canonical_unit": "mm",
+      "context_schema": {
+        "additionalProperties": false,
+        "properties": {
+          "coordinate_system": {
+            "const": "model"
+          },
+          "direction_source": {
+            "const": "user_confirmed"
+          },
+          "draw_direction": {
+            "items": {
+              "type": "number"
+            },
+            "maxItems": 3,
+            "minItems": 3,
+            "type": "array"
+          },
+          "forming_scope_id": {
+            "minLength": 1,
+            "type": "string"
+          }
+        },
+        "required": [
+          "forming_scope_id",
+          "draw_direction",
+          "coordinate_system",
+          "direction_source"
+        ],
+        "type": "object"
+      },
+      "dimension": "length",
+      "direction_modes": [
+        "main",
+        "local"
+      ],
+      "evidence_kinds": [
+        "geometry_refs"
+      ],
+      "feature_kind": "irregular_hole",
+      "geometric_id": "G_SLOT_HEIGHT",
+      "requires_complete_inventory": [],
+      "requires_relationships": [],
+      "result_schema": {
+        "minimum": 0.0,
+        "type": "number"
+      },
+      "scope_modes": [
+        "feature"
+      ],
+      "support_status": "supported",
+      "verification_status": "experimental"
+    },
+    {
+      "canonical_unit": "mm",
+      "context_schema": {
+        "additionalProperties": false,
+        "properties": {
+          "coordinate_system": {
+            "const": "model"
+          },
+          "direction_source": {
+            "const": "user_confirmed"
+          },
+          "draw_direction": {
+            "items": {
+              "type": "number"
+            },
+            "maxItems": 3,
+            "minItems": 3,
+            "type": "array"
+          },
+          "forming_scope_id": {
+            "minLength": 1,
+            "type": "string"
+          }
+        },
+        "required": [
+          "forming_scope_id",
+          "draw_direction",
+          "coordinate_system",
+          "direction_source"
+        ],
+        "type": "object"
+      },
+      "dimension": "length",
+      "direction_modes": [
+        "main",
+        "local"
+      ],
+      "evidence_kinds": [
+        "geometry_refs"
+      ],
+      "feature_kind": "irregular_hole",
+      "geometric_id": "G_SLOT_WID_MIN",
+      "requires_complete_inventory": [],
+      "requires_relationships": [],
+      "result_schema": {
+        "minimum": 0.0,
+        "type": "number"
+      },
+      "scope_modes": [
+        "feature"
       ],
       "support_status": "supported",
       "verification_status": "experimental"

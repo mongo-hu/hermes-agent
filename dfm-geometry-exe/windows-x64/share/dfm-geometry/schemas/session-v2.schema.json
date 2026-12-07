@@ -4,6 +4,34 @@
   "title": "OCCT geometry session bundle 2.13.0",
   "$ref": "#/$defs/capabilities",
   "$defs": {
+    "vector": {"type": "array", "minItems": 3, "maxItems": 3, "items": {"type": "number"}},
+    "core_result_constraints": {
+      "allOf": [
+        {
+          "if": {"properties": {"geometric_id": {"enum": ["G_HOLE_DIA_MIN", "G_HOLE_HEIGHT", "G_HOLE_BOTTOM_THK", "G_SLOT_WID_MIN", "G_SLOT_HEIGHT", "G_SLOT_BOTTOM_THK"]}, "status": {"const": "ok"}}},
+          "then": {"properties": {"value": {"minimum": 0}, "quality": {"type": "object", "required": ["measurement_instance_id", "core_region", "core_section"], "properties": {"core_section": {"type": "object", "required": ["witness_a", "witness_b", "draw_direction"], "properties": {"witness_a": {"$ref": "#/$defs/vector"}, "witness_b": {"$ref": "#/$defs/vector"}, "draw_direction": {"$ref": "#/$defs/vector"}}}}}}}
+        },
+        {
+          "if": {"properties": {"geometric_id": {"enum": ["G_HOLE_DIA_MIN", "G_HOLE_HEIGHT", "G_SLOT_WID_MIN", "G_SLOT_HEIGHT"]}, "status": {"const": "ok"}}},
+          "then": {"properties": {"value": {"exclusiveMinimum": 0}}}
+        },
+        {
+          "if": {"properties": {"geometric_id": {"enum": ["G_HOLE_BOTTOM_THK", "G_SLOT_BOTTOM_THK"]}, "status": {"const": "ok"}, "value": {"const": 0}}},
+          "then": {"properties": {"quality": {"required": ["hole_type", "bottom_definition"], "properties": {"hole_type": {"const": "through"}, "bottom_definition": {"const": "verified_through_opening_zero_sentinel"}}}}}
+        }
+      ]
+    },
+    "core_region": {
+      "type": "object", "additionalProperties": false,
+      "required": ["region_id", "identity_version", "feature_kind", "face_indices", "axis_direction"],
+      "properties": {
+        "region_id": {"type": "string", "pattern": "^core_region_[0-9a-f]{24}$"},
+        "identity_version": {"const": "hole-core/1"},
+        "feature_kind": {"enum": ["round_hole", "irregular_hole"]},
+        "face_indices": {"type": "array", "minItems": 1, "uniqueItems": true, "items": {"type": "integer", "minimum": 1}},
+        "axis_direction": {"type": "array", "minItems": 3, "maxItems": 3, "items": {"type": "number"}}
+      }
+    },
     "gap_region": {
       "type": "object", "additionalProperties": false,
       "required": ["region_id", "identity_version", "side_face_indices", "floor_face_indices", "forming_scope_ids", "draw_direction", "source_component_ids"],
@@ -962,6 +990,7 @@
           "properties": {
             "appearance_class": {"enum": ["appearance", "non_appearance"]},
             "gap_region": {"$ref": "#/$defs/gap_region"},
+            "core_region": {"$ref": "#/$defs/core_region"},
             "appearance_classification_reason": {"enum": ["mixed_support_classes", "measurement_support_missing"]}
           },
           "not": {"type": "object", "required": ["appearance_class", "appearance_classification_reason"]}
@@ -977,6 +1006,7 @@
         }
       },
       "allOf": [
+        {"$ref": "#/$defs/core_result_constraints"},
         {
           "if": {
             "properties": {

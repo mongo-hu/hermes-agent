@@ -419,8 +419,8 @@ def materialize_result_reports(
             pair = issue.get("gap_measurements", {})
             lines.extend([
                 f"## {issue['title']}", "",
-                f"- Minimum gap: {pair.get('width', {}).get('value', 'unknown')} mm",
-                f"- Height at minimum gap: {pair.get('height', {}).get('value', 'unknown')} mm",
+                f"- {'Minimum core diameter/width' if issue.get('thin_steel_kind') else 'Minimum gap'}: {pair.get('width', {}).get('value', 'unknown')} mm",
+                f"- {'Core depth' if issue.get('thin_steel_kind') else 'Height at minimum gap'}: {pair.get('height', {}).get('value', 'unknown')} mm",
                 f"- Source evaluations: {', '.join(issue['source_evaluation_ids'])}",
                 f"- Evidence: {', '.join(issue['images']) or 'none'}", "",
             ])

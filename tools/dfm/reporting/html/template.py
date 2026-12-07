@@ -430,8 +430,12 @@ def _metric_summary(issue):
         pair = issue.get("gap_measurements", {})
         width, height = pair.get("width", {}), pair.get("height", {})
         values = []
-        if width.get("status") == "ok": values.append(f"最小间隙 {compact_number(width['value'])} mm")
-        if height.get("status") == "ok": values.append(f"同处高度 {compact_number(height['value'])} mm")
+        kind = issue.get("thin_steel_kind")
+        width_label = {"round_hole": "最小孔径", "irregular_hole": "最小槽宽"}.get(kind, "最小间隙")
+        height_label = "孔深" if kind == "round_hole" else "槽深" if kind == "irregular_hole" else "同处高度"
+        if width.get("status") == "ok": values.append(f"{width_label} {compact_number(width['value'])} mm")
+        if height.get("status") == "ok": values.append(f"{height_label} {compact_number(height['value'])} mm")
+        if pair.get("bottom", {}).get("status") == "ok": values.append(f"底厚 {compact_number(pair['bottom']['value'])} mm")
         values.append(f"{len(issue['related_checks'])} 项关联检查未通过，详见折叠判定")
         return "；".join(values) + "。"
     metric = issue.get("metric")
@@ -459,6 +463,8 @@ def _metric_summary(issue):
 def _issue_recommendation(issue):
     """Prefer the published rule's advice; use its threshold when none exists."""
     if issue.get("physical_region_id"):
+        if issue.get("thin_steel_kind"):
+            return "复核该孔或槽对应成型钢料的宽度、深度及底部支撑，按关联规则调整尺寸或成型方案。"
         return "调整该缝隙或相邻结构，并按关联规则复核最小间隙及同处局部高度。"
     recommendation = str(issue.get("recommendation") or "").strip()
     if recommendation and recommendation != "Correct the highlighted geometry and rerun the same plan.":

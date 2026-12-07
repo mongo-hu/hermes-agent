@@ -3,6 +3,7 @@
 from collections.abc import Mapping
 import math
 import re
+import json
 
 from ..errors import DFMError
 from .result_identity import measurement_instance_id
@@ -12,7 +13,10 @@ THIN_STEEL_GEOMETRICS = {
     "main_wall": ("G_WALL_SPACING_WID", "G_WALL_SPACING_HEIGHT"),
     "rib": ("G_RIB_SPACING_WID", "G_RIB_SPACING_HEIGHT"),
     "hollow_boss": ("G_HOLLOW_BOSS_SPACING_WID", "G_HOLLOW_BOSS_SPACING_HEIGHT"),
+    "round_hole": ("G_HOLE_DIA_MIN", "G_HOLE_HEIGHT", "G_HOLE_BOTTOM_THK"),
+    "irregular_hole": ("G_SLOT_WID_MIN", "G_SLOT_HEIGHT", "G_SLOT_BOTTOM_THK"),
 }
+CORE_KINDS = frozenset({"round_hole", "irregular_hole"})
 _KINDS_BY_ID = {identity: kind for kind, pair in THIN_STEEL_GEOMETRICS.items() for identity in pair}
 THIN_STEEL_IDS = frozenset(_KINDS_BY_ID)
 _FIELDS = {"feature_id", "geometric_id", "context", "status", "value", "unit",
@@ -29,15 +33,18 @@ def validate_automatic_results(
     if not isinstance(rows, list):
         invalid()
     instances: dict[tuple[str, str], set[str]] = {}
+    core_supports: dict[tuple[str, str], tuple] = {}
     feature_kinds: dict[str, str] = {}
     for row in rows:
         if not isinstance(row, Mapping) or set(row) != _FIELDS:
             invalid()
         if (not isinstance(row["feature_id"], str) or not row["feature_id"]
             or not isinstance(row["geometric_id"], str) or row["geometric_id"] not in THIN_STEEL_IDS or row["context"] != {}
-            or not isinstance(row["status"], str) or row["status"] not in {"ok", "missing_context", "failed", "ambiguous_scope"}):
+            or not isinstance(row["status"], str) or row["status"] not in {"ok", "missing_context", "failed", "ambiguous_scope", "unsupported"}):
             invalid()
         kind = _KINDS_BY_ID[row["geometric_id"]]
+        if row["status"] == "unsupported" and kind not in CORE_KINDS:
+            invalid()
         if feature_kinds.setdefault(row["feature_id"], kind) != kind:
             invalid()
         if geometric_bindings is not None:
@@ -73,10 +80,33 @@ def validate_automatic_results(
         ids.add(row["geometric_id"])
         if row["status"] == "ok":
             value = row["value"]
-            if (isinstance(value, bool) or not isinstance(value, (int, float))
-                or not math.isfinite(value) or value <= 0 or row["unit"] != "mm" or row["reason"] is not None
-                or (row["geometric_id"] == THIN_STEEL_GEOMETRICS[kind][0] and value >= 10)):
+            if value == 0 and (quality.get("hole_type") != "through"
+                              or quality.get("bottom_definition") != "verified_through_opening_zero_sentinel"):
                 invalid()
+            if (isinstance(value, bool) or not isinstance(value, (int, float))
+                or not math.isfinite(value) or value < 0
+                or (value == 0 and not row["geometric_id"].endswith("_BOTTOM_THK"))
+                or row["unit"] != "mm" or row["reason"] is not None
+                or (kind not in CORE_KINDS and row["geometric_id"] == THIN_STEEL_GEOMETRICS[kind][0] and value >= 10)):
+                invalid()
+            if kind in CORE_KINDS:
+                from .gap_regions import gap_region_id, gap_witness
+                region = gap_region_id(row)
+                points = gap_witness(row)
+                section = quality.get("core_section") or {}
+                direction = section.get("draw_direction")
+                if (points is None or not isinstance(direction, list) or len(direction) != 3
+                    or any(isinstance(v, bool) or not isinstance(v, (int, float))
+                           or not math.isfinite(v) for v in direction)
+                    or sum(v*v for v in direction) <= 1e-24):
+                    invalid()
+                support = (region, json.dumps([points, direction], sort_keys=True))
+                key = (row["feature_id"], instance)
+                if core_supports.setdefault(key, support) != support:
+                    invalid()
+                if (row["geometric_id"] == THIN_STEEL_GEOMETRICS[kind][0]
+                    and not math.isclose(math.dist(*points), value, rel_tol=1e-6, abs_tol=1e-5)):
+                    invalid()
         elif (row["value"] is not None or row["unit"] is not None
               or not isinstance(row["reason"], str) or not row["reason"]):
             invalid()

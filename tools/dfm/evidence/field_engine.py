@@ -1224,8 +1224,9 @@ class FieldEvidenceEngine:
             return rendered
 
         field_refs = {str(patch.get("field_ref") or "").lower() for patch in patches}
+        core_witness = bool(patches) and all(p.get("witness_kind") == "core_width" for p in patches)
         if all(p.get("coverage_mode") == "geometric_witness" for p in patches):
-            title = "THIN STEEL - MEASURED GAP"
+            title = "THIN STEEL - HOLE/SLOT CORE" if core_witness else "THIN STEEL - MEASURED GAP"
         elif field_refs and all("draft" in field_ref for field_ref in field_refs):
             title = "DRAFT ANGLE"
         elif field_refs and all("thickness" in field_ref for field_ref in field_refs):
@@ -1411,7 +1412,7 @@ class FieldEvidenceEngine:
         legend_font = font(10 * supersample, bold=True)
         witness_only = all(p.get("coverage_mode") == "geometric_witness" for p in patches)
         for legend_label, color in (
-            ("MEASURED GAP" if witness_only else "PROBLEM REGIONS", accent),
+            (("CORE WIDTH" if core_witness else "MEASURED GAP") if witness_only else "PROBLEM REGIONS", accent),
             ("SUPPORT FACES" if witness_only else "EVALUATED SURFACE", (235, 174, 45) if witness_only else (224, 118, 111)),
             ("MODEL", (157, 170, 188)),
         ):

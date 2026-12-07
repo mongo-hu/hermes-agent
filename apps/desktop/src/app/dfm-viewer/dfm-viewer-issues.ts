@@ -20,6 +20,7 @@ const CHECK_LABELS_ZH: Record<string, string> = {
   C_HOLE_CLEARANCE: '一般孔孔边距/孔间距问题',
   C_HOLE_DRAFT: '一般孔孔壁拔模角问题',
   C_HOLE_THIN_STEEL: '一般孔薄钢问题',
+  C_SLOT_THIN_STEEL: '槽自身薄钢问题',
   C_RIB_DRAFT: '加强筋拔模角问题',
   C_RIB_HEIGHT_RATIO: '加强筋高度比问题',
   C_RIB_ROOT_FILLET: '加强筋根部圆角问题',
