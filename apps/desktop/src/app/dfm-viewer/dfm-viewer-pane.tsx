@@ -36,6 +36,7 @@ import {
 import {
   classifyViewerIssueType,
   formatViewerValue,
+  groupViewerGapRegions,
   summarizeViewerIssueTypes,
   type ViewerIssueTypeCount
 } from './dfm-viewer-issues'
@@ -52,6 +53,7 @@ interface ViewerIssue {
   operator: string
   issue_type_id?: string
   issue_type_label?: string
+  physical_region_id?: string
   title: string
 }
 
@@ -913,6 +915,8 @@ export function DfmViewerPane({ embedded = false, showPopout = embedded, target,
 
     return summarizeViewerIssueTypes(manifest?.issues ?? [])
   }, [manifest])
+
+  const gapRegions = useMemo(() => groupViewerGapRegions(manifest?.issues ?? []), [manifest])
 
   const faceCandidates = useMemo(() => createFaceCandidateIndex(latestReviewContext ?? {
     features: (manifest?.features ?? []).map(feature => ({
@@ -1949,7 +1953,22 @@ export function DfmViewerPane({ embedded = false, showPopout = embedded, target,
                   </div>
                 ) : (
                   <div className="grid gap-2">
-                    {manifest.issues.map((issue, index) => {
+                    {gapRegions.map((region, index) => (
+                      <details className="rounded-lg border border-amber-400/30 bg-amber-500/5 p-2.5" key={region.regionId}>
+                        <summary className="cursor-pointer text-xs text-amber-100">
+                          薄钢区域 {index + 1} · {region.members.length} 条关联判定
+                        </summary>
+                        <button className="mt-2 rounded bg-amber-500/15 px-2 py-1 text-xs text-amber-100"
+                          type="button" onClick={() => handleIssueSelect(region.members[0])}>定位此区域</button>
+                        {region.members.map(issue => (
+                          <button className="mt-2 block w-full text-left text-[11px] text-slate-300"
+                            type="button" key={issue.evaluation_id} onClick={() => handleIssueSelect(issue)}>
+                            {classifyViewerIssueType(issue)[1]}：实际 {formatViewerValue(issue.actual)}，要求 {issue.operator} {formatViewerValue(issue.expected)}
+                          </button>
+                        ))}
+                      </details>
+                    ))}
+                    {manifest.issues.filter(issue => !issue.physical_region_id).map((issue, index) => {
                       const selected = issue.evaluation_id === activeIssueId
 
                       const refs =

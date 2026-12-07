@@ -8,6 +8,7 @@ import os
 from pathlib import Path
 
 from ...issue_types import classify_issue_type, summarize_issue_types
+from ...geometry.gap_regions import group_gap_issues
 
 
 SCRIPT_DIR = Path(__file__).resolve().parent
@@ -478,6 +479,9 @@ def generate_html(llm_jsonl_path, runtime_jsonl_path, output_html_path, vendor_d
     metadata = data.get('metadata', {})
     stats = data.get('stats', {})
     issues = [i for i in data.get('issues', []) if isinstance(i, dict)]
+    display_issues = group_gap_issues(issues)
+    issue_page_aliases = {row["id"]: representative["id"] for representative in display_issues
+                          for row in representative.get("related_issues", [])}
 
     geometry_path = resources["evidence_geometry_path"]
     geometry_data = []
@@ -847,6 +851,7 @@ def generate_html(llm_jsonl_path, runtime_jsonl_path, output_html_path, vendor_d
             padding: 8px; border-radius: 12px;
             background: rgba(9,15,23,.72); border: 1px solid rgba(255,255,255,.12);
             backdrop-filter: blur(14px); box-shadow: 0 12px 26px rgba(0,0,0,.22);
+            max-height: 140px; overflow-y: auto;
         }}
         .summary-stat-item {{
             min-height: 50px; display: flex; align-items: center; gap: 9px;
@@ -856,7 +861,8 @@ def generate_html(llm_jsonl_path, runtime_jsonl_path, output_html_path, vendor_d
             position: static !important; color: #FFFFFF !important; font-size: 19px !important;
             font-weight: 800; line-height: 1;
         }}
-        .summary-stat-item .stat-label {{ color: #AEB8C6; font-size: 9px; line-height: 1.25; }}
+        .summary-stat-item .stat-label {{ color: #AEB8C6; font-size: 10px; line-height: 1.3; min-width: 0; overflow-wrap: anywhere; }}
+        .summary-stat-item .stat-value {{ flex-shrink: 0; }}
         .summary-side-panel {{
             border-radius: 11px; overflow: hidden; background: var(--surface);
             border: 1px solid var(--line); box-shadow: var(--shadow-panel);
@@ -1216,6 +1222,9 @@ def generate_html(llm_jsonl_path, runtime_jsonl_path, output_html_path, vendor_d
         for index, item in enumerate(issue_type_counts)
     }
     summary_cards = [("问题总数", len(issues), "14213D")]
+    gap_regions = {i["physical_region_id"] for i in issues if i.get("physical_region_id")}
+    if gap_regions:
+        summary_cards.append(("薄钢风险区域", len(gap_regions), "D92D20"))
     summary_cards.extend(
         (
             item["label"],
@@ -1241,7 +1250,7 @@ def generate_html(llm_jsonl_path, runtime_jsonl_path, output_html_path, vendor_d
     html += '<div id="activeModeLabel" class="cover-model-label">FAILED CHECKS · GEOMETRY EVIDENCE</div>'
     html += '<div id="modelIssueCallout" class="model-issue-callout"><div class="callout-title"></div><div class="callout-metric"></div></div>'
     html += f'<div class="legend"><div class="legend-item"><div class="legend-color" style="background:#F21F12"></div><span class="legend-text">精确区域已更新</span></div><div class="legend-item"><div class="legend-color" style="background:#F5B700"></div><span class="legend-text">初步定位</span></div><div class="legend-item"><div class="legend-color" style="background:#9AA6B2"></div><span class="legend-text">结构外壳</span></div></div>'
-    html += f'<div class="summary-stat-strip" style="--summary-stat-columns:{max(1, len(summary_cards))};">'
+    html += f'<div class="summary-stat-strip" style="--summary-stat-columns:{max(1, min(4, len(summary_cards)))};">'
     for label, value, color in summary_cards:
         html += f'<div class="summary-stat-item"><div style="width:4px; align-self:stretch; border-radius:4px; background:#{color};"></div><div class="stat-value" data-target="{value}">{value}</div><div class="stat-label">{label}</div></div>'
     html += '</div>'
@@ -1254,7 +1263,8 @@ def generate_html(llm_jsonl_path, runtime_jsonl_path, output_html_path, vendor_d
     html += f'<div class="element section-eyebrow" style="left:{inch2px(9.5)}px; top:{inch2px(1.74)}px;">问题导航</div>\n'
     html += add_text("重点缺陷", 9.48, 1.98, 2.75, 0.32, size=14, bold=True)
     issue_nav_html = f'<div class="element issue-nav-list" style="left:{inch2px(9.48)}px; top:{inch2px(2.38)}px; width:{inch2px(2.85)}px; height:{inch2px(1.64)}px; overflow-y:auto; padding-right:3px;">'
-    for nav_issue in issue_ui_data.values():
+    for displayed in display_issues:
+        nav_issue = {**issue_ui_data[displayed["id"]], "title": displayed.get("title")}
         nav_id = nav_issue["id"]
         nav_operator = {">=": "≥", "<=": "≤", "==": "=", "between": "∈"}.get(nav_issue["operator"], nav_issue["operator"])
         nav_unit = f' {nav_issue["unit"]}' if nav_issue["unit"] else ''
@@ -1334,8 +1344,8 @@ def generate_html(llm_jsonl_path, runtime_jsonl_path, output_html_path, vendor_d
 
     # --- SLIDES 4+: EVERY FAILED CHECK (screenshots are optional) ---
     page = 3
-    issue_ids = [str(item.get("id") or "DFM") for item in issues]
-    for issue_index, issue in enumerate(issues):
+    issue_ids = [str(item.get("id") or "DFM") for item in display_issues]
+    for issue_index, issue in enumerate(display_issues):
         issue_type_id, issue_type_label = classify_issue_type(
             issue.get("check_id") or issue.get("issue_type_id"),
             issue.get("code"),
@@ -1444,6 +1454,20 @@ def generate_html(llm_jsonl_path, runtime_jsonl_path, output_html_path, vendor_d
         else:
             metrics_html += '<div style="font-size:10pt; color:#667085;">无结构化指标</div>'
 
+        if related := issue.get("related_issues"):
+            gap = issue.get("gap_measurements", {})
+            width, height = gap.get("width", {}), gap.get("height", {})
+            if width or height:
+                height_text = f'{compact_number(height["value"])} mm' if height.get("status") == "ok" else "待确定"
+                metrics_html += f'<div style="font-size:9pt;color:#475467">间隙 t：{compact_number(width.get("value"))} mm<br>局部高度 H：{height_text}</div>'
+            rows = ''.join(
+                '<li><button type="button" style="border:0;background:none;color:#087E8B;cursor:pointer;text-align:left" '
+                f'onclick="openTraceDrawer(\'{html_lib.escape(row["id"], quote=True)}\')">'
+                f'{html_lib.escape(row.get("issue_type_label") or row["check_id"])} · '
+                f'{html_lib.escape(str(row["metric"].get("rule_id", "")))}</button></li>'
+                for row in related
+            )
+            metrics_html += f'<details style="font-size:9pt;max-height:90px;overflow:auto"><summary>关联规则：{len(related)} 条独立判定</summary><ul style="padding-left:12px">{rows}</ul></details>'
         metrics_html += '</div>\n'
         html += metrics_html
 
@@ -1751,6 +1775,7 @@ def generate_html(llm_jsonl_path, runtime_jsonl_path, output_html_path, vendor_d
         const topologyData = {topology_data_str};
         const scalarFields = {scalar_fields_json};
         const ISSUE_UI_MAP = {json.dumps(issue_ui_data, ensure_ascii=False)};
+        const ISSUE_PAGE_ALIASES = {json.dumps(issue_page_aliases)};
 
         // Embedded PDF Base64 string
         const embeddedPdfB64 = "{pdf_b64}";
@@ -2423,7 +2448,8 @@ def generate_html(llm_jsonl_path, runtime_jsonl_path, output_html_path, vendor_d
 
         function goToEvidence(issueId) {{
             selectIssueFromSummary(issueId);
-            const target = document.getElementById(`issue-${{issueId}}`);
+            const pageIssueId = ISSUE_PAGE_ALIASES[issueId] || issueId;
+            const target = document.getElementById(`issue-${{pageIssueId}}`);
             if (!target) return;
             target.scrollIntoView({{ behavior: reduceMotion ? 'auto' : 'smooth', block: 'center' }});
             history.replaceState(null, '', `#issue-${{encodeURIComponent(issueId)}}`);

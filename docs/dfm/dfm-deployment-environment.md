@@ -1,7 +1,7 @@
 ---
 title: "DFM 部署环境定义"
 status: implementation-reference
-updated: 2026-12-03
+updated: 2026-12-07
 type: deployment-guide
 ---
 
@@ -13,7 +13,7 @@ type: deployment-guide
 
 当前随仓交付 Worker 3.4.2 / `dfm.geometry/v2` / bundle 2.13.0，采用单轮识别、分组确认和按依赖计算。Schema 5 规则的几何门槛、外观分类和独立比较对象见[会话记录](dfm-geometric-session-contract.md)与[规则契约](dfm-rule-catalog-database-design.md)。同为引擎 3.4.2 的旧安装可能仍是 bundle 2.11.0，必须同时核对能力、bundle 和文件哈希。PythonOCC 仅在选择内部参考后端时需要，不要求 C++ 引擎安装进 Agent 的 Python 环境。
 
-2026-12-03 薄钢增量已同步：开发构建、`out/install/hermes-subprocess` 与 Hermes 随仓目录均为指纹 `a66698523e2fd1a40684880d83659d1e599b80fbccc3e4f9339bef51f86e6753`，版本仍为 3.4.2 / 2.13.0。完整运行包的 59 个文件逐一核对哈希，包含九类特征和六个正式薄钢 G；Hermes 校验及既有规则消费已接通。当前配置的 `dfm-geometry-exe/windows-x64/dfm-geometry.exe` 路径无需改变，重启 Hermes 后台即可加载新包。旧项目应重新识别、确认并生成计划，不能静默恢复旧构建的审查快照。具体身份和验收见[薄钢核对](dfm-thin-steel-rule-alignment.md)。
+2026-12-07 薄钢报告及不等高侧壁修复已同步：开发构建、`out/install/hermes-subprocess` 与 Hermes 随仓目录均为指纹 `ed75bbd1ed538e12fa50fc8a29ebb42595b3549373d00546f2b20970884fcf2b`，版本仍为 3.4.2 / 2.13.0。完整运行包的 59 个文件逐一核对哈希，包含九类特征和六个正式薄钢 G。当前配置的 `dfm-geometry-exe/windows-x64/dfm-geometry.exe` 路径无需改变，重启 Hermes 后台及 Desktop 即可加载修复。旧项目应重新识别、确认并生成计划，不能静默恢复旧构建的审查快照。具体身份和验收见[薄钢核对](dfm-thin-steel-rule-alignment.md)。
 
 `available` 表示依赖与能力探测成功，不等于算法已获工程认证。不要将参考结果或旧 Capability 直接当作生产发布依据。
 

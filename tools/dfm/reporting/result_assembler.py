@@ -12,6 +12,7 @@ from typing import Any
 from ..contracts import ArtifactRecord, PlanRecord
 from ..errors import DFMError
 from ..issue_types import classify_issue_type, summarize_issue_types
+from ..geometry.gap_regions import attach_gap_regions
 from ..runtime.result_documents import SMALL_RESULT_KINDS, read_result_document
 
 
@@ -67,6 +68,7 @@ def materialize_result_reports(
                 **item,
                 "measurement_id": item.get("result_id"),
                 "feature_refs": [item.get("feature_id")],
+                "geometry_refs": list((item.get("evidence") or {}).get("geometry_refs") or []),
             }
             for item in measurements_payload.get("results", [])
             if isinstance(item, dict) and item.get("result_id")
@@ -143,7 +145,7 @@ def materialize_result_reports(
         ]
         localization_status = (
             "precise"
-            if triangle_refs
+            if triangle_refs and any(p.get("coverage_mode") != "geometric_witness" for p in patches)
             else "preliminary"
             if geometry_refs
             else "unlocated"
@@ -227,6 +229,8 @@ def materialize_result_reports(
             issue["region_refs"] = region_refs
         issues.append(issue)
 
+    attach_gap_regions(issues, measurements)
+
     output_dir = project_dir / "runs" / run_id / "artifacts"
     coverage_gaps = result_manifest_payload.get("coverage_gaps", [])
     incomplete_results = result_manifest_payload.get("incomplete_results", [])
@@ -287,6 +291,7 @@ def materialize_result_reports(
             ),
             "evaluation_count": len(evaluations_payload.get("evaluations", [])),
             "failed_count": len(issues),
+            "thin_steel_region_count": len({i["physical_region_id"] for i in issues if i.get("physical_region_id")}),
             "issue_type_counts": summarize_issue_types(issues),
             "indeterminate_count": len(indeterminate_checks),
             "manual_review_measurement_count": len(review_results),

@@ -1,27 +1,29 @@
 # 薄钢规则包与 Worker 技术指标核对及调整清单
 
-更新：2026-12-03。本文按最新 Worker 修改记录已完成项与待接入项；构建产物、安装版本和 Hermes 接入状态分别说明。
+更新：2026-12-07。规则包审查基线为 2026-12-03 的核对结果，本次复用该包修复薄钢报告及局部高度；没有修改规则阈值或同步新的规则包。
 
 ## 1. 核对结论与依据
 
-最新规则包已有薄钢内容。本期相邻结构缝隙对应 **7 个 Check、14 条规则、14 个 G**；另有圆孔自身、槽自身两个 Check，各两条规则，合计 **9 个 Check、18 条规则**。
+2026-12-07：`gap.stp` 真实复算保留六条失败规则判定，归组为两处薄钢风险区域；间隙约 0.316、0.323 mm，同处高度为 13、8 mm。报告补齐嵌套面引用、无标量场测量线截图、正式 Check 中文分类及可滚动统计；Desktop 按物理区域折叠关联判定。跨面仅合并重合三维见证，不按相同数值合并。原始 Check 判定不丢失，扫描 partial 也不改为通过。
+
+审查基线规则包已有薄钢内容。本期相邻结构缝隙对应 **7 个 Check、14 条规则、14 个 G**；另有圆孔自身、槽自身两个 Check，各两条规则，合计 **9 个 Check、18 条规则**。
 
 Worker 与 Hermes 已对齐主体壁、筋、带孔 Boss 的六个正式 G，运行包也已同步。高度取最小缝隙处的局部高度，单位 mm，只保留 t < 10 mm 的候选。既有计划、求值器与 Finding 链路已用真实 STEP 验证；凸台、普通柱、卡扣及其他增材随对应识别能力后续完善。
 
 | 核对项 | 实查结果 |
 | --- | --- |
-| 远程 latest | `RS_INJECTION_MOLDING_BASE@V1.0.15`，Schema 5，released |
+| 2026-12-03 核对远程 latest | `RS_INJECTION_MOLDING_BASE@V1.0.15`，Schema 5，released |
 | 发布时间 | `2026-11-26T09:53:55.319281Z`；远程元数据的 released_at 未附时区，包内 published_at 明确为 Z |
-| 本地当前数据库 | 同一 V1.0.15，安装时间 `2026-12-02T04:43:40.794995Z` |
+| 2026-12-03 核对本地数据库 | 同一 V1.0.15，安装时间 `2026-12-02T04:43:40.794995Z` |
 | 内容 SHA-256 | `cf883da1bc797e7dcc95e714d36a2d424dca71500351bb0444c79ab722709db2` |
 | 一致性检查 | 远程包通过哈希和现行 Schema 校验；本地数据库哈希、归档 JSON 与远程内容一致；配置未固定旧 snapshot |
 | 本轮构建 Worker | `occt-dfm-geometry-3.4.2`，bundle 2.13.0；`out/build/session-v2/dfm-geometry.exe` |
-| 本轮构建指纹 | `a66698523e2fd1a40684880d83659d1e599b80fbccc3e4f9339bef51f86e6753` |
+| 本轮构建指纹 | `ed75bbd1ed538e12fa50fc8a29ebb42595b3549373d00546f2b20970884fcf2b` |
 | 当前公开薄钢 G | WALL、RIB、HOLLOW_BOSS 三类的 `*_SPACING_WID`、`*_SPACING_HEIGHT`，共六个，见第 2 节 |
 | 直接解析结果 | 用现有 Hermes `_resolve_operand_capability()` 与本轮能力核对，三类六个 G 均直接匹配；其余八个间距 G 暂不发布 |
 | 本机安装状态 | `D:/workspace/occt-worker/out/install/hermes-subprocess/bin/dfm-geometry.exe` 已安装本轮构建 |
 | Hermes 随仓包 | `dfm-geometry-exe/windows-x64/dfm-geometry.exe` 已同步完整 EXE、DLL 和 Schema，59 个文件哈希一致；静态能力与 EXE 一致 |
-| EXE SHA-256 | `9883312aeabeb8d10948054a983f76144b3868163c696c54eb5c311be8a9e195` |
+| EXE SHA-256 | `1564528cd7cfc08163fed90824f4f76c65d17652a29772ed1b5eecb634afc7dc` |
 | Hermes 接入状态 | 六个 G 的自动结果校验已同步；规则依赖同批提交，经既有测量、EvaluationCase 与 Finding 链路消费，自动事实副本不重复计问题 |
 
 读取地址为配置的 Mold 后端 `/v1/dfm/publications/latest` 及其 artifact_url。当前数据库为 `%HERMES_HOME%/workspace/dfm/ontology/dfm-ontology.sqlite3`，对应包位于 `ontology/packages/RS_INJECTION_MOLDING_BASE@V1.0.15.json`。
@@ -107,7 +109,9 @@ Worker 公开类别为 `blend`、`chamfer`、`hollow_boss`、`main_wall`、`rib`
 
 ## 7. 验证与后续顺序
 
-本轮 Agent 回归共 67 项 Python 测试、25 项 Desktop 分组流程测试通过。两个新增真实 STEP 用例覆盖 SQLite 规则编译、同批请求、宽高配对、判定、问题及缓存；使用安装目录 EXE 重跑相关端到端文件，12 项用例通过。Worker 重构合并验证为 114 个原生用例、12174 条断言及 21 个 v2 会话契约用例。此前 52 项 Hermes 测试仅作改名前记录。
+2026-12-07 修复验证：Agent 报告、证据和 Viewer 共 64 项 Python 回归通过，安装版 Worker 相关端到端文件 12 项通过；Desktop 相关测试 32 项及 TypeScript 构建类型检查通过。Worker 薄钢原生回归 29 个用例、370 条断言，v2 契约 21 项通过。真实 `gap.stp` 复算、HTML 浏览器检查和三维定位通过，截图及两处区域均可见。
+
+历史记录：2026-12-03 为 67 项 Python、25 项 Desktop 回归及安装版相关端到端 12 项；当时 Worker 重构合并验证为 114 个原生用例、12174 条断言及 21 个 v2 契约用例。此前 52 项 Hermes 测试为改名前记录，不混入本轮计数。
 
 1. 当前配置路径保持不变；重启 Hermes 后台，使新 Python 代码与 Worker 运行包同时生效。
 2. 旧构建的已审核快照和计划不能静默跨指纹恢复；旧项目应重新识别、确认并生成计划，不改写原证据或旧结果。

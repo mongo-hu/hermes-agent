@@ -22,6 +22,7 @@ from ..errors import DFMError
 from ..evaluation import EvaluationEngine
 from ..runtime.result_documents import SMALL_RESULT_KINDS, read_result_document
 from ..geometry.snapshot_hash import render_mesh_content_sha256, topology_content_sha256
+from .gap_witness import gap_witness_patches
 from .planner import (
     PreparedScene,
     ProjectedScene,
@@ -60,7 +61,7 @@ def _utc_now() -> str:
 class FieldEvidenceEngine:
     """Render precise evidence from any backend's objective scalar fields."""
 
-    version = "hermes-field-evidence-v9"
+    version = "hermes-field-evidence-v10"
 
     def materialize(
         self,
@@ -139,6 +140,7 @@ class FieldEvidenceEngine:
             artifact_by_id[reference] = artifact
         pull_direction = _field_pull_direction(project_dir, artifacts, payload_cache)
         patches: list[dict[str, Any]] = []
+        gap_snapshot_cache: dict = {}
         for evaluation in evaluations_payload.get("evaluations", []):
             if not isinstance(evaluation, dict) or evaluation.get("outcome") != "fail":
                 continue
@@ -150,6 +152,10 @@ class FieldEvidenceEngine:
                 )
             comparison = partial(EvaluationEngine._compare, operator_name, binding_id=evaluation["evaluation_id"])
             measurement_ids, compare_samples = _evidence_inputs(evaluation)
+            patches.extend(gap_witness_patches(
+                evaluation, [measurements[key] for key in evaluation.get("measurement_ids", []) if key in measurements],
+                artifacts, lambda a: _read_json(project_dir, a, payload_cache), input_sha256, gap_snapshot_cache,
+            ))
             composite_fields: list[tuple[dict[str, Any], str, dict[str, Any]]] = []
             failed_fields: dict[str, tuple[dict[str, Any], list[dict[str, Any]]]] = {}
             unlocated: set[str] = set()
@@ -1060,7 +1066,9 @@ class FieldEvidenceEngine:
             highlight_mask = Image.new("L", panel_size, 0)
             highlight_mask_draw = ImageDraw.Draw(highlight_mask)
             for polygon in highlight_polygons:
-                rendered_draw.polygon(polygon, fill=(*accent, 112 if detail else 72))
+                support_only = all(p.get("coverage_mode") == "geometric_witness" for p in patches)
+                tint = (235, 174, 45) if support_only else accent
+                rendered_draw.polygon(polygon, fill=(*tint, 112 if detail else 72))
                 highlight_mask_draw.polygon(polygon, fill=255)
 
             kernel = 2 * supersample + 1
@@ -1200,10 +1208,25 @@ class FieldEvidenceEngine:
                         font=callout_font,
                         fill=ink,
                     )
+            # The measured segment is exact evidence; yellow faces only locate
+            # its supports and are not a sampled field of failed surface cells.
+            for patch in patches:
+                segment = patch.get("witness_segment")
+                if not segment:
+                    continue
+                endpoints = [screen((_dot(point, view["basis_u"]), _dot(point, view["basis_v"])))
+                             for point in segment]
+                rendered_draw.line(endpoints, fill=(255, 255, 255, 255), width=7*supersample)
+                rendered_draw.line(endpoints, fill=(*accent, 255), width=3*supersample)
+                for x, y in endpoints:
+                    radius = 3*supersample
+                    rendered_draw.ellipse((x-radius,y-radius,x+radius,y+radius), fill=(*accent_dark,255))
             return rendered
 
         field_refs = {str(patch.get("field_ref") or "").lower() for patch in patches}
-        if field_refs and all("draft" in field_ref for field_ref in field_refs):
+        if all(p.get("coverage_mode") == "geometric_witness" for p in patches):
+            title = "THIN STEEL - MEASURED GAP"
+        elif field_refs and all("draft" in field_ref for field_ref in field_refs):
             title = "DRAFT ANGLE"
         elif field_refs and all("thickness" in field_ref for field_ref in field_refs):
             title = "WALL THICKNESS"
@@ -1386,9 +1409,10 @@ class FieldEvidenceEngine:
         legend_y = height - margin - 38 * supersample
         cursor = width - margin - 22 * supersample
         legend_font = font(10 * supersample, bold=True)
+        witness_only = all(p.get("coverage_mode") == "geometric_witness" for p in patches)
         for legend_label, color in (
-            ("PROBLEM REGIONS", accent),
-            ("EVALUATED SURFACE", (224, 118, 111)),
+            ("MEASURED GAP" if witness_only else "PROBLEM REGIONS", accent),
+            ("SUPPORT FACES" if witness_only else "EVALUATED SURFACE", (235, 174, 45) if witness_only else (224, 118, 111)),
             ("MODEL", (157, 170, 188)),
         ):
             box = draw.textbbox((0, 0), legend_label, font=legend_font)

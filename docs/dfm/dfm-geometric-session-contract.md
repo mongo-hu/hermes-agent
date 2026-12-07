@@ -46,6 +46,14 @@ Worker 在该批普通指标结束后、任务完成返回前自动扫描，进�
 
 当前验证：67 项 Python 测试、25 项 Desktop 分组流程测试通过。新增真实 STEP 样件均为 1.2 mm 间隙，局部高度分别为 2 mm 和 8 mm，按硬钢分段规则分别通过和失败；一次 RPC、一次模型导入、宽高配对、单一问题和重复扫描缓存均已验证。使用安装目录 EXE 重跑相关端到端文件，12 项用例通过，未设置测试专用 Schema 路径。Python 测试统一通过 `scripts/run_tests.sh` 执行，`DFM_GEOMETRY_E2E_EXECUTABLE` 可指向实际安装的 EXE。此前 52 项为改名前记录，不混入本轮计数。
 
+### 薄钢定位与物理区域展示（2026-12-07）
+
+薄钢报告修复（2026-12-07）：报告与 Viewer 均读取 `evidence.geometry_refs`。没有标量场的薄钢结果使用 Hermes 证据模式 `geometric_witness`，`field_ref=null`，保存最窄测量线、原始拓扑及网格身份；不伪造标量场。截图红线是测量见证，黄色支撑面及对应三维高亮仍为 preliminary。
+
+展示字段 `physical_region_id` 只对同模型、同拓扑、同审查快照及重合三维见证归组；不能仅因宽度相等或 Feature 相同而合并。原始结果、规则判定和统计保留，HTML 将关联判定放到同一薄钢区域页，Desktop 以折叠组展示。`gap_measurements` 提供同实例的 t/H 状态和数值，不改写规则实际依赖。`stats.thin_steel_region_count` 单独统计物理风险区域。
+
+Worker `thin-steel-projection/5` 在最窄截面验证共同侧壁区间和底面后，采用有效共同开口计算 H，不再要求两侧等高。完整运行包已同步为指纹 `ed75bbd1ed538e12fa50fc8a29ebb42595b3549373d00546f2b20970884fcf2b`；引擎 3.4.2、bundle 2.13.0 不变。旧构建的审核快照及计划需要重新生成。
+
 ### 2.1 文档和接口如何维护
 
 两仓库的文档按职责分别编写，不要求全文相同：

@@ -20,6 +20,7 @@ from .measurement_evaluability import manual_review_results
 from .feature_exclusions import active_features, excluded_feature_ids, without_excluded_relationships
 from .geometry.artifact_metadata import inspect_geometry_file
 from .issue_types import classify_issue_type, summarize_issue_types
+from .geometry.gap_regions import attach_gap_regions
 from .runtime.result_documents import SMALL_RESULT_KINDS, read_result_document
 
 
@@ -246,21 +247,21 @@ def materialize_viewer_manifest(
             "localization": {
                 "status": (
                     "precise"
-                    if triangle_refs
+                    if triangle_refs and any(p.get("coverage_mode") != "geometric_witness" for p in patches)
                     else "preliminary"
                     if refs
                     else "unlocated"
                 ),
                 "label": (
                     "精确区域已更新"
-                    if triangle_refs
+                    if triangle_refs and any(p.get("coverage_mode") != "geometric_witness" for p in patches)
                     else "初步定位"
                     if refs
                     else "暂无定位证据"
                 ),
                 "color": (
                     "red"
-                    if triangle_refs
+                    if triangle_refs and any(p.get("coverage_mode") != "geometric_witness" for p in patches)
                     else "yellow"
                     if refs
                     else "neutral"
@@ -273,6 +274,7 @@ def materialize_viewer_manifest(
         )
         issues.append(issue)
 
+    attach_gap_regions(issues, measurements)
     features: list[dict[str, Any]] = []
     for item in features_payload.get("features", []):
         if not isinstance(item, dict) or not item.get("feature_id"):

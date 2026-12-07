@@ -20,9 +20,10 @@
         "properties": {
           "patch_id": {"type": "string", "minLength": 1},
           "evaluation_id": {"type": "string", "minLength": 1},
-          "coverage_mode": {"enum": ["failed_samples", "contributing_regions"]},
+          "coverage_mode": {"enum": ["failed_samples", "contributing_regions", "geometric_witness"]},
           "measurement_ids": {"type": "array", "items": {"type": "string"}},
-          "field_ref": {"type": "string", "minLength": 1},
+          "field_ref": {"type": ["string", "null"], "minLength": 1},
+          "witness_segment": {"type": "array", "minItems": 2, "maxItems": 2, "items": {"$ref": "#/$defs/vector3"}},
           "scene_ref": {"type": "string", "minLength": 1},
           "topology_map_ref": {"type": "string", "minLength": 1},
           "topology_snapshot_ref": {"type": "string", "minLength": 1},
@@ -47,7 +48,10 @@
             "required": ["minimum", "maximum"],
             "properties": {"minimum": {"$ref": "#/$defs/vector3"}, "maximum": {"$ref": "#/$defs/vector3"}}
           }
-        }
+        },
+        "allOf": [{"if": {"properties": {"coverage_mode": {"const": "geometric_witness"}}},
+                   "then": {"required": ["witness_segment"], "properties": {"field_ref": {"type": "null"}}},
+                   "else": {"properties": {"field_ref": {"type": "string", "minLength": 1}}}}]
       }
     },
     "coverage_requirements": {

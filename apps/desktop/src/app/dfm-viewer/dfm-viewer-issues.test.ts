@@ -3,6 +3,7 @@ import { describe, expect, it } from 'vitest'
 import {
   classifyViewerIssueType,
   formatViewerValue,
+  groupViewerGapRegions,
   summarizeViewerIssueTypes
 } from './dfm-viewer-issues'
 
@@ -28,6 +29,17 @@ const CHECK_LABELS_ZH = {
   C_WALL_THK_RANGE: '主体壁厚范围问题',
   C_WALL_THK_TRANSITION: '主体壁厚过渡问题'
 }
+
+describe('thin steel regions', () => {
+  it('groups coincident regions without dropping related Check verdicts', () => {
+    const wall = { check_id: 'C_WALL_SPACING', physical_region_id: 'gap-1' }
+    const boss = { check_id: 'C_HOLLOW_BOSS_SPACING', physical_region_id: 'gap-1' }
+    const rib = { check_id: 'C_RIB_SPACING', physical_region_id: 'gap-2' }
+    const groups = groupViewerGapRegions([wall, boss, rib, { check_id: 'C_RIB_DRAFT' }])
+    expect(groups.map(g => g.members)).toEqual([[wall, boss], [rib]])
+    for (const issue of [wall, boss, rib]) expect(classifyViewerIssueType(issue)[1]).toContain('薄钢')
+  })
+})
 
 describe('formatViewerValue', () => {
   it('shows numeric intervals instead of object strings', () => {
