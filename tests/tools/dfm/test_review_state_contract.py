@@ -79,6 +79,39 @@ def test_page_cursor_rejects_a_new_revision(large_review):
     assert "review_save_failure" not in store.load().capabilities
 
 
+def test_same_revision_review_read_reuses_small_projection_without_copying_geometry(large_review, monkeypatch):
+    service, store, manifest = large_review
+    state = service.review_state(manifest.project_id)
+    monkeypatch.setattr(store, "load", lambda: pytest.fail("unchanged review copied the full model"))
+    again = service.review_state(manifest.project_id)
+    assert again == state
+    again["review_groups"].clear()
+    assert service.review_state(manifest.project_id)["review_groups"] == state["review_groups"]
+
+
+def test_review_cache_rejects_new_save_failures_and_other_store_commits(large_review):
+    service, store, manifest = large_review
+    before = service.review_state(manifest.project_id)
+    other_store = ManifestStore(store.project_dir)
+    current = other_store.update(lambda current: replace(current, capabilities={
+        **current.capabilities, "review_save_failure": {"failure_category": "save_failed", "message": "retry save"}}))
+    after = service.review_state(manifest.project_id)
+    assert after["revision"] == current.revision > before["revision"]
+    assert after["next_action"] == "retry_review_save"
+
+
+def test_review_cache_recomputes_after_publication_changes(large_review):
+    from unittest.mock import Mock
+    service, store, manifest = large_review
+    publication = SimpleNamespace(content_sha256="first")
+    service.ontology_store = SimpleNamespace(identity=lambda: publication)
+    service.review_state(manifest.project_id)
+    service._open_clarifications = Mock(return_value=[])
+    publication.content_sha256 = "second"
+    service.review_state(manifest.project_id)
+    service._open_clarifications.assert_called_once()
+
+
 def test_confirmed_structures_continue_to_questions_while_local_review_remains(large_review):
     service, store, manifest = large_review
     local = ReviewGroupRecord("review-local", "forming_scope", ["SIDE"], "c" * 64, "user", "pending_review", "now")

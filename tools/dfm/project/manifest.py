@@ -157,6 +157,23 @@ class ManifestStore:
     def _state_signature(self) -> _StateSignature:
         return (_signature(self.path), _signature(self.journal_path) if self.journal_path.exists() else None)
 
+    def cached_state_token(self) -> tuple[_StateSignature, int] | None:
+        """Identify a current committed state without copying its CAD payload.
+
+        A cache miss must use load() and normal replay/validation. The token
+        exposes no mutable references to the shared project state.
+        """
+        with self._lock:
+            try:
+                signature = self._state_signature()
+            except OSError:
+                return None
+            with _LOCKS_GUARD:
+                entry = _STATES.get(self.path)
+                if entry is not None and entry[0] == signature:
+                    return signature, entry[1].manifest.revision
+        return None
+
     def checkpoint(self) -> ProjectManifest:
         """Seal a workflow boundary without creating another logical revision."""
         with self._lock:

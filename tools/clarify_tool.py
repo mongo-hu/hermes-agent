@@ -473,14 +473,23 @@ def clarify_tool(
             )
         confirmed_facts = []
         try:
-            for name in expected:
-                confirmed = dfm_service.project(
-                    "confirm_fact",
-                    project_id=dfm_project_id,
-                    fact_name=name,
-                    fact_value=str(answers[name]).strip(),
+            save_batch = getattr(dfm_service, "confirm_clarification_batch", None)
+            if callable(save_batch):
+                accepted = dfm_batch_context.get("_accepted_state") or dfm_batch_context
+                confirmed = save_batch(
+                    dfm_project_id,
+                    [{"fact_name": name, "value": str(answers[name]).strip()} for name in expected],
+                    expected_revision=accepted.get("revision"),
+                    expected_snapshot_id=accepted.get("snapshot_id"),
                 )
-                confirmed_facts.append(confirmed["fact"])
+                confirmed_facts = confirmed["facts"]
+            else:
+                for name in expected:
+                    confirmed = dfm_service.project(
+                        "confirm_fact", project_id=dfm_project_id,
+                        fact_name=name, fact_value=str(answers[name]).strip(),
+                    )
+                    confirmed_facts.append(confirmed["fact"])
         except DFMError as exc:
             return json.dumps(exc.to_dict(), ensure_ascii=False)
     elif dfm_service is not None:

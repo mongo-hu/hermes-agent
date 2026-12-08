@@ -70,6 +70,7 @@ import type {
 // keep the short default so a genuinely-dead backend is still detected fast.
 export const STARTUP_REQUEST_TIMEOUT_MS = 60_000
 const DEFAULT_GATEWAY_REQUEST_TIMEOUT_MS = 30_000
+const DFM_CLARIFY_REQUEST_TIMEOUT_MS = 120_000
 const SESSION_LIST_REQUEST_TIMEOUT_MS = 60_000
 // prompt.submit is effectively fire-and-forget: turn completion is signaled by
 // stream / message.complete events, NOT by the RPC return. A long turn (MoA
@@ -176,6 +177,14 @@ export class HermesGateway extends JsonRpcGatewayClient {
       notConnectedErrorMessage: 'DFM analysis service is not connected',
       requestTimeoutMs: DEFAULT_GATEWAY_REQUEST_TIMEOUT_MS
     })
+  }
+
+  override request<T>(method: string, params: Record<string, unknown> = {}, timeoutMs?: number, signal?: AbortSignal): Promise<T> {
+    // A cold large-project review check may need to replay persisted state.
+    // Ordinary clarification prompts keep the normal interactive timeout.
+    const timeout = timeoutMs ?? (method === 'clarify.respond' && params.dfm_context
+      ? DFM_CLARIFY_REQUEST_TIMEOUT_MS : DEFAULT_GATEWAY_REQUEST_TIMEOUT_MS)
+    return super.request<T>(method, params, timeout, signal)
   }
 }
 

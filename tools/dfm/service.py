@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from copy import copy
+from copy import copy, deepcopy
 import hashlib
 from itertools import product
 import json
@@ -2605,16 +2605,34 @@ class DFMService:
 
     def review_state(self, project_id: str, *, cursor=None, status="pending_review", group_ids=None) -> dict[str, Any]:
         """Read one journal-replayed revision for every model-facing review path."""
-        manifest = self._store(project_id).load()
+        store = self._store(project_id)
+        cacheable = cursor is None and status == "pending_review" and group_ids is None
+        token = store.cached_state_token() if cacheable and isinstance(store, ManifestStore) else None
+        ontology = getattr(self, "ontology_store", None)
+        publication = ontology.identity().content_sha256 if ontology is not None else None
+        cache_key = (project_id, token, publication)
+        cache = self.__dict__.setdefault("_review_state_cache", {})
+        cached_review = cache.get(cache_key) if token is not None else None
+        if cached_review is not None:
+            return deepcopy(cached_review)
+        manifest = store.load()
         snapshot = self._latest_discovery_snapshot(manifest)
         if snapshot is None:
             raise DFMError("discovery_required", "Feature discovery must finish before review.")
-        return review_state(
+        result = review_state(
             manifest, snapshot,
             [group for group in self._structure_review_groups(manifest, snapshot) if group.status != "stale"],
             self._open_clarifications(manifest, phase="analysis"),
             cursor=cursor, status=status, group_ids=group_ids,
         )
+        if cacheable and isinstance(store, ManifestStore):
+            current_token = store.cached_state_token()
+            if current_token is not None and current_token[1] == manifest.revision:
+                cache_key = (project_id, current_token, publication)
+                cache[cache_key] = deepcopy(result)
+                while len(cache) > 32:
+                    cache.pop(next(iter(cache)), None)
+        return result
 
     def _require_pending_removal_group(self, manifest, expected):
         snapshot = self._latest_discovery_snapshot(manifest)
@@ -3430,6 +3448,93 @@ class DFMService:
                 "default_value": definition.get("default_value"),
             }
         return result
+
+    def confirm_clarification_batch(
+        self, project_id: str, answers: list[dict[str, Any]], *,
+        expected_revision: int, expected_snapshot_id: str,
+    ) -> dict[str, Any]:
+        """Validate one submitted analysis form and commit all its facts once."""
+        started = time.monotonic()
+        log = logging.getLogger(__name__)
+        log.info("DFM clarification save started project=%s answers=%s", project_id, len(answers))
+        if type(expected_revision) is not int or not expected_snapshot_id or not answers:
+            raise DFMError("fact_invalid", "The analysis form requires answers and its reviewed revision and snapshot.")
+        store = self._store(project_id)
+        manifest = store.load()
+        require_saved_review(manifest)
+        if manifest.revision != expected_revision:
+            raise DFMError("manifest_conflict", "The project changed; refresh the analysis form.",
+                           {"expected": expected_revision, "actual": manifest.revision})
+        snapshot = self._latest_discovery_snapshot(manifest)
+        if snapshot is None or snapshot.snapshot_id != expected_snapshot_id:
+            raise DFMError("geometry_edit_conflict", "The reviewed snapshot changed; refresh the analysis form.")
+        pending = {item.clarification_id for item in self._open_clarifications(manifest, phase="analysis")}
+        choices_by_scope = {}
+        facts = []
+        selected = {}
+        process = manifest.process or self.config.default_process
+        for answer in answers:
+            if not isinstance(answer, dict):
+                raise DFMError("fact_invalid", "Each analysis answer must specify its fact and value.")
+            name, check_id, feature_id = self._fact_scope_reference(str(answer.get("fact_name") or ""))
+            clarification_id = self._clarification_id(name, check_id=check_id, feature_id=feature_id)
+            if name in self._DISCOVERY_FACT_NAMES or clarification_id not in pending:
+                raise DFMError("fact_invalid", "This question is no longer required by the reviewed model.",
+                               {"fact_name": answer.get("fact_name")})
+            if clarification_id in selected:
+                raise DFMError("fact_invalid", "An analysis question was answered more than once.")
+            raw_value = answer.get("value")
+            if raw_value is None or (isinstance(raw_value, str) and not raw_value.strip()):
+                raise DFMError("fact_invalid", "Every submitted analysis question requires an answer.")
+            value = self._normalize_fact_value(name, raw_value.strip() if isinstance(raw_value, str) else raw_value)
+            scope = (name, check_id)
+            if scope not in choices_by_scope:
+                choices_by_scope[scope] = self.clarification_choices(process, f"{name}@{check_id}" if check_id else name)
+            choices = choices_by_scope[scope]
+            if (check_id and not choices) or (choices and value not in choices):
+                raise DFMError("fact_invalid", "Fact value is not a published option for this factor.",
+                               {"fact_name": name, "allowed_values": list(choices)})
+            fact = FactRecord(f"fact_{uuid4().hex[:16]}", name, value, "user", "confirmed",
+                              check_id=check_id, feature_id=feature_id)
+            facts.append(fact)
+            selected[clarification_id] = fact
+
+        names = {fact.name for fact in facts}
+        global_values = {fact.name: fact.value for fact in facts if fact.check_id is None and fact.feature_id is None}
+        log.info("DFM clarification save validated project=%s answers=%s elapsed=%.1fs",
+                 project_id, len(facts), time.monotonic() - started)
+
+        def confirm(current: ProjectManifest) -> ProjectManifest:
+            plans = []
+            for plan in current.plans:
+                affected_ids = {operation for name in names
+                    for operation in self._affected_operations_for_fact(plan, name)}
+                affected = [operation.operation_id for operation in plan.operations if operation.operation_id in affected_ids]
+                geometric_affected = bool(plan.plan_fragments) and any(
+                    names.intersection(binding.required_fact_names)
+                    for binding in plan.rule_bindings if isinstance(binding, GeometricRuleBinding))
+                plans.append(replace(plan, status="invalidated", invalidated_by="fact:clarification_batch",
+                                     affected_operation_ids=affected) if affected or geometric_affected else plan)
+            return replace(current, facts=[*current.facts, *facts], plans=plans,
+                clarifications=[replace(item, status="answered", answer=selected[item.clarification_id].value)
+                    if item.clarification_id in selected else item for item in current.clarifications],
+                observations=[replace(item, status="confirmed_by_user")
+                    if self._observation_factor_name(item) in global_values
+                    and item.value == global_values[self._observation_factor_name(item)]
+                    and item.status in {"candidate", "needs_confirmation", "conflict"}
+                    else item for item in current.observations], updated_at=_utc_now())
+
+        # One compare-and-swap prevents partial saves and rejects concurrent edits.
+        saved = store.update(confirm, expected_revision=expected_revision)
+        remaining = self._open_clarifications(saved, phase="analysis")
+        response = {"ok": True, "project_id": project_id, "facts": [fact.to_dict() for fact in facts],
+                    "fact": facts[-1].to_dict(), "revision": saved.revision,
+                    "next_action": "clarify" if remaining else "plan"}
+        log.info("DFM clarification save committed project=%s answers=%s revision=%s remaining=%s elapsed=%.1fs",
+                 project_id, len(facts), saved.revision, len(remaining), time.monotonic() - started)
+        if any(run.status in {RunStatus.QUEUED, RunStatus.RUNNING} for run in saved.runs):
+            return self._after_workflow_update(project_id, response)
+        return response
 
     def _reconcile_clarifications(self, project_id: str) -> ProjectManifest:
         """Close old open clarification rows when an alias fact already exists."""

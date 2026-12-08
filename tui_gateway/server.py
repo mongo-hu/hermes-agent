@@ -10521,6 +10521,9 @@ def _respond_dfm(rid, params, request_id, owner, event, payload):
     from tui_gateway.dfm_continuation import ContinuationError, bound_project, checked_state
     from tools.dfm.service import get_dfm_service
 
+    started = time.monotonic()
+    logger.info("DFM clarification response received session=%s request=%s project=%s",
+                owner, request_id, payload["context"].get("project_id"))
     session = _sessions.get(owner)
     if params.get("session_id") != owner or session is None:
         return _dfm_continuation_error(rid, "dfm_session_mismatch", "This DFM question belongs to another conversation.")
@@ -10540,8 +10543,12 @@ def _respond_dfm(rid, params, request_id, owner, event, payload):
         try:
             state = checked_state(get_dfm_service(), submitted)
         except ContinuationError as exc:
+            logger.warning("DFM clarification response rejected request=%s reason=%s elapsed=%.1fs",
+                           request_id, exc.reason, time.monotonic() - started)
             return _dfm_continuation_error(rid, exc.reason, str(exc))
         except Exception as exc:
+            logger.exception("DFM clarification response validation failed request=%s elapsed=%.1fs",
+                             request_id, time.monotonic() - started)
             return _dfm_continuation_error(rid, "dfm_continuation_unavailable", str(exc))
         finally:
             if home_token is not None:
@@ -10558,6 +10565,8 @@ def _respond_dfm(rid, params, request_id, owner, event, payload):
             context["_accepted_state"] = {key: state[key] for key in ("snapshot_id", "revision")}
             _answers[request_id] = params.get("answer", "")
             event.set()
+    logger.info("DFM clarification response accepted request=%s revision=%s elapsed=%.1fs",
+                request_id, state["revision"], time.monotonic() - started)
     return _ok(rid, {"status": "ok"})
 
 

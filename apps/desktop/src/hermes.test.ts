@@ -12,6 +12,8 @@ import {
   listAllProfileSessions,
   listSessions
 } from './hermes'
+import { HermesGateway } from './hermes'
+import { JsonRpcGatewayClient } from '@hermes/shared'
 import { refreshActiveProfile } from './store/profile'
 
 const emptySessionsResponse = {
@@ -153,5 +155,27 @@ describe('Hermes REST session helpers', () => {
         path: '/api/model/options?refresh=1&include_unconfigured=1'
       })
     )
+  })
+})
+
+describe('DFM clarification gateway timeout', () => {
+  afterEach(() => vi.restoreAllMocks())
+
+  it('allows a cold DFM review check without extending ordinary questions', async () => {
+    const request = vi.spyOn(JsonRpcGatewayClient.prototype, 'request').mockResolvedValue({ status: 'ok' })
+    const gateway = new HermesGateway()
+    const dfm = { dfm_context: { project_id: 'project', snapshot_id: 'snapshot', expected_revision: 8 } }
+    await gateway.request('clarify.respond', dfm)
+    expect(request).toHaveBeenLastCalledWith('clarify.respond', dfm, 120_000, undefined)
+    await gateway.request('clarify.respond', { answer: 'yes' })
+    expect(request).toHaveBeenLastCalledWith('clarify.respond', { answer: 'yes' }, 30_000, undefined)
+  })
+
+  it('preserves an explicit timeout and cancellation signal', async () => {
+    const request = vi.spyOn(JsonRpcGatewayClient.prototype, 'request').mockResolvedValue({ status: 'ok' })
+    const gateway = new HermesGateway()
+    const signal = new AbortController().signal
+    await gateway.request('clarify.respond', { dfm_context: {} }, 5000, signal)
+    expect(request).toHaveBeenLastCalledWith('clarify.respond', { dfm_context: {} }, 5000, signal)
   })
 })

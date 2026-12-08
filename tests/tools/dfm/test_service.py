@@ -128,6 +128,39 @@ def test_project_actions_create_add_input_status_confirm_and_list(service):
     assert listed["projects"][0]["project_id"] == created["project_id"]
 
 
+def test_analysis_batch_persists_real_catalog_questions_without_per_answer_project_updates(service):
+    dfm, temp = service
+    project_id = dfm.project("create", name="Batch catalog answers")["project_id"]
+    source = temp / "batch.step"
+    source.write_bytes(STEP_PAYLOAD)
+    record = dfm.project("add_input", project_id=project_id, path=str(source))["input"]
+    for name, value in {"process": "injection", "model_units": "mm", "pull_dir": "+Z"}.items():
+        dfm.project("confirm_fact", project_id=project_id, fact_name=name, fact_value=value)
+    dfm.ontology_store.configure_geometric_bindings({"G_WALL_THK_MIN": {
+        "feature_kind": "main_wall", "scope_modes": ["feature"], "direction_modes": ["none"],
+        "requires_complete_inventory": [], "requires_relationships": [], "context_schema": {}}})
+    store = dfm._store(project_id)
+    manifest = store.update(lambda current: replace(current, features=[
+        FeatureRecord("wall", "main_wall", [], 1.0, input_sha256=record["sha256"])]))
+    _, snapshot = dfm.discovery._freeze_snapshot(manifest, {})
+    manifest = store.update(lambda current: replace(current, discovery_snapshots=[snapshot]))
+    questions = dfm._open_clarifications(manifest, phase="analysis")
+    assert questions
+    answers = []
+    for question in questions:
+        name = question.clarification_id.removeprefix("clarification_")
+        choices = dfm.clarification_choices("injection", name)
+        if not choices:
+            assert name == "material"  # Free-text material on the PythonOCC adapter.
+        answers.append({"fact_name": name, "value": choices[0] if choices else "ABS"})
+    result = dfm.confirm_clarification_batch(project_id, answers,
+        expected_revision=manifest.revision, expected_snapshot_id=snapshot.snapshot_id)
+    assert result["revision"] == manifest.revision + 1
+    saved = store.load()
+    assert not dfm._open_clarifications(saved, phase="analysis")
+    assert all(fact["source"] == "user" and fact["status"] == "confirmed" for fact in result["facts"])
+
+
 def test_same_step_can_be_registered_for_separate_analyses(service):
     dfm, temp = service
     source = temp / "part.step"

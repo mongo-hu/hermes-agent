@@ -88,6 +88,27 @@ def reviewed_dfm(monkeypatch):
 
 
 class TestDiscoveryQuestionHandoff:
+    def test_analysis_batch_uses_one_save_with_the_gateway_accepted_revision(self, reviewed_dfm, monkeypatch):
+        from unittest.mock import Mock
+
+        def save(project_id, answers, **identity):
+            assert project_id == "dfm_test"
+            assert identity == {"expected_revision": 8, "expected_snapshot_id": "snapshot-reviewed"}
+            reviewed_dfm.facts.extend(answers)
+            reviewed_dfm.pending.clear()
+            return {"facts": answers, "fact": answers[-1], "next_action": "plan"}
+
+        save_batch = Mock(side_effect=save)
+        monkeypatch.setattr(reviewed_dfm, "confirm_clarification_batch", save_batch, raising=False)
+        def desktop(question, choices, context=None):
+            context["_accepted_state"] = {"revision": 8, "snapshot_id": "snapshot-reviewed"}
+            return json.dumps({"answers": [{"fact_name": item["fact_name"], "value": "yes"} for item in context["items"]]})
+        result = json.loads(clarify_tool("", callback=desktop,
+            dfm_project_id="dfm_test", dfm_fact_name="material"))
+        save_batch.assert_called_once()
+        assert len(result["dfm_facts"]) == 2
+        assert result["next_action"] == "plan"
+
     @pytest.mark.parametrize("review_pending", [False, True])
     def test_review_opens_batch_without_another_model_call(self, reviewed_dfm, review_pending):
         reviewed_dfm.review_pending = review_pending
