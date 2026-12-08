@@ -64,6 +64,7 @@ from .project.manifest import ManifestStore
 from .project.geometry_edits import GeometryEdit, geometry_identity
 from .project.review_barrier import (
     EDIT_ACTIONS, SAVE_FAILURES, save_identity, require_saved_review,
+    is_save_retry, confirmation_save_complete, review_save_failure_context,
     reconcile_legacy_confirmation_failure,
 )
 from .review_state import review_state
@@ -1545,20 +1546,27 @@ class DFMService:
         return inputs[0].sha256, geometry_identity(manifest, inputs[0].sha256)
 
     def _prepare_geometry_edit(self, project_id, manifest, input_sha256, expected_revision, method, params, *, expected_identity=None):
+        started = time.monotonic()
+        _LOG.info("DFM review save project=%s method=%s stage=begin", project_id, method)
         edit = GeometryEdit.begin(self._store(project_id), expected_revision=expected_revision,
                                   input_sha256=input_sha256, method=method, params=params,
                                   expected_identity=expected_identity)
         try:
             input_record = next(item for item in edit.manifest.inputs if item.sha256 == input_sha256)
+            _LOG.info("DFM review save project=%s edit=%s stage=restore_geometry elapsed=%.1fs", project_id, edit.edit_id, time.monotonic() - started)
             opened = self._open_committed_geometry(project_id, edit.manifest, input_record)
             live_params = {**params, "snapshot_id": self.geometry_sessions.resolve_snapshot_id(project_id, params["snapshot_id"])}
+            _LOG.info("DFM review save project=%s edit=%s stage=apply_worker_changes method=%s elapsed=%.1fs", project_id, edit.edit_id, method, time.monotonic() - started)
             result = self.geometry_sessions.call(project_id, method, live_params)
             if "job_id" in result:
-                result = self.geometry_sessions.wait_job(project_id, str(result["job_id"]))
+                result = self.geometry_sessions.wait_job(project_id, str(result["job_id"]),
+                    on_progress=GeometrySessionPool._job_logger(project_id, method))
             edit.assert_current()
             result = self.geometry_sessions.update_snapshot(project_id, input_sha256, opened, result, adopt=False)
+            _LOG.info("DFM review save project=%s edit=%s stage=worker_changes_ready elapsed=%.1fs", project_id, edit.edit_id, time.monotonic() - started)
             return edit, result
         except Exception as exc:
+            _LOG.warning("DFM review save project=%s edit=%s stage=failed code=%s elapsed=%.1fs", project_id, edit.edit_id, getattr(exc, "code", type(exc).__name__), time.monotonic() - started, exc_info=True)
             if isinstance(exc, DFMError) and exc.code == "snapshot_conflict":
                 conflict = DFMError("geometry_edit_conflict", "A concurrent geometry edit changed the prepared branch.")
                 self._fail_geometry_edit(project_id, edit, conflict)
@@ -1581,6 +1589,11 @@ class DFMService:
             edit.fail(error)
         except (DFMError, OSError):
             _LOG.warning("DFM pending edit retained for recovery: %s", edit.edit_id, exc_info=True)
+        # A disconnected process has no live orphan branch to roll back. Keep
+        # the durable review and recover on a deliberate retry, rather than
+        # hiding the failure behind a second expensive recovery attempt.
+        if isinstance(error, DFMError) and error.code == "geometry_session_lost":
+            return
         self._adopt_committed_geometry(project_id, edit.input_sha256)
 
     def _update_discovery_feature_geometry(
@@ -1866,7 +1879,10 @@ class DFMService:
                 capabilities["discovery_review"] = review
             return replace(frozen, capabilities=capabilities, review_groups=groups)
 
+        started = time.monotonic()
+        _LOG.info("DFM review save project=%s stage=persist_review edit=%s", project_id, edit.edit_id if edit is not None else None)
         persisted = edit.commit(snapshot_id, prepare) if edit is not None else store.update(prepare)
+        _LOG.info("DFM review save project=%s stage=review_committed revision=%s elapsed=%.1fs", project_id, persisted.revision, time.monotonic() - started)
         return persisted, self._latest_discovery_snapshot(persisted)
 
     def _supplement_local_scopes(
@@ -2514,6 +2530,8 @@ class DFMService:
 
     def _confirmation_response(self, confirmed: ProjectManifest) -> dict[str, Any]:
         project_id = confirmed.project_id
+        started = time.monotonic()
+        _LOG.info("DFM review save project=%s stage=update_viewer revision=%s", project_id, confirmed.revision)
         snapshot = self._latest_discovery_snapshot(confirmed)
         pending_groups = [item for item in confirmed.review_groups if item.status == "pending_review"]
         pending_objects = any(item.kind in {"ordinary_structure", "surface_attribute"} for item in pending_groups)
@@ -2523,6 +2541,7 @@ class DFMService:
             self.workspace.project_dir(project_id), confirmed,
             review_status="pending" if pending_groups else "confirmed",
         )
+        _LOG.info("DFM review save project=%s stage=viewer_ready elapsed=%.1fs", project_id, time.monotonic() - started)
         return {
             "ok": True, "project_id": project_id, "phase": "discovery",
             "status": ("discovery_review_required" if pending_objects else
@@ -2671,6 +2690,7 @@ class DFMService:
         if snapshot is None:
             raise DFMError("discovery_required", "Feature discovery must finish before review.")
         active = set(snapshot.feature_refs)
+        groups = [item for item in self._structure_review_groups(manifest, snapshot) if item.status != "stale"]
         return {
             "ok": True, "project_id": project_id, "revision": manifest.revision,
             "edit_timeout_ms": (self.config.geometry_timeout_seconds + 60) * 1000,
@@ -2679,8 +2699,8 @@ class DFMService:
             "annotations": snapshot.annotations, "relationships": snapshot.relationships,
             "annotation_kinds": manifest.capabilities.get("geometry_discovery", {}).get("annotation_kinds", []),
             "forming_scopes": snapshot.forming_scopes,
-            "review_groups": [item.to_dict() for item in self._structure_review_groups(manifest, snapshot)
-                              if item.status != "stale"],
+            "review_groups": [item.to_dict() for item in groups],
+            "review_save_failure": review_save_failure_context(manifest, groups),
         }
 
     def _prepare_review(self, project_id, expected_revision, expected_snapshot_id):
@@ -3336,11 +3356,11 @@ class DFMService:
         return self.ontology_store.fact_enum_values(process, name)
 
     def clarification_feature_refs(
-        self, project_id: str, fact_name: str
+        self, project_id: str, fact_name: str, *, manifest: ProjectManifest | None = None
     ) -> tuple[str, ...]:
         """Discovered features whose applicable checks require one factor."""
 
-        manifest = self._store(project_id).load()
+        manifest = manifest if manifest is not None else self._store(project_id).load()
         snapshot = next(
             (
                 item
@@ -3383,41 +3403,33 @@ class DFMService:
 
     def clarification_metadata(self, project_id: str, fact_name: str) -> dict[str, Any]:
         """Return UI metadata for one pending ontology-driven question."""
+        return self.clarification_metadata_batch(project_id, [fact_name])[fact_name]
 
+    def clarification_metadata_batch(self, project_id: str, fact_names: list[str]) -> dict[str, dict[str, Any]]:
+        """Read one committed revision for the entire question batch."""
+        if not fact_names:
+            return {}
         manifest = self._store(project_id).load()
         process = manifest.process or self.config.default_process
-        name, check_id, feature_id = self._fact_scope_reference(fact_name)
-        definition = next(
-            (
-                item
-                for item in self.ontology_store.factor_definitions(process)
-                if self._canonical_fact_name(item["runtime_key"]) == name
-            ),
-            None,
-        )
-        impact_scope = str((definition or {}).get("impact_scope") or "")
-        feature_refs = (
-            (feature_id,)
-            if feature_id
-            else self.clarification_feature_refs(project_id, fact_name)
-        )
-        feature_kind = ""
-        if feature_id:
-            feature = next(
-                (item for item in manifest.features if item.feature_id == feature_id),
-                None,
-            )
-            feature_kind = feature.kind if feature is not None else ""
-        return {
-            "runtime_key": name,
-            "check_id": check_id,
-            "feature_id": feature_id,
-            "feature_kind": feature_kind,
-            "feature_refs": list(feature_refs),
-            "impact_scope": impact_scope,
-            "has_default": bool((definition or {}).get("has_default")),
-            "default_value": (definition or {}).get("default_value"),
-        }
+        definitions = {}
+        for item in self.ontology_store.factor_definitions(process):
+            definitions.setdefault(self._canonical_fact_name(item["runtime_key"]), item)
+        feature_kinds = {item.feature_id: item.kind for item in manifest.features}
+        result = {}
+        for fact_name in dict.fromkeys(fact_names):
+            name, check_id, feature_id = self._fact_scope_reference(fact_name)
+            definition = definitions.get(name) or {}
+            feature_refs = ((feature_id,) if feature_id else
+                self.clarification_feature_refs(project_id, fact_name, manifest=manifest))
+            result[fact_name] = {
+                "runtime_key": name, "check_id": check_id, "feature_id": feature_id,
+                "feature_kind": feature_kinds.get(feature_id, ""),
+                "feature_refs": list(feature_refs),
+                "impact_scope": str(definition.get("impact_scope") or ""),
+                "has_default": bool(definition.get("has_default")),
+                "default_value": definition.get("default_value"),
+            }
+        return result
 
     def _reconcile_clarifications(self, project_id: str) -> ProjectManifest:
         """Close old open clarification rows when an alias fact already exists."""
@@ -4646,7 +4658,7 @@ class DFMService:
         manifest = reconcile_legacy_confirmation_failure(store)
         identity = save_identity(action, params, manifest)
         barrier = manifest.capabilities.get("review_save_failure")
-        retry = barrier and barrier.get("identity") == identity
+        retry = is_save_retry(barrier, identity, manifest)
         # Draft corrections must remain possible after a failed confirmation.
         # Only retrying the failed save clears the barrier; other edits cannot resume work.
         if barrier and not retry and (
@@ -4660,7 +4672,8 @@ class DFMService:
             response = self._analysis(action, **params)
         except SAVE_FAILURES as error:
             def failed(current):
-                if current.capabilities.get("review_save_failure"):
+                existing = current.capabilities.get("review_save_failure")
+                if existing and (not retry or existing != barrier):
                     return current
                 return replace(current, capabilities={**current.capabilities, "review_save_failure": {
                     "identity": identity, "reason": getattr(error, "code", "review_save_failed"),
@@ -4671,10 +4684,11 @@ class DFMService:
         if retry:
             def cleared(current):
                 capabilities = dict(current.capabilities)
-                if capabilities.get("review_save_failure") == barrier:
+                if capabilities.get("review_save_failure") == barrier and confirmation_save_complete(current, barrier):
                     capabilities.pop("review_save_failure", None)
                 return replace(current, capabilities=capabilities, updated_at=_utc_now())
             saved = store.update(cleared)
+            require_saved_review(saved)
             response = {**response, "revision": saved.revision}
             if action in {"confirm_discovery", "remove_review_group"}:
                 response = self._after_workflow_update(project_id, response)

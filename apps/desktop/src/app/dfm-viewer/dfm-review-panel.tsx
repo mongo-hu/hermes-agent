@@ -117,6 +117,15 @@ export function DfmReviewPanel({
     return () => window.clearInterval(timer)
   }, [scopePreparation])
   const [localBusy, setBusy] = useState(false)
+  const [saveProgress, setSaveProgress] = useState<{ startedAt: number; count: number; action: 'confirm' | 'remove' } | null>(null)
+  const [saveSeconds, setSaveSeconds] = useState(0)
+  useEffect(() => {
+    if (!saveProgress) {return}
+    const update = () => setSaveSeconds(Math.max(0, Math.floor((Date.now() - saveProgress.startedAt) / 1000)))
+    update()
+    const timer = window.setInterval(update, 1000)
+    return () => window.clearInterval(timer)
+  }, [saveProgress])
   const busy = localBusy || actionBusy
   const submission = useRef<{ projectId: string } | null>(null)
   const onBusyChangeRef = useRef(onBusyChange)
@@ -168,6 +177,7 @@ export function DfmReviewPanel({
   useEffect(() => {
     currentProject.current = projectId
     setSubmissionBusy(false)
+    setSaveProgress(null)
     setSelected([])
     setActiveScopeId(null)
     setOpenBuckets(new Set())
@@ -315,6 +325,8 @@ export function DfmReviewPanel({
     const pending = { projectId }
     submission.current = pending
     setSubmissionBusy(true)
+    setSaveSeconds(0)
+    setSaveProgress({ startedAt: Date.now(), count: Array.isArray(body.review_group_ids) ? body.review_group_ids.length : 1, action: path })
     setError('')
     setNotice('')
 
@@ -352,13 +364,22 @@ export function DfmReviewPanel({
         return
       }
 
-      setError(isReviewConflict(cause) ? '审核状态已更新，已刷新列表。请核对后重新确认选中的组。' : cause instanceof Error ? cause.message : String(cause))
-      await refresh().catch(() => undefined)
+      const message = cause instanceof Error ? cause.message : String(cause)
+      setError(isReviewConflict(cause) ? '审核状态已更新，已刷新列表。请核对后重新确认选中的组。' :
+        message.includes('review_save_failed')
+          ? '上次审核未保存成功。请使用“重试未保存的组”，或选中包含这些失败项的全部分组重新确认。'
+          : message.includes('geometry_session_lost') || message.includes('geometry session is closed')
+          ? `几何会话已断开，本次提交失败。请刷新审核状态后重试。${message}` : message)
+      // A slow refresh must not leave a failed save labelled as submitting.
+      void refresh().catch(() => undefined)
     } finally {
       if (submission.current === pending) {
         submission.current = null
 
-        if (currentProject.current === projectId) {setSubmissionBusy(false)}
+        if (currentProject.current === projectId) {
+          setSubmissionBusy(false)
+          setSaveProgress(null)
+        }
       }
     }
   }
@@ -525,6 +546,33 @@ export function DfmReviewPanel({
         <p className="mb-2 text-[10px] text-slate-400">待确认 · {pendingCount} 组；每组独立确认。</p>
       )}
       {editing && <p className="mb-2 text-amber-200">正在编辑，请先确认、暂存或取消修改，再处理其他组。</p>}
+      {context?.review_save_failure && (
+        <div className="mb-2 rounded border border-amber-300/30 bg-amber-500/10 p-2">
+          <p className="text-amber-100">上次审核未保存成功，成功保存后才能继续分析。</p>
+          {context.review_save_failure.reason === 'geometry_session_lost' &&
+            <p className="mt-1 text-slate-300">上次几何会话已断开，重试时将恢复模型及已保存的修改。</p>}
+          {context.review_save_failure.action === 'confirm_discovery' &&
+            context.review_save_failure.retry_review_group_ids.length > 0 &&
+            context.review_save_failure.unavailable_target_count === 0 && (
+            <button className="mt-2 rounded border border-amber-300/40 px-2 py-1 text-amber-100 disabled:opacity-40"
+              disabled={busy || editing} onClick={() => void submit('confirm', {
+                review_group_ids: context.review_save_failure!.retry_review_group_ids
+              })} type="button">
+              重试未保存的组（{context.review_save_failure.retry_review_group_ids.length}）
+            </button>
+          )}
+          {(context.review_save_failure.action !== 'confirm_discovery' || context.review_save_failure.unavailable_target_count > 0) &&
+            <p className="mt-1 text-amber-100">请先检查并修正上次未保存的编辑；当前分组可能已变化。</p>}
+        </div>
+      )}
+      {saveProgress && (
+        <div aria-live="polite" className="mb-2 rounded border border-cyan-300/20 p-2" role="status">
+          <p>{saveProgress.action === 'remove' ? '正在删除识别项' : `正在提交 ${saveProgress.count} 组确认`} · 已等待 {saveSeconds} 秒</p>
+          <progress aria-label="审核提交进度" className="my-2 h-1 w-full accent-cyan-400" />
+          <p className="text-[10px] text-slate-400">正在等待后台处理，可能涉及恢复几何会话、保存审核结果和更新三维数据。后台终端会输出阶段与耗时。</p>
+          {saveSeconds >= 30 && <p className="mt-1 text-amber-200">处理耗时较长，请查看后台日志中的当前阶段；完成前请勿重复提交。</p>}
+        </div>
+      )}
       {notice && <p className="mb-2 text-[10px] text-cyan-100" role="status">{notice}</p>}
       {error && (
         <p className="mb-2 break-words text-red-200" role="alert">

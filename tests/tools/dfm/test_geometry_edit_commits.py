@@ -8,6 +8,18 @@ from tools.dfm.errors import DFMError, ManifestCommitError
 from tools.dfm.project.geometry_edits import GeometryEdit, geometry_identity
 from tools.dfm.project.manifest import ManifestStore
 from tools.dfm.project.workspace import DFMWorkspace
+from tools.dfm.service import DFMService
+
+
+@pytest.mark.parametrize("code,adopt", [("geometry_session_lost", False), ("geometry_edit_conflict", True)])
+def test_failed_edit_records_failure_without_replaying_a_disconnected_worker(code, adopt):
+    service = object.__new__(DFMService)
+    service._adopt_committed_geometry = Mock()
+    edit = Mock(input_sha256="a" * 64)
+    error = DFMError(code, "fixture failure")
+    service._fail_geometry_edit("project", edit, error)
+    edit.fail.assert_called_once_with(error)
+    assert service._adopt_committed_geometry.called == adopt
 
 
 @pytest.fixture

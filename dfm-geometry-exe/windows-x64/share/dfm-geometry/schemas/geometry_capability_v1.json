@@ -65,7 +65,7 @@
     "partial",
     "failed"
   ],
-  "dependency_fingerprint": "61992abb3bcd3a8b5aed61b6ca54197650b283c9ccbd49fffe20b99ed8f5210d",
+  "dependency_fingerprint": "63ec7f0d75eba642ab98b87017a27ed5e98618e100434775ab98623f52a50ed6",
   "engine_version": "occt-dfm-geometry-3.4.2",
   "feature_kinds": [
     "blend",

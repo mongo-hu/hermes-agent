@@ -320,6 +320,8 @@ def recovery_patch(tmp_path):
 
         def call(self, method, params):
             calls.append((method, params))
+            if method == "snapshots.close":
+                return {}
             if method == "snapshots.open":
                 return {"snapshot_id": "live-opened", "artifacts": {"topology_map": str(topology_path)}}
             if method == "features.discover":
@@ -350,6 +352,130 @@ def test_same_build_recovers_unmeshed_face_without_rewriting_review_log(recovery
     assert state.to_dict() == saved.to_dict()
     pool._recover_model(owned, saved)
     assert state.path.read_bytes() == original
+
+
+@pytest.mark.parametrize("fails", [False, True])
+def test_model_recovery_is_not_reclaimed_as_idle_or_over_budget(recovery_patch, monkeypatch, fails):
+    pool, owned, state, _calls = recovery_patch
+    pool._projects = {owned.project_id: owned}
+    pool._references = {}
+    pool.idle_timeout_seconds = 1
+    pool.memory_budget_bytes = 100
+    pool.max_sessions = 1
+    pool.acquire = lambda _project_id: owned
+    pool._load_recovery = lambda *args, **kwargs: state
+    owned.session.pid = 1
+    closed = []
+    owned.session.close = lambda: closed.append(True)
+    monkeypatch.setattr(process_module, "_resident_bytes", lambda _pid: 200)
+    original_wait = owned.session.wait_job
+
+    def wait(*args, **kwargs):
+        owned.last_used = 0  # Simulate a long recovery while maintenance runs.
+        pool._evict_idle()
+        pool._evict_for_memory()
+        pool._evict_for_capacity()
+        assert not closed
+        assert pool._projects[owned.project_id] is owned
+        if fails:
+            raise DFMError("geometry_job_failed", "recovery failed")
+        return original_wait(*args, **kwargs)
+
+    owned.session.wait_job = wait
+    params = dict(input_path=Path(state.input_path), input_sha256=state.input_sha256,
+                  artifact_dir=Path(state.artifact_dir), lease_seconds=state.lease_seconds,
+                  expected_snapshot_id=state.current_snapshot_id)
+    if fails:
+        with pytest.raises(DFMError, match="recovery failed"):
+            pool.open_model(owned.project_id, **params)
+    else:
+        result = pool.open_model(owned.project_id, **params)
+        assert result["recovered_from_snapshot_id"] == state.current_snapshot_id
+    # Both success and failure release the activity pin for later reclamation.
+    assert not owned.active_requests
+    pool._evict_for_memory()
+    assert closed
+    assert owned.project_id not in pool._projects
+
+
+def test_close_project_waits_for_a_synchronous_worker_request():
+    pool = object.__new__(GeometrySessionPool)
+    pool._lock = threading.RLock()
+    pool._references = {}
+    closed = []
+
+    class Session:
+        capability = {}
+
+        def call(self, method, params):
+            pool.close_project("project")
+            assert not closed
+            assert "project" in pool._projects
+            return {"ok": True}
+
+        def close(self):
+            closed.append(True)
+
+    owned = ProjectGeometrySession("project", Session())
+    pool._projects = {"project": owned}
+    pool.acquire = lambda _project_id: owned
+    assert pool.call("project", "forming_scopes.revise", {}) == {"ok": True}
+    assert closed
+    assert not owned.active_requests
+    assert "project" not in pool._projects
+
+
+@pytest.mark.parametrize("fails", [False, True])
+def test_merge_runs_as_a_job_and_records_only_its_completed_snapshot(monkeypatch, fails):
+    pool = object.__new__(GeometrySessionPool)
+    pool._lock = threading.RLock()
+    pool.job_timeout_seconds = 60
+    pool.poll_interval_seconds = 0.01
+    pool._recovery = {}
+    calls, recorded = [], []
+    merged = {"snapshot_id": "merged", "base_snapshot_id": "base", "features": []}
+
+    class Session:
+        capability = {"optional_job_methods": ["snapshots.merge"]}
+
+        def call(self, method, params, **kwargs):
+            calls.append((method, params, kwargs))
+            assert method == "snapshots.merge"
+            assert kwargs == {"as_job": True}
+            return {"job_id": "merge-job"}
+
+        def wait_job(self, job_id, **kwargs):
+            assert job_id in owned.active_job_ids
+            assert owned.active_requests
+            assert kwargs["renew"] is not None
+            kwargs["on_progress"]({"status": "running", "progress": {"stage": "snapshots.merge.publish"}})
+            if fails:
+                raise DFMError("geometry_operation_timeout", "merge timed out")
+            return merged
+
+    owned = ProjectGeometrySession("project", Session())
+    owned.snapshot_ids.add("base")
+    owned.snapshot_lease_seconds["base"] = 900
+    owned.input_by_snapshot_id["base"] = "a" * 64
+    pool.acquire = lambda project_id: owned
+    pool._record_recovery_step = lambda *args: recorded.append(args)
+    if fails:
+        with pytest.raises(DFMError) as error:
+            pool.call("project", "snapshots.merge", {"base_snapshot_id": "base", "snapshot_ids": ["branch"]})
+        assert error.value.code == "geometry_operation_timeout"
+        assert not recorded
+        assert "merged" not in owned.snapshot_ids
+    else:
+        result = pool.call("project", "snapshots.merge", {"base_snapshot_id": "base", "snapshot_ids": ["branch"]})
+        assert result == merged
+        assert len(recorded) == 1
+        assert recorded[0][2] == "snapshots.merge"
+        assert recorded[0][-1] == merged
+        assert "merged" in owned.snapshot_ids
+    assert len(calls) == 1
+    assert not owned.active_requests
+    assert not owned.active_job_ids
+    assert not owned.pending_snapshot_jobs
 
 
 @pytest.mark.parametrize("failure", ["unknown_build", "wrong_sha", "missing_face", "wrong_topology", "unknown_head"])

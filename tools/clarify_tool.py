@@ -47,13 +47,20 @@ def _dfm_analysis_batch_context(service, project_id: str, project: dict) -> dict
     ):
         return None
     process = project.get("process") or service.config.default_process
+    fact_names = [str(item.get("clarification_id") or "").removeprefix("clarification_")
+                  for item in pending if item.get("clarification_id")]
+    fact_names = [name for name in fact_names if name]
+    batch_metadata = (service.clarification_metadata_batch(project_id, fact_names)
+                      if hasattr(service, "clarification_metadata_batch") else None)
     items = []
     for item in pending:
         clarification_id = str(item.get("clarification_id") or "")
         fact_name = clarification_id.removeprefix("clarification_")
         if not fact_name:
             continue
-        if hasattr(service, "clarification_metadata"):
+        if batch_metadata is not None:
+            metadata = batch_metadata[fact_name]
+        elif hasattr(service, "clarification_metadata"):
             metadata = service.clarification_metadata(project_id, fact_name)
         else:
             metadata = {

@@ -86,6 +86,7 @@ import {
   readFileForDataUrlIpc,
   DEFAULT_FETCH_TIMEOUT_MS,
   encryptDesktopSecret as encryptDesktopSecretStrict,
+  resolveApiRequestTimeoutMs,
   resolveReadableFileForIpc,
   resolveRequestedPathForIpc,
   resolveTimeoutMs,
@@ -4507,12 +4508,13 @@ function closePreviewWatchers() {
 }
 
 async function waitForHermes(baseUrl, token) {
-  const deadline = Date.now() + 45_000
+  const deadline = Date.now() + 120_000
   let lastError = null
 
   while (Date.now() < deadline) {
     try {
-      await fetchJson(`${baseUrl}/api/status`, token)
+      // 启动及调试期间可能有大型 DFM 数据处理，启动探测单独使用等待预算。
+      await fetchJson(`${baseUrl}/api/status`, token, { timeoutMs: Math.max(1, Math.min(30_000, deadline - Date.now())) })
 
       return
     } catch (error) {
@@ -7048,7 +7050,7 @@ ipcMain.handle('hermes:connection:revalidate', async () => {
   const base = conn.baseUrl.replace(/\/+$/, '')
 
   try {
-    await fetchPublicJson(`${base}/api/status`, { timeoutMs: 2_500 })
+    await fetchPublicJson(`${base}/api/status`, { timeoutMs: 30_000 })
 
     return { ok: true, rebuilt: false }
   } catch {
@@ -7563,7 +7565,7 @@ ipcMain.handle('hermes:api', async (_event, request) => {
   // defeating the deletion and leaving a zombie process.
   const routeProfile = tornDownProfile ? null : profile
   const connection = await ensureBackend(routeProfile)
-  const timeoutMs = resolveTimeoutMs(request?.timeoutMs, DEFAULT_FETCH_TIMEOUT_MS)
+  const timeoutMs = resolveApiRequestTimeoutMs(request)
 
   const requestPath = pathWithGlobalRemoteProfile(request.path, profile, {
     globalRemote: globalRemoteActive(),
@@ -7667,8 +7669,9 @@ ipcMain.handle('hermes:readFileText', async (_event, filePath) => {
   }
 })
 ipcMain.handle('hermes:readJsonFile', async (_event, filePath) => {
+  // DFM 网格、拓扑和识别清单可能超过文本预览限额，完整读取后交给查看器。
+  // 保留路径、敏感文件及扩展名校验；通用文本预览继续使用自己的大小限制。
   const { resolvedPath } = await resolveReadableFileForIpc(filePath, {
-    maxBytes: TEXT_PREVIEW_SOURCE_MAX_BYTES,
     purpose: 'JSON artifact'
   })
 

@@ -74,6 +74,14 @@ export interface ReviewContext {
   annotations: ReviewAnnotation[]
   annotation_kinds?: AnnotationKind[]
   viewer_manifest?: string | null
+  review_save_failure?: {
+    action: string | null
+    reason?: string | null
+    message?: string | null
+    retry_review_group_ids: string[]
+    remaining_target_count: number
+    unavailable_target_count: number
+  } | null
 }
 
 /** Worker execution budget plus time for committing state and generating the Viewer. */

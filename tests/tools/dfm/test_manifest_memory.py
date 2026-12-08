@@ -3,6 +3,8 @@
 import json
 from dataclasses import replace
 from pathlib import Path
+from concurrent.futures import ThreadPoolExecutor
+from threading import Event
 
 import pytest
 
@@ -99,3 +101,28 @@ def test_cache_is_bounded_and_evicted_projects_remain_recoverable(tmp_path, monk
     with module._LOCKS_GUARD:
         assert len(module._STATES) <= 2
     assert stores[0].load().name == "0"
+
+
+def test_slow_project_copy_does_not_block_another_project_cache(tmp_path, monkeypatch):
+    first, second = ManifestStore(tmp_path / "first"), ManifestStore(tmp_path / "second")
+    first.save(replace(project(), project_id="slow-copy"))
+    second.save(replace(project(), project_id="other-project"))
+    copying, release = Event(), Event()
+    original = module.deepcopy
+
+    def slow_copy(value):
+        if value.manifest.project_id == "slow-copy":
+            copying.set()
+            assert release.wait(5)
+        return original(value)
+
+    monkeypatch.setattr(module, "deepcopy", slow_copy)
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        slow = executor.submit(first.load)
+        try:
+            assert copying.wait(2)
+            fast = executor.submit(second.load)
+            assert fast.result(timeout=2).project_id == "other-project"
+        finally:
+            release.set()
+        assert slow.result(timeout=2).project_id == "slow-copy"

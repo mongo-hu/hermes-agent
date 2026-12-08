@@ -9,12 +9,114 @@ from tools.dfm.contracts import (
     GeometricRuleBinding,
     GeometricRuleOperand,
     PlanRecord,
+    ReviewGroupRecord,
 )
 from tools.dfm.errors import DFMError, ReviewSaveError
 from tools.dfm.evaluation import EvaluationEngine
 from tools.dfm.project.manifest import ManifestStore
 from tools.dfm.project.workspace import DFMWorkspace
 from tools.dfm.service import DFMService
+from tools.dfm.project.review_barrier import review_save_failure_context
+
+
+@pytest.fixture
+def failed_confirmation(tmp_path):
+    workspace = DFMWorkspace(tmp_path / "dfm")
+    manifest = workspace.create_project("retry grouped confirmation")
+    store = ManifestStore(workspace.project_dir(manifest.project_id))
+    groups = [ReviewGroupRecord(identity, kind, [target], "a" * 64, "user", "pending_review", "now")
+              for identity, kind, target in [("side-a", "forming_scope", "SIDE_A"),
+                  ("side-b", "forming_scope", "SIDE_B"), ("appearance", "surface_attribute", "APPEARANCE")]]
+    store.update(lambda current: replace(current, review_groups=groups, capabilities={
+        **current.capabilities, "review_save_failure": {
+            "identity": ["confirm_discovery", ["forming_scope:SIDE_A", "forming_scope:SIDE_B"]],
+            "reason": "geometry_session_lost", "message": "closed", "failure_category": "save_failed"}}))
+    service = object.__new__(DFMService)
+    service._store = lambda project_id: store
+    service._analysis = Mock()
+    service._after_workflow_update = lambda project_id, response: response
+    return service, store, manifest.project_id
+
+
+def _commit_confirmation(store, group_ids):
+    return store.update(lambda current: replace(current, review_groups=[
+        replace(group, status="confirmed") if group.review_group_id in group_ids else group
+        for group in current.review_groups]))
+
+
+def test_confirming_a_superset_retries_failed_groups_and_clears_only_after_commit(failed_confirmation):
+    service, store, project_id = failed_confirmation
+
+    def confirm(action, **params):
+        assert store.load().capabilities.get("review_save_failure")
+        _commit_confirmation(store, params["review_group_ids"])
+        return {"ok": True}
+
+    service._analysis.side_effect = confirm
+    service.analysis("confirm_discovery", project_id=project_id,
+                     review_group_ids=["side-a", "side-b", "appearance"])
+    assert all(group.status == "confirmed" for group in store.load().review_groups)
+    assert "review_save_failure" not in store.load().capabilities
+
+
+@pytest.mark.parametrize("group_ids", [["side-a"], ["appearance"]])
+def test_incomplete_or_unrelated_confirmation_does_not_bypass_failed_save(failed_confirmation, group_ids):
+    service, store, project_id = failed_confirmation
+    with pytest.raises(DFMError) as error:
+        service.analysis("confirm_discovery", project_id=project_id, review_group_ids=group_ids)
+    assert error.value.code == "review_save_failed"
+    service._analysis.assert_not_called()
+    assert store.load().capabilities.get("review_save_failure")
+
+
+def test_partially_committed_retry_tracks_the_new_failure_and_retries_only_remaining_groups(failed_confirmation):
+    service, store, project_id = failed_confirmation
+
+    def partial(action, **params):
+        _commit_confirmation(store, ["side-a", "side-b"])
+        raise ReviewSaveError.from_error(DFMError("geometry_invalid", "annotation save failed"), "edit")
+
+    service._analysis.side_effect = partial
+    with pytest.raises(ReviewSaveError):
+        service.analysis("confirm_discovery", project_id=project_id,
+                         review_group_ids=["side-a", "side-b", "appearance"])
+    failure = review_save_failure_context(store.load())
+    assert failure["retry_review_group_ids"] == ["appearance"]
+    assert failure["remaining_target_count"] == 1
+    assert failure["reason"] == "geometry_invalid"
+    with pytest.raises(DFMError):
+        service.analysis("plan", project_id=project_id)
+
+    def finish(action, **params):
+        assert params["review_group_ids"] == ["appearance"]
+        _commit_confirmation(store, params["review_group_ids"])
+        return {"ok": True}
+
+    service._analysis.side_effect = finish
+    service.analysis("confirm_discovery", project_id=project_id, review_group_ids=["appearance"])
+    assert "review_save_failure" not in store.load().capabilities
+
+
+def test_uncommitted_confirmation_response_does_not_clear_the_save_barrier(failed_confirmation):
+    service, store, project_id = failed_confirmation
+    service._analysis.return_value = {"ok": True}
+    with pytest.raises(DFMError) as error:
+        service.analysis("confirm_discovery", project_id=project_id, review_group_ids=["side-a", "side-b"])
+    assert error.value.code == "review_save_failed"
+    assert store.load().capabilities.get("review_save_failure")
+
+
+def test_retry_projection_maps_current_group_ids_and_keeps_unavailable_targets_blocked(failed_confirmation):
+    _service, store, _project_id = failed_confirmation
+    store.update(lambda current: replace(current, review_groups=[
+        replace(group, review_group_id="side-a-new") if group.review_group_id == "side-a"
+        else replace(group, status="stale") if group.review_group_id == "side-b" else group
+        for group in current.review_groups]))
+    current = store.load()
+    failure = review_save_failure_context(current)
+    assert failure["retry_review_group_ids"] == ["side-a-new"]
+    assert failure["unavailable_target_count"] == 1
+    assert current == store.load()  # Reading recovery hints never acknowledges a save.
 
 
 @pytest.mark.parametrize("coverage", [None, "complete", "partial", "failed", "unknown"])

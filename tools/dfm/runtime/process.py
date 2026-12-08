@@ -8,10 +8,12 @@ is not represented here and cannot leak into ordinary geometry requests.
 from __future__ import annotations
 
 from collections import deque
+from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
 import ctypes
 import hashlib
 import json
+import logging
 import os
 import queue
 import re
@@ -21,7 +23,7 @@ import signal
 import subprocess
 import threading
 import time
-from typing import TYPE_CHECKING, Any, Callable, Mapping, Sequence
+from typing import TYPE_CHECKING, Any, Callable, Iterator, Mapping, Sequence
 from uuid import uuid4
 
 from hermes_cli._subprocess_compat import windows_hide_flags
@@ -34,6 +36,7 @@ from .events import parse_worker_event
 
 
 SESSION_CONTRACT = "dfm.geometry/v2"
+_LOG = logging.getLogger(__name__)
 SESSION_SCHEMA_BUNDLE_VERSION = "2.13.0"
 SUPPORTED_SESSION_SCHEMA_BUNDLE_VERSIONS = frozenset({"2.11.0", SESSION_SCHEMA_BUNDLE_VERSION})
 TERMINAL_JOB_STATES = frozenset({"completed", "failed", "cancelled"})
@@ -369,6 +372,7 @@ class GeometrySession:
         params: Mapping[str, Any],
         *,
         timeout_seconds: float | None = None,
+        as_job: bool = False,
     ) -> dict[str, Any]:
         if not self.alive:
             raise DFMError(
@@ -387,6 +391,8 @@ class GeometrySession:
             "method": method,
             "params": dict(params),
         }
+        if as_job:
+            message["as_job"] = True
         try:
             with self._write_lock:
                 if not self.alive or self._process.stdin is None:
@@ -561,6 +567,7 @@ class ProjectGeometrySession:
     )
     job_snapshot_ids: dict[str, str] = field(default_factory=dict)
     active_job_ids: set[str] = field(default_factory=set)
+    active_requests: int = 0
     snapshot_lease_seconds: dict[str, int] = field(default_factory=dict)
     snapshot_last_renewed: dict[str, float] = field(default_factory=dict)
     reference_ids: set[str] = field(default_factory=set)
@@ -678,6 +685,7 @@ class GeometrySessionPool:
                     and (
                         owned.reference_ids
                         or owned.active_job_ids
+                        or owned.active_requests
                         or now - owned.last_used < self.idle_timeout_seconds
                     )
                     for snapshot_id, lease_seconds in (
@@ -939,6 +947,8 @@ class GeometrySessionPool:
         owned: ProjectGeometrySession,
         state: SnapshotRecoveryState,
     ) -> dict[str, Any]:
+        started = time.monotonic()
+        _LOG.info("DFM geometry recovery project=%s stage=open_model steps=%s", owned.project_id, len(state.steps))
         persisted_identity = geometry_capability_identity(state.to_dict())
         live_identity = geometry_capability_identity(owned.session.capability)
         if persisted_identity != live_identity:
@@ -981,15 +991,20 @@ class GeometrySessionPool:
                 json.loads(json.dumps(step.get("params") or {})),
                 opened, state.input_sha256,
             ))
-        for step, validated_params in zip(state.steps, replay_params):
+        for step_number, (step, validated_params) in enumerate(zip(state.steps, replay_params), 1):
             method = str(step["method"])
+            _LOG.info("DFM geometry recovery project=%s stage=replay step=%s/%s method=%s elapsed=%.1fs",
+                      owned.project_id, step_number, len(state.steps), method, time.monotonic() - started)
             params = self._translated_params(validated_params, aliases)
-            response = owned.session.call(method, params)
-            if method in _ASYNC_SNAPSHOT_METHODS:
+            queued_merge = method == "snapshots.merge" and method in owned.session.capability.get("optional_job_methods", [])
+            response = (owned.session.call(method, params, as_job=True) if queued_merge
+                        else owned.session.call(method, params))
+            if method in _ASYNC_SNAPSHOT_METHODS or queued_merge:
                 response = owned.session.wait_job(
                     str(response["job_id"]),
                     timeout_seconds=self.job_timeout_seconds,
                     poll_interval_seconds=self.poll_interval_seconds,
+                    on_progress=self._job_logger(owned.project_id, method),
                 )
             logical_result_id = str(step.get("result_snapshot_id") or "")
             live_result_id = str(response.get("snapshot_id") or "")
@@ -1032,7 +1047,45 @@ class GeometrySessionPool:
             "recovered_from_snapshot_id": state.current_snapshot_id,
         }
         owned.snapshots_by_input_sha256[state.input_sha256] = recovered
+        _LOG.info("DFM geometry recovery project=%s stage=completed elapsed=%.1fs", owned.project_id, time.monotonic() - started)
         return recovered
+
+    @staticmethod
+    def _job_logger(project_id: str, method: str) -> Callable[[dict[str, Any]], None]:
+        started = time.monotonic()
+        last_logged = float("-inf")
+        last_stage = None
+
+        def report(status: dict[str, Any]) -> None:
+            nonlocal last_logged, last_stage
+            now = time.monotonic()
+            progress = status.get("progress") or {}
+            stage = progress.get("stage") if isinstance(progress, Mapping) else None
+            details = progress.get("details") or {} if isinstance(progress, Mapping) else {}
+            if stage != last_stage or status.get("status") in TERMINAL_JOB_STATES or now - last_logged >= 10:
+                _LOG.info("DFM geometry job project=%s method=%s status=%s stage=%s percent=%s work=%s elapsed=%.1fs",
+                          project_id, method, status.get("status"), stage,
+                          progress.get("percent") if isinstance(progress, Mapping) else None,
+                          details.get("completed_work") if isinstance(details, Mapping) else None, now - started)
+                last_logged, last_stage = now, stage
+
+        return report
+
+    @contextmanager
+    def _activity(self, project_id: str) -> Iterator[ProjectGeometrySession]:
+        # Opening/replaying a model can be expensive before a public job exists.
+        # Pin the connection against idle, memory and capacity reclamation too.
+        with self._lock:
+            owned = self.acquire(project_id)
+            owned.active_requests += 1
+        try:
+            yield owned
+        finally:
+            with self._lock:
+                owned.active_requests -= 1
+                owned.last_used = time.monotonic()
+                if owned.close_requested and not owned.active_requests and not owned.active_job_ids:
+                    self._close_project_now(project_id, owned)
 
     def _discard(self, project_id: str, session: GeometrySession) -> None:
         with self._lock:
@@ -1071,7 +1124,7 @@ class GeometrySessionPool:
 
     @staticmethod
     def _is_evictable(owned: ProjectGeometrySession) -> bool:
-        return not owned.reference_ids and not owned.active_job_ids
+        return not owned.reference_ids and not owned.active_job_ids and not owned.active_requests
 
     def _evict_projects(self, project_ids: Sequence[str]) -> None:
         for project_id in project_ids:
@@ -1088,6 +1141,8 @@ class GeometrySessionPool:
             and self._is_evictable(value)
             and now - value.last_used >= self.idle_timeout_seconds
         ]
+        for project_id in expired:
+            _LOG.info("DFM geometry session project=%s stage=reclaim reason=idle", project_id)
         self._evict_projects(expired)
 
     def _evict_for_capacity(self, *, exclude: str = "") -> None:
@@ -1100,6 +1155,7 @@ class GeometrySessionPool:
         )
         while len(self._projects) >= self.max_sessions and candidates:
             _, project_id = candidates.pop(0)
+            _LOG.info("DFM geometry session project=%s stage=reclaim reason=capacity", project_id)
             self._evict_projects([project_id])
 
     def _evict_for_memory(
@@ -1120,6 +1176,8 @@ class GeometrySessionPool:
             owned = self._projects.get(project_id)
             if owned is None:
                 continue
+            _LOG.info("DFM geometry session project=%s stage=reclaim reason=memory resident_bytes=%s budget_bytes=%s",
+                      project_id, resident, self.memory_budget_bytes)
             resident -= _resident_bytes(owned.session.pid)
             self._evict_projects([project_id])
         return max(0, resident)
@@ -1188,9 +1246,15 @@ class GeometrySessionPool:
     def call(
         self, project_id: str, method: str, params: Mapping[str, Any]
     ) -> dict[str, Any]:
-        owned = self.acquire(project_id)
+        with self._activity(project_id) as owned:
+            return self._call(owned, method, params)
+
+    def _call(self, owned: ProjectGeometrySession, method: str, params: Mapping[str, Any]) -> dict[str, Any]:
+        project_id = owned.project_id
         owned.last_used = time.monotonic()
-        result = owned.session.call(method, params)
+        queued_merge = method == "snapshots.merge" and method in owned.session.capability.get("optional_job_methods", [])
+        result = (owned.session.call(method, params, as_job=True) if queued_merge
+                  else owned.session.call(method, params))
         snapshot_id = result.get("snapshot_id")
         if isinstance(snapshot_id, str) and snapshot_id:
             owned.snapshot_ids.add(snapshot_id)
@@ -1202,7 +1266,7 @@ class GeometrySessionPool:
                 owned.snapshot_lease_seconds[snapshot_id] = lease_seconds
                 owned.snapshot_last_renewed[snapshot_id] = time.monotonic()
         job_id = result.get("job_id")
-        request_snapshot_id = str(params.get("snapshot_id") or "")
+        request_snapshot_id = str(params.get("snapshot_id") or params.get("base_snapshot_id") or "")
         if isinstance(job_id, str) and job_id and request_snapshot_id:
             owned.job_snapshot_ids[job_id] = request_snapshot_id
             owned.active_job_ids.add(job_id)
@@ -1211,7 +1275,7 @@ class GeometrySessionPool:
                 params.get("snapshot_id") or params.get("base_snapshot_id") or ""
             )
             input_sha256 = owned.input_by_snapshot_id.get(base_snapshot_id, "")
-            if method in _ASYNC_SNAPSHOT_METHODS:
+            if method in _ASYNC_SNAPSHOT_METHODS or queued_merge:
                 job_id = str(result.get("job_id") or "")
                 if job_id and input_sha256:
                     owned.pending_snapshot_jobs[job_id] = (
@@ -1223,6 +1287,9 @@ class GeometrySessionPool:
                 self._record_recovery_step(
                     project_id, owned, method, params, input_sha256, result
                 )
+        if queued_merge:
+            return self.wait_job(project_id, str(result["job_id"]),
+                                 on_progress=self._job_logger(project_id, method))
         return result
 
     def update_snapshot(
@@ -1317,7 +1384,16 @@ class GeometrySessionPool:
         lease_seconds: int,
         expected_snapshot_id: str | None = None,
     ) -> dict[str, Any]:
-        owned = self.acquire(project_id)
+        with self._activity(project_id) as owned:
+            return self._open_model(owned, input_path=input_path, input_sha256=input_sha256,
+                                    artifact_dir=artifact_dir, lease_seconds=lease_seconds,
+                                    expected_snapshot_id=expected_snapshot_id)
+
+    def _open_model(
+        self, owned: ProjectGeometrySession, *, input_path: Path, input_sha256: str,
+        artifact_dir: Path, lease_seconds: int, expected_snapshot_id: str | None,
+    ) -> dict[str, Any]:
+        project_id = owned.project_id
         existing = owned.snapshots_by_input_sha256.get(input_sha256)
         if existing is not None:
             try:
@@ -1448,7 +1524,7 @@ class GeometrySessionPool:
                 timeout_seconds=self.job_timeout_seconds,
                 poll_interval_seconds=self.poll_interval_seconds,
                 cancellation=cancellation,
-                on_progress=on_progress,
+                on_progress=on_progress or self._job_logger(project_id, "wait_job"),
                 renew=renew,
                 renew_interval_seconds=max(1.0, lease_seconds / 3),
             )
@@ -1469,7 +1545,7 @@ class GeometrySessionPool:
             owned.active_job_ids.discard(job_id)
             owned.job_snapshot_ids.pop(job_id, None)
             owned.pending_snapshot_jobs.pop(job_id, None)
-            close_after = owned.close_requested and not owned.active_job_ids
+            close_after = owned.close_requested and not owned.active_job_ids and not owned.active_requests
             if close_after:
                 self._close_project_now(project_id, owned)
 
@@ -1509,7 +1585,7 @@ class GeometrySessionPool:
             owned = self._projects.get(project_id)
             if owned is not None:
                 owned.reference_ids.clear()
-            if owned is not None and owned.active_job_ids:
+            if owned is not None and (owned.active_job_ids or owned.active_requests):
                 owned.close_requested = True
                 return
         if owned is None:

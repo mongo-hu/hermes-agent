@@ -74,6 +74,60 @@ def save_identity(action, params, manifest=None):
     return [action, sorted(set(targets))]
 
 
+def _confirmed_targets(manifest):
+    confirmed, pending = set(), set()
+    for group in manifest.review_groups:
+        targets = {f"{group.kind}:{ref}" for ref in group.target_refs}
+        if group.status == "confirmed":
+            confirmed.update(targets)
+        elif group.status == "pending_review":
+            pending.update(targets)
+    return confirmed - pending
+
+
+def is_save_retry(barrier, identity, manifest):
+    """A confirmation may retry its failed targets together with more groups."""
+    if not barrier:
+        return False
+    failed = barrier.get("identity") or []
+    if failed == identity:
+        return True
+    if (len(failed) != 2 or failed[0] != "confirm_discovery"
+        or identity[0] != "confirm_discovery" or not failed[1]):
+        return False
+    # An earlier attempt may have committed part of the batch. Never force
+    # users to reconfirm those groups, or admit an unrelated confirmation.
+    outstanding = set(failed[1]) - _confirmed_targets(manifest)
+    return outstanding <= set(identity[1])
+
+
+def confirmation_save_complete(manifest, barrier):
+    identity = barrier.get("identity") or []
+    return (len(identity) != 2 or identity[0] != "confirm_discovery"
+            or not identity[1] or set(identity[1]) <= _confirmed_targets(manifest))
+
+
+def review_save_failure_context(manifest, groups=None):
+    """Read-only retry hints; no failure is cleared by reading this projection."""
+    failure = manifest.capabilities.get("review_save_failure")
+    if not failure:
+        return None
+    identity = failure.get("identity") or []
+    action = identity[0] if len(identity) == 2 else None
+    targets = set(identity[1]) if len(identity) == 2 else set()
+    outstanding = targets - _confirmed_targets(manifest) if action == "confirm_discovery" else targets
+    matching = [group for group in (groups if groups is not None else manifest.review_groups)
+                if action == "confirm_discovery" and group.status == "pending_review"
+                and any(f"{group.kind}:{ref}" in outstanding for ref in group.target_refs)]
+    covered = {f"{group.kind}:{ref}" for group in matching for ref in group.target_refs}
+    return {
+        "action": action, "reason": failure.get("reason"), "message": failure.get("message"),
+        "retry_review_group_ids": [group.review_group_id for group in matching],
+        "remaining_target_count": len(outstanding),
+        "unavailable_target_count": len(outstanding - covered),
+    }
+
+
 def require_saved_review(manifest):
     barrier = manifest.capabilities.get("review_save_failure")
     if barrier:

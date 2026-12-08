@@ -54,9 +54,10 @@ def _cached(path: Path, signature: _StateSignature) -> _CommittedState | None:
         if entry is None or entry[0] != signature:
             return None
         _STATES.move_to_end(path)
-        # Frozen dataclasses still contain mutable lists/dicts. Never lend the
-        # canonical committed state to a caller that could mutate it in place.
-        return deepcopy(entry[1])
+        state = entry[1]
+    # Copy outside the global cache lock so large projects do not serialize
+    # unrelated project reads. Callers still cannot mutate committed memory.
+    return deepcopy(state)
 
 
 def _remember(path: Path, signature: _StateSignature, state: _CommittedState) -> None:

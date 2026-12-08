@@ -4,6 +4,7 @@ import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 
 const DEFAULT_FETCH_TIMEOUT_MS = 15_000
+const DFM_REVIEW_READ_TIMEOUT_MS = 120_000
 const DATA_URL_READ_MAX_BYTES = 16 * 1024 * 1024
 const STEP_ATTACHMENT_MAX_BYTES = 64 * 1024 * 1024
 const TEXT_PREVIEW_SOURCE_MAX_BYTES = 64 * 1024 * 1024
@@ -22,6 +23,16 @@ function resolveTimeoutMs(timeoutMs, fallbackMs = DEFAULT_FETCH_TIMEOUT_MS) {
   }
 
   return fallback
+}
+
+function resolveApiRequestTimeoutMs(request?: { path?: string; method?: string; timeoutMs?: unknown }) {
+  const method = String(request?.method || 'GET').toUpperCase()
+  const pathname = typeof request?.path === 'string' ? request.path.split('?')[0] : ''
+  // 大模型审核会组装完整的特征、属性和确认组，读取预算独立于通用轻量接口。
+  // 保存/几何运算已传入的执行预算保持优先，不扩大其他接口的默认等待时间。
+  const reviewRead = method === 'GET' && /^\/api\/dfm\/projects\/[^/]+\/discovery\/review\/?$/.test(pathname)
+
+  return resolveTimeoutMs(request?.timeoutMs, reviewRead ? DFM_REVIEW_READ_TIMEOUT_MS : DEFAULT_FETCH_TIMEOUT_MS)
 }
 
 function encryptDesktopSecret(value, safeStorageApi) {
@@ -338,6 +349,7 @@ export {
   rejectUnsafePathSyntax,
   readFileForDataUrlIpc,
   resolveDirectoryForIpc,
+  resolveApiRequestTimeoutMs,
   resolveReadableFileForIpc,
   resolveRequestedPathForIpc,
   resolveTimeoutMs,

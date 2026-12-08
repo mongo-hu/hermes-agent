@@ -8,7 +8,7 @@ import pytest
 from tests.tools.dfm.test_native_geometry_edits import model
 from tests.tools.dfm.test_native_session_transport import install_material_corner_rule
 from tools.clarify_tool import clarify_tool
-from tools.dfm.errors import DFMError, ManifestCommitError
+from tools.dfm.errors import DFMError, ManifestCommitError, ReviewSaveError
 from tools.dfm.project import journal
 from tools.dfm.service import DFMService
 from tools.tool_result_storage import maybe_persist_tool_result
@@ -138,6 +138,33 @@ def test_actual_commit_failure_blocks_until_same_save_succeeds(model, monkeypatc
     assert blocked.value.code == "review_save_failed"
     service.analysis("confirm_discovery", project_id=identity)
     assert "review_save_failure" not in store.load().capabilities
+
+
+def test_failed_confirmation_can_be_retried_with_all_pending_groups(model, monkeypatch):
+    service, project_id, _, _ = model
+    context = service.analysis("review_context", project_id=project_id)
+    groups = [row["review_group_id"] for row in context["review_groups"]
+              if row["status"] == "pending_review"
+              and row["kind"] in {"ordinary_structure", "surface_attribute"}]
+    assert len(groups) > 1
+    confirm = service._confirm_discovery
+
+    def disconnected(*args, **kwargs):
+        raise ReviewSaveError.from_error(DFMError("geometry_session_lost", "closed"), "failed-confirmation")
+
+    monkeypatch.setattr(service, "_confirm_discovery", disconnected)
+    with pytest.raises(ReviewSaveError):
+        service.analysis("confirm_discovery", project_id=project_id, review_group_ids=groups[:1],
+                         expected_revision=context["revision"], expected_snapshot_id=context["snapshot_id"])
+    retry_context = service.analysis("review_context", project_id=project_id)
+    assert retry_context["review_save_failure"]["retry_review_group_ids"] == groups[:1]
+    monkeypatch.setattr(service, "_confirm_discovery", confirm)
+    service.analysis("confirm_discovery", project_id=project_id, review_group_ids=groups,
+                     expected_revision=retry_context["revision"], expected_snapshot_id=retry_context["snapshot_id"])
+    after = service.analysis("review_context", project_id=project_id)
+    assert after["review_save_failure"] is None
+    assert all(row["status"] == "confirmed" for row in after["review_groups"]
+               if row["review_group_id"] in groups)
 
 
 def test_post_commit_viewer_failure_does_not_turn_saved_review_into_failed_save(model, monkeypatch):

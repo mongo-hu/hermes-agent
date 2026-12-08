@@ -90,6 +90,74 @@ function mount(initial: ReviewContext, next = initial, props: Partial<ComponentP
 }
 
 describe('DFM grouped review interaction', () => {
+  it('offers a deliberate retry for failed groups without reconfirming unrelated groups', async () => {
+    const initial: ReviewContext = { ...context(), snapshot_id: 'snapshot-current', review_save_failure: {
+      action: 'confirm_discovery', reason: 'geometry_session_lost', retry_review_group_ids: ['plan'],
+      remaining_target_count: 1, unavailable_target_count: 0
+    } }
+    const next = { ...initial, revision: 8, review_save_failure: null,
+      review_groups: initial.review_groups.map(group => group.review_group_id === 'plan'
+        ? { ...group, status: 'confirmed' as const } : group) }
+    const { api } = mount(initial, next)
+    const button = await screen.findByRole('button', { name: '重试未保存的组（1）' })
+    expect(api.mock.calls.filter(([request]) => request.method === 'POST')).toHaveLength(0)
+    fireEvent.click(button)
+    await waitFor(() => expect(api.mock.calls.filter(([request]) => request.method === 'POST')).toHaveLength(1))
+    expect(api.mock.calls[1][0].body).toEqual({ review_group_ids: ['plan'], expected_revision: 7, expected_snapshot_id: 'snapshot-current' })
+    await waitFor(() => expect(screen.queryByRole('button', { name: '重试未保存的组（1）' })).toBeNull())
+    expect(screen.getByText(/待确认 · 2 组/)).toBeTruthy()
+  })
+
+  it('keeps unavailable failed targets visible without offering an incomplete retry', async () => {
+    mount({ ...context(), review_save_failure: { action: 'confirm_discovery', reason: 'geometry_session_lost',
+      retry_review_group_ids: ['plan'], remaining_target_count: 2, unavailable_target_count: 1 } })
+    await screen.findByText(/当前分组可能已变化/)
+    expect(screen.queryByRole('button', { name: /重试未保存的组/ })).toBeNull()
+  })
+
+  it('shows elapsed waiting progress without an invented completion percentage', async () => {
+    const initial = context()
+    const onSaved = vi.fn()
+    const { api } = mount(initial, initial, { onSaved })
+    await screen.findByText(/带孔 BOSS 柱/)
+    openBucket(/带孔 BOSS 柱/)
+    fireEvent.click(screen.getByRole('checkbox', { name: '选择 BOSS_1' }))
+    let finish!: (value: ReviewContext) => void
+    api.mockImplementationOnce(() => new Promise(resolve => { finish = resolve }))
+    vi.useFakeTimers()
+    try {
+      fireEvent.click(screen.getByRole('button', { name: '确认选中组（1）' }))
+      expect(screen.getByRole('progressbar', { name: '审核提交进度' }).hasAttribute('value')).toBe(false)
+      expect(screen.getByText(/正在提交 1 组确认 · 已等待 0 秒/)).toBeTruthy()
+      act(() => vi.advanceTimersByTime(31000))
+      expect(screen.getByText(/已等待 31 秒/)).toBeTruthy()
+      expect(screen.getByText(/处理耗时较长/)).toBeTruthy()
+      expect(onSaved).not.toHaveBeenCalled()
+      await act(async () => finish(initial))
+      expect(screen.queryByRole('progressbar')).toBeNull()
+      expect(onSaved).toHaveBeenCalledExactlyOnceWith(initial)
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('stops submitting immediately on failure even if the review refresh is still pending', async () => {
+    const initial = context()
+    const onSaved = vi.fn()
+    const { api } = mount(initial, initial, { onSaved })
+    await screen.findByText(/带孔 BOSS 柱/)
+    openBucket(/带孔 BOSS 柱/)
+    fireEvent.click(screen.getByRole('checkbox', { name: '选择 BOSS_1' }))
+    api.mockRejectedValueOnce(new Error('geometry_session_lost: The OCCT geometry session is closed.'))
+    api.mockImplementationOnce(() => new Promise(() => undefined))
+    fireEvent.click(screen.getByRole('button', { name: '确认选中组（1）' }))
+    expect(await screen.findByRole('alert')).toHaveProperty('textContent', expect.stringContaining('本次提交失败'))
+    expect(screen.queryByRole('progressbar')).toBeNull()
+    expect((screen.getByRole('button', { name: '刷新' }) as HTMLButtonElement).disabled).toBe(false)
+    expect((screen.getByRole('checkbox', { name: '选择 BOSS_1' }) as HTMLInputElement).checked).toBe(true)
+    expect(onSaved).not.toHaveBeenCalled()
+  })
+
   it('emits continuation eligibility only after a successful explicit save, never on refresh or conflict', async () => {
     const initial = { ...context(), snapshot_id: 'snapshot-current' }
     const next = { ...initial, revision: 8, review_groups: initial.review_groups.map(group => ({ ...group, status: 'confirmed' as const })) }

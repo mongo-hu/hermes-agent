@@ -10175,6 +10175,8 @@ def update_dfm_forming_scope_geometry(project_id: str, forming_scope_id: str, re
 def confirm_dfm_discovery_groups(project_id: str, request: DFMReviewConfirmationRequest):
     from tools.dfm.errors import DFMError
     from tools.dfm.service import get_dfm_service
+    started = time.monotonic()
+    _log.info("DFM review confirm project=%s stage=received groups=%s", project_id, len(request.review_group_ids))
     try:
         if not request.review_group_ids:
             raise DFMError("review_group_required", "Select at least one current review group.")
@@ -10182,8 +10184,12 @@ def confirm_dfm_discovery_groups(project_id: str, request: DFMReviewConfirmation
         service.analysis("confirm_discovery", project_id=project_id,
             review_group_ids=request.review_group_ids, expected_revision=request.expected_revision,
             **({"expected_snapshot_id": request.expected_snapshot_id} if request.expected_snapshot_id is not None else {}))
-        return service.analysis("review_context", project_id=project_id)
+        _log.info("DFM review confirm project=%s stage=load_response elapsed=%.1fs", project_id, time.monotonic() - started)
+        context = service.analysis("review_context", project_id=project_id)
+        _log.info("DFM review confirm project=%s stage=completed revision=%s elapsed=%.1fs", project_id, context.get("revision"), time.monotonic() - started)
+        return context
     except Exception as exc:
+        _log.warning("DFM review confirm project=%s stage=failed code=%s elapsed=%.1fs", project_id, getattr(exc, "code", type(exc).__name__), time.monotonic() - started, exc_info=True)
         _raise_dfm_http_error(exc)
 
 

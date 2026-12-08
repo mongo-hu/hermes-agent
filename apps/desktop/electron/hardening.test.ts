@@ -12,6 +12,7 @@ import {
   encryptDesktopSecret,
   readFileForDataUrlIpc,
   resolveDirectoryForIpc,
+  resolveApiRequestTimeoutMs,
   resolveReadableFileForIpc,
   resolveRequestedPathForIpc,
   resolveTimeoutMs,
@@ -101,6 +102,23 @@ test('resolveTimeoutMs falls back to defaults and accepts overrides', () => {
   assert.equal(resolveTimeoutMs(0), DEFAULT_FETCH_TIMEOUT_MS)
   assert.equal(resolveTimeoutMs(-25), DEFAULT_FETCH_TIMEOUT_MS)
   assert.equal(resolveTimeoutMs('2750'), 2750)
+})
+
+test('review reads allow slow model responses while ordinary APIs retain their default budget', () => {
+  const review = '/api/dfm/projects/dfm_923f01893b4e48b6/discovery/review'
+  const budget = resolveApiRequestTimeoutMs({ path: review })
+  assert.ok(budget > DEFAULT_FETCH_TIMEOUT_MS)
+  for (const path of [review, review + '/', review + '?profile=review']) {
+    assert.equal(resolveApiRequestTimeoutMs({ path, method: 'get' }), budget)
+    assert.equal(resolveApiRequestTimeoutMs({ path, timeoutMs: 2500 }), 2500)
+    assert.equal(resolveApiRequestTimeoutMs({ path, timeoutMs: 0 }), budget)
+  }
+  for (const path of ['/api/status', '/api/dfm/projects', '/api/status?next=' + review, review + '/prepare']) {
+    assert.equal(resolveApiRequestTimeoutMs({ path }), DEFAULT_FETCH_TIMEOUT_MS)
+  }
+  assert.equal(resolveApiRequestTimeoutMs({ path: review, method: 'POST' }), DEFAULT_FETCH_TIMEOUT_MS)
+  assert.equal(resolveApiRequestTimeoutMs({ path: review + '/confirm', method: 'POST', timeoutMs: 960000 }), 960000)
+  assert.equal(resolveApiRequestTimeoutMs(), DEFAULT_FETCH_TIMEOUT_MS)
 })
 
 test('encryptDesktopSecret requires available secure storage', () => {
