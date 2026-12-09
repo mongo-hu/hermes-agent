@@ -95,6 +95,8 @@
             "isolated",
             "hollow_boss",
             "solid_boss",
+            "pad",
+            "snap_fit",
             "chamfer",
             "round_hole",
             "irregular_hole",

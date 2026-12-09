@@ -39,12 +39,16 @@ describe('feature presentation', () => {
     expect(featurePresentation(feature)).toEqual(featurePresentation(flat))
     expect(featurePresentation({ ...flat, parameters: feature.properties })).toEqual(featurePresentation(flat))
     expect(featurePresentation(feature)).toMatchObject({
-      label: '圆角链', subtype: '边圆角链', parameters: '半径 2.125 mm',
+      label: '圆角链', subtype: '圆角', parameters: '半径 2.125 mm',
       confidence: { label: '83.7%', value: 0.83666 }
     })
     expect(feature).toEqual(before)
     expect(featurePresentation({ ...feature, kind: 'rib' }).label).toBe('加强筋')
     expect(featurePresentation({ ...feature, kind: 'future_kind' }).label).toBe('future_kind')
+    expect(featurePresentation({ ...feature, subtype: 'variable_blend_chain' }).subtype).toBe('圆角')
+    expect(featurePresentation({ ...feature, kind: 'chamfer', subtype: 'chamfer_chain' }).subtype).toBe('倒角')
+    expect(featurePresentation({ ...feature, kind: 'pad', subtype: 'pad' })).toMatchObject({ label: '凸台', subtype: '凸台' })
+    expect(featurePresentation({ ...feature, kind: 'snap_fit', subtype: 'snap_fit' })).toMatchObject({ label: '卡扣', subtype: '卡扣' })
   })
 
   it('counts unique valid faces, never treating edge references as faces', () => {
@@ -104,7 +108,7 @@ describe('compact feature card', () => {
     expect(details.open).toBe(false)
     fireEvent.click(screen.getByText('详情'))
     expect(details.open).toBe(true)
-    expect(screen.getByText('边圆角链')).toBeTruthy()
+    expect(screen.getByText('圆角')).toBeTruthy()
     expect(screen.getByText('半径 2.125 mm')).toBeTruthy()
     expect(screen.getByText(feature.feature_id)).toBeTruthy()
     expect(screen.getByText('face #3、face #12')).toBeTruthy()
