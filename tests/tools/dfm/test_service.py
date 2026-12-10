@@ -1007,6 +1007,216 @@ def test_clarification_form_metadata_uses_one_detached_project_for_all_fields(
     assert len(loads) == 1
 
 
+@pytest.fixture
+def analysis_answer_batch(service, monkeypatch):
+    """A fixed, already-reviewed snapshot with ten feature-scoped conditions."""
+    from tools.dfm.contracts import InputRecord
+    dfm, _temp = service
+    project_id = dfm.project("create", name="Atomic analysis answers")["project_id"]
+    features = [FeatureRecord(f"wall-{index}", "main_wall", [], 1.0, input_sha256="a" * 64, status="confirmed")
+                for index in range(10)]
+    snapshot = DiscoverySnapshotRecord(
+        "batch-snapshot", "2026-12-08T00:00:00Z", {}, [], [row.feature_id for row in features],
+        [], [], {}, "a" * 64,
+    )
+    adapter = dfm.process_registry.get("injection")
+    monkeypatch.setattr(adapter, "fact_requirements", lambda: (FactRequirement(
+        "material", "Material?", "analysis", check_ids=("check.main_wall_minimum_thickness",),
+        impact_scope="特征实例级"),))
+    monkeypatch.setattr(dfm, "_geometric_analysis_scopes", lambda manifest, snapshot, **kwargs: [
+        {"check_id": "check.main_wall_minimum_thickness", "feature": feature}
+        for feature in manifest.features if feature.feature_id in snapshot.feature_refs])
+    monkeypatch.setattr(dfm, "clarification_choices", lambda process, name: ("ABS", "PC"))
+    plan = PlanRecord("batch-plan", "step", [], "ready", "2026-12-08T00:00:00Z",
+                      report_metadata={"format_version": "v2", "future": {"keep": [1, {"value": "unchanged"}]}})
+    store = dfm._store(project_id)
+    current = store.update(lambda row: replace(
+        row, process="injection", input_mode="step", features=features,
+        inputs=[InputRecord("fixed-input", "step", "fixture.step", "inputs/fixture.step", 1,
+                            "a" * 64, "2026-12-08T00:00:00Z")],
+        discovery_snapshots=[snapshot], plans=[plan], capabilities={"future": {"keep": ["yes"]}},
+        facts=[FactRecord(f"startup-{name}", name, value, "user", "confirmed")
+               for name, value in [("process", "injection"), ("model_units", "mm"), ("pull_dir", [0, 0, 1])]],
+        clarifications=[ClarificationRecord(f"clarification_material#{feature.feature_id}", "Material?", "open")
+                        for feature in features],
+    ))
+    def freeze(current):
+        frozen, snapshot = dfm.discovery._freeze_snapshot(current, {})
+        return replace(frozen, discovery_snapshots=[replace(snapshot, snapshot_id="batch-snapshot")])
+    current = store.update(freeze)
+    return dfm, store, current, [{"fact_name": f"material#{feature.feature_id}", "fact_value": "ABS"}
+                                for feature in features]
+
+
+def test_analysis_batch_commits_once_preserves_metadata_and_replays(analysis_answer_batch, monkeypatch):
+    from tools.dfm.contracts import ProjectManifest
+    from tools.dfm.project import journal
+    from tools.dfm.project.manifest import ManifestStore
+
+    dfm, store, before, answers = analysis_answer_batch
+    counts = {"to_dict": 0, "encode": 0, "append": 0, "workflow": 0}
+    to_dict, encode, append = ProjectManifest.to_dict, journal.encode, journal.append
+    def serialize(row):
+        counts["to_dict"] += 1
+        return to_dict(row)
+    def encode_event(previous, current):
+        counts["encode"] += 1
+        return encode(previous, current)
+    def append_event(*args):
+        counts["append"] += 1
+        return append(*args)
+    def workflow(project_id, response):
+        assert project_id == before.project_id
+        counts["workflow"] += 1
+        return response
+    monkeypatch.setattr(ProjectManifest, "to_dict", serialize)
+    monkeypatch.setattr(journal, "encode", encode_event)
+    monkeypatch.setattr(journal, "append", append_event)
+    monkeypatch.setattr(dfm, "_after_workflow_update", workflow)
+    for answer in answers:
+        dfm.project("confirm_fact", project_id=before.project_id, **answer)
+    sequential = store.load()
+    assert counts == {"to_dict": 20, "encode": 10, "append": 10, "workflow": 10}
+    # Only this disposable fixture is reset, to compare identical fixed inputs.
+    store.save(before)
+    counts.update({key: 0 for key in counts})
+    result = dfm.confirm_analysis_facts(before.project_id, answers,
+        expected_snapshot_id="batch-snapshot", expected_revision=before.revision)
+    # The shared team batch writer commits once. With no active Run there is
+    # nothing to resume, so it deliberately skips workflow re-planning.
+    assert counts == {"to_dict": 2, "encode": 1, "append": 1, "workflow": 0}
+    assert len(result["facts"]) == len(answers) == 10
+    assert result["next_action"] == "plan"
+    assert result["revision"] == before.revision + 1
+    after = store.load()
+    public_fact = lambda fact: {key: value for key, value in fact.to_dict().items() if key != "fact_id"}
+    assert [public_fact(row) for row in after.facts] == [public_fact(row) for row in sequential.facts]
+    assert [fact.feature_id for fact in after.facts[3:]] == [f"wall-{i}" for i in range(10)]
+    assert all(row.status == "answered" and row.answer == "ABS" for row in after.clarifications)
+    assert after.plans[0].report_metadata == before.plans[0].report_metadata
+    assert after.capabilities == before.capabilities
+    assert after.discovery_snapshots == before.discovery_snapshots
+    with pytest.raises(DFMError):
+        dfm.confirm_analysis_facts(before.project_id, answers,
+            expected_snapshot_id="batch-snapshot", expected_revision=before.revision)
+    assert store.load() == after
+    checkpoint = json.loads(store.path.read_text(encoding="utf-8"))
+    replayed, _ = journal.replay(store.journal_path, checkpoint)
+    assert ProjectManifest.from_dict(replayed) == after
+    assert ManifestStore(store.project_dir).load() == after
+
+
+@pytest.mark.parametrize("invalid", ["duplicate", "missing", "extra", "invalid_value", "stale_revision", "stale_snapshot", "feature_mismatch"])
+def test_analysis_batch_invalid_answer_never_partially_commits(analysis_answer_batch, monkeypatch, invalid):
+    dfm, store, before, answers = analysis_answer_batch
+    revision, snapshot_id = before.revision, "batch-snapshot"
+    if invalid == "duplicate":
+        answers.append(dict(answers[0]))
+    elif invalid == "missing":
+        answers.pop()
+    elif invalid == "extra":
+        answers.append({"fact_name": "material#not-in-snapshot", "fact_value": "ABS"})
+    elif invalid == "invalid_value":
+        answers[-1]["fact_value"] = "not-a-published-material"
+    elif invalid == "stale_revision":
+        revision -= 1
+    elif invalid == "stale_snapshot":
+        snapshot_id = "old-snapshot"
+    else:
+        answers[-1]["feature_id"] = "other-feature"
+    checkpoint, journal_before = store.path.read_bytes(), store.journal_path.read_bytes()
+    monkeypatch.setattr(dfm, "_after_workflow_update", lambda *args: pytest.fail("Invalid batch resumed the workflow"))
+    with pytest.raises(DFMError):
+        dfm.confirm_analysis_facts(before.project_id, answers,
+            expected_snapshot_id=snapshot_id, expected_revision=revision)
+    assert store.load() == before
+    assert store.path.read_bytes() == checkpoint
+    assert store.journal_path.read_bytes() == journal_before
+
+
+def test_analysis_batch_concurrent_edit_is_rechecked_under_commit_lock(analysis_answer_batch, monkeypatch):
+    dfm, store, before, answers = analysis_answer_batch
+    original = dfm._prepare_confirmed_fact
+    newer = []
+    def prepare(*args, **kwargs):
+        fact = original(*args, **kwargs)
+        if not newer:
+            newer.append(store.update(lambda current: replace(current, name="Concurrent user edit")))
+        return fact
+    monkeypatch.setattr(dfm, "_prepare_confirmed_fact", prepare)
+    monkeypatch.setattr(dfm, "_after_workflow_update", lambda *args: pytest.fail("Stale batch resumed the workflow"))
+    with pytest.raises(DFMError) as failure:
+        dfm.confirm_analysis_facts(before.project_id, answers,
+            expected_snapshot_id="batch-snapshot", expected_revision=before.revision)
+    assert failure.value.code == "manifest_conflict"
+    assert store.load() == newer[0]
+    assert store.load().facts == before.facts
+
+
+def test_analysis_batch_failed_durable_write_does_not_resume(analysis_answer_batch, monkeypatch):
+    from tools.dfm.project import journal
+    dfm, store, before, answers = analysis_answer_batch
+    def fail_write(*args):
+        raise OSError("injected batch write failure")
+    original = journal.append
+    monkeypatch.setattr(journal, "append", fail_write)
+    monkeypatch.setattr(dfm, "_after_workflow_update", lambda *args: pytest.fail("Failed batch resumed the workflow"))
+    with pytest.raises(DFMError, match="could not be committed"):
+        dfm.confirm_analysis_facts(before.project_id, answers,
+            expected_snapshot_id="batch-snapshot", expected_revision=before.revision)
+    assert store.load() == before
+    monkeypatch.setattr(journal, "append", original)
+    monkeypatch.setattr(dfm, "_after_workflow_update", lambda project_id, response: response)
+    result = dfm.confirm_analysis_facts(before.project_id, answers,
+        expected_snapshot_id="batch-snapshot", expected_revision=before.revision)
+    assert len(result["facts"]) == 10
+
+
+@pytest.mark.parametrize("barrier", ["failed", "pending"])
+def test_analysis_batch_preserves_review_save_barrier(analysis_answer_batch, monkeypatch, barrier):
+    dfm, store, before, answers = analysis_answer_batch
+    before = store.update(lambda current: replace(current,
+        capabilities={**current.capabilities, "review_save_failure": {"reason": "save_failed"}}
+        if barrier == "failed" else current.capabilities,
+        geometry_edits=[{"status": "pending"}] if barrier == "pending" else current.geometry_edits))
+    monkeypatch.setattr(dfm, "_after_workflow_update", lambda *args: pytest.fail("Blocked batch resumed"))
+    with pytest.raises(DFMError):
+        dfm.confirm_analysis_facts(before.project_id, answers,
+            expected_snapshot_id="batch-snapshot", expected_revision=before.revision)
+    assert store.load() == before
+
+
+def test_analysis_batch_rejects_pending_review_without_touching_durable_state(analysis_answer_batch, monkeypatch):
+    dfm, store, before, answers = analysis_answer_batch
+    before = store.update(lambda current: replace(current, review_groups=[ReviewGroupRecord(
+        "pending-wall-review", "ordinary_structure", ["wall-0"], "b" * 64,
+        "user", "pending_review", "2026-12-08T00:00:00Z", snapshot_id="batch-snapshot")]))
+    checkpoint, journal_before = store.path.read_bytes(), store.journal_path.read_bytes()
+    monkeypatch.setattr(dfm, "confirm_clarification_batch", lambda *args, **kwargs:
+        pytest.fail("A pending review reached the batch writer"))
+    with pytest.raises(DFMError) as failure:
+        dfm.confirm_analysis_facts(before.project_id, answers,
+            expected_snapshot_id="batch-snapshot", expected_revision=before.revision)
+    assert failure.value.code == "review_group_stale"
+    assert store.load() == before
+    assert store.path.read_bytes() == checkpoint
+    assert store.journal_path.read_bytes() == journal_before
+
+
+def test_analysis_batch_unions_plan_operations_and_preserves_single_fact_semantics(analysis_answer_batch, monkeypatch):
+    dfm, _store, before, _answers = analysis_answer_batch
+    monkeypatch.setattr(dfm, "_affected_operations_for_fact", lambda plan, name: [f"operation-{name}"])
+    facts = [FactRecord("first", "material", "ABS", "user", "confirmed"),
+             FactRecord("second", "surface_finish", "smooth", "user", "confirmed")]
+    after = dfm._apply_confirmed_facts(before, facts)
+    assert after.plans[0].affected_operation_ids == ["operation-material", "operation-surface_finish"]
+    assert after.plans[0].invalidated_by == "fact:surface_finish"
+    assert after.plans[0].report_metadata == before.plans[0].report_metadata
+    one = dfm._apply_confirmed_facts(before, facts[:1])
+    assert one.plans[0].affected_operation_ids == ["operation-material"]
+    assert one.plans[0].invalidated_by == "fact:material"
+
+
 def test_geometric_binding_keeps_one_local_scope_waiting_while_another_is_ready(
     service,
 ):

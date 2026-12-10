@@ -45,6 +45,17 @@ def reviewed_dfm(monkeypatch):
             self.pending.pop(0)
             return {"fact": self.facts[-1], "next_action": "clarify" if self.pending else "plan"}
 
+        def confirm_analysis_facts(self, project_id, answers, **identity):
+            assert project_id == "dfm_test"
+            save_batch = getattr(self, "confirm_clarification_batch", None)
+            if callable(save_batch):
+                return save_batch(project_id,
+                    [{"fact_name": row["fact_name"], "value": row["fact_value"]} for row in answers],
+                    **identity)
+            assert identity == {"expected_snapshot_id": "snapshot-reviewed", "expected_revision": 7}
+            results = [self.project("confirm_fact", project_id=project_id, **row) for row in answers]
+            return {**results[-1], "facts": [row["fact"] for row in results]}
+
         def analysis(self, action, **kwargs):
             assert action == "confirm_discovery"
             assert kwargs["project_id"] == "dfm_test"
@@ -108,6 +119,36 @@ class TestDiscoveryQuestionHandoff:
             dfm_project_id="dfm_test", dfm_fact_name="material"))
         save_batch.assert_called_once()
         assert len(result["dfm_facts"]) == 2
+        assert result["next_action"] == "plan"
+
+    @pytest.mark.parametrize("extra", ["duplicate", "unknown", "malformed"])
+    def test_analysis_batch_rejects_non_unique_or_unexpected_answers_before_service(self, reviewed_dfm, extra, monkeypatch):
+        def submit(_question, _choices, context):
+            answers = [{"fact_name": item["fact_name"], "value": "yes"} for item in context["items"]]
+            answers.append(dict(answers[0]) if extra == "duplicate" else
+                           {"fact_name": "unknown", "value": "yes"} if extra == "unknown" else "malformed")
+            return json.dumps({"answers": answers})
+        monkeypatch.setattr(reviewed_dfm, "confirm_analysis_facts", lambda *args, **kwargs: pytest.fail("Invalid form wrote facts"))
+        result = json.loads(clarify_tool("", callback=submit, dfm_project_id="dfm_test", dfm_fact_name="material"))
+        assert "error" in result
+        assert reviewed_dfm.facts == []
+
+    def test_analysis_batch_passes_accepted_identity_once_and_preserves_response(self, reviewed_dfm, monkeypatch):
+        calls = []
+        def submit(_question, _choices, context):
+            context["_accepted_state"] = {"snapshot_id": "snapshot-accepted", "revision": 9}
+            return json.dumps({"answers": [{"fact_name": item["fact_name"], "value": "yes"}
+                                          for item in context["items"]]})
+        def confirm(project_id, answers, **identity):
+            calls.append((project_id, answers, identity))
+            facts = [{"name": row["fact_name"], "value": row["fact_value"]} for row in answers]
+            return {"fact": facts[-1], "facts": facts, "next_action": "plan"}
+        monkeypatch.setattr(reviewed_dfm, "confirm_analysis_facts", confirm)
+        result = json.loads(clarify_tool("", callback=submit, dfm_project_id="dfm_test", dfm_fact_name="material"))
+        assert len(calls) == 1
+        assert calls[0][2] == {"expected_snapshot_id": "snapshot-accepted", "expected_revision": 9}
+        assert len(result["dfm_facts"]) == 2
+        assert result["dfm_fact"] == result["dfm_facts"][-1]
         assert result["next_action"] == "plan"
 
     @pytest.mark.parametrize("batch_available", [False, True])
@@ -620,6 +661,12 @@ class TestClarifyToolChoicesValidation:
                     },
                     "next_action": "clarify" if pending else "plan",
                 }
+
+            @staticmethod
+            def confirm_analysis_facts(project_id, answers, **identity):
+                assert identity == {"expected_snapshot_id": "snapshot-current", "expected_revision": 4}
+                results = [FakeService.project("confirm_fact", project_id=project_id, **row) for row in answers]
+                return {**results[-1], "facts": [row["fact"] for row in results]}
 
         monkeypatch.setattr("tools.dfm.service.get_dfm_service", FakeService)
         shown = []

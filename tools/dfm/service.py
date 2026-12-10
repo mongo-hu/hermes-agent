@@ -4496,6 +4496,212 @@ class DFMService:
 
         return on_update
 
+    def _prepare_confirmed_fact(self, manifest: ProjectManifest, params: dict[str, Any], cache=None) -> FactRecord:
+        """Use the same validation for individual and atomic form answers."""
+        cache = {} if cache is None else cache
+        def cached(key, build):
+            if key not in cache:
+                cache[key] = build()
+            return cache[key]
+        name, check_id, referenced_feature_id = self._fact_scope_reference(
+            str(params.get("fact_name") or "")
+        )
+        explicit_feature_id = str(params.get("feature_id") or "").strip() or None
+        if (
+            explicit_feature_id
+            and referenced_feature_id
+            and explicit_feature_id != referenced_feature_id
+        ):
+            raise DFMError(
+                "fact_invalid",
+                "feature_id conflicts with the scoped fact reference.",
+            )
+        feature_id = explicit_feature_id or referenced_feature_id
+        if not name:
+            raise DFMError("fact_invalid", "fact_name is required.")
+
+        raw_value = params.get("fact_value")
+        normalized_value = self._normalize_fact_value(name, raw_value)
+        if name == "process":
+            if check_id or feature_id:
+                raise DFMError(
+                    "fact_invalid",
+                    "process cannot be Check- or Feature-scoped.",
+                )
+            self.process_registry.get(normalized_value)
+        else:
+            process = str(manifest.process or self.config.default_process)
+            snapshot = next(
+                (
+                    item
+                    for item in reversed(manifest.discovery_snapshots)
+                    if item.status == "frozen"
+                ),
+                None,
+            )
+            if check_id and (
+                name not in self._CHECK_SCOPED_FACTS.get(process, ())
+                or snapshot is None
+                or check_id
+                not in cached(("checks", process), lambda: self._applicable_analysis_check_ids(manifest, snapshot))
+            ):
+                raise DFMError(
+                    "fact_invalid",
+                    "This factor is not required by the discovered Check.",
+                    {"fact_name": name, "check_id": check_id},
+                )
+            if feature_id:
+                requirement = next(
+                    (
+                        item
+                        for item in cached(("requirements", process),
+                            lambda: self.process_registry.get(process).fact_requirements())
+                        if self._canonical_fact_name(item.name) == name
+                    ),
+                    None,
+                )
+                feature_ref = f"{name}@{check_id}" if check_id else name
+                allowed_feature_ids = cached(("features", feature_ref),
+                    lambda: self.clarification_feature_refs(manifest.project_id, feature_ref, manifest=manifest))
+                if (
+                    requirement is None
+                    or requirement.impact_scope != "特征实例级"
+                    or feature_id not in allowed_feature_ids
+                ):
+                    raise DFMError(
+                        "fact_invalid",
+                        "This factor is not required by the discovered Feature instance.",
+                        {"fact_name": name, "feature_id": feature_id},
+                    )
+            choices = (
+                ()
+                if name == "pull_dir"
+                else cached(("choices", process, name, check_id), lambda: self.clarification_choices(
+                    process, f"{name}@{check_id}" if check_id else name
+                ))
+            )
+            if check_id and not choices:
+                raise DFMError(
+                    "fact_invalid",
+                    "The discovered Check has no published choices for this factor.",
+                    {"fact_name": name, "check_id": check_id},
+                )
+            if choices:
+                if isinstance(normalized_value, str):
+                    normalized_value = normalized_value.strip()
+                if normalized_value not in choices:
+                    raise DFMError(
+                        "fact_invalid",
+                        "Fact value is not a published option for this factor.",
+                        {
+                            "fact_name": name,
+                            "value": raw_value,
+                            "allowed_values": list(choices),
+                        },
+                    )
+
+        fact = FactRecord(
+            f"fact_{uuid4().hex[:16]}",
+            name,
+            normalized_value,
+            "user",
+            "confirmed",
+            check_id=check_id,
+            feature_id=feature_id,
+        )
+
+        return fact
+
+    def _apply_confirmed_facts(self, current: ProjectManifest, facts: list[FactRecord]) -> ProjectManifest:
+        plans = []
+        for plan in current.plans:
+            affected_ids = []
+            invalidated_by = None
+            for fact in facts:
+                affected = self._affected_operations_for_fact(plan, fact.name)
+                geometric_affected = bool(plan.plan_fragments) and (
+                    fact.name in {"process", "model_units"}
+                    or any(fact.name in binding.required_fact_names for binding in plan.rule_bindings
+                           if isinstance(binding, GeometricRuleBinding)))
+                if affected or geometric_affected:
+                    affected_ids.extend(affected)
+                    invalidated_by = f"fact:{fact.name}"
+            plans.append(replace(plan, status="invalidated", invalidated_by=invalidated_by,
+                                 affected_operation_ids=list(dict.fromkeys(affected_ids)))
+                         if invalidated_by else plan)
+        observations = current.observations
+        clarifications = current.clarifications
+        process, process_source, domain = current.process, current.process_source, current.domain
+        for fact in facts:
+            observations = [replace(item, status="confirmed_by_user")
+                if fact.check_id is None and fact.feature_id is None
+                and self._observation_factor_name(item) == fact.name and item.value == fact.value
+                and item.status in {"candidate", "needs_confirmation", "conflict"} else item
+                for item in observations]
+            clarifications = [replace(item, status="answered", answer=fact.value)
+                if item.clarification_id == self._clarification_id(fact.name, check_id=fact.check_id,
+                                                                  feature_id=fact.feature_id) else item
+                for item in clarifications]
+            if fact.name == "process":
+                process, process_source = fact.value, "user_confirmed"
+                domain = "injection_molding" if fact.value == "injection" else "die_casting" if fact.value == "die_casting" else domain
+        return replace(current, facts=[*current.facts, *facts], observations=observations,
+                       process=process, process_source=process_source, domain=domain,
+                       clarifications=clarifications, plans=plans, updated_at=_utc_now())
+
+    def _confirmed_fact_response(self, manifest: ProjectManifest, fact: FactRecord) -> dict[str, Any]:
+        if self._open_clarifications(manifest, phase="discovery"):
+            next_action = "clarify"
+        elif fact.name in self._DISCOVERY_FACT_NAMES or not any(
+                item.status == "frozen" for item in manifest.discovery_snapshots):
+            next_action = "discover"
+        elif self._open_clarifications(manifest, phase="analysis"):
+            next_action = "clarify"
+        else:
+            next_action = "plan"
+        return {"ok": True, "project_id": manifest.project_id, "fact": fact.to_dict(),
+                "revision": manifest.revision, "next_action": next_action}
+
+    def confirm_analysis_facts(self, project_id: str, answers: list[dict[str, Any]], *,
+                               expected_snapshot_id: str, expected_revision: int) -> dict[str, Any]:
+        """Commit one accepted analysis form; no public tool or storage contract added."""
+        if (not isinstance(answers, list) or not answers or type(expected_revision) is not int
+                or not isinstance(expected_snapshot_id, str) or not expected_snapshot_id):
+            raise DFMError("fact_invalid", "An analysis batch requires answers and its accepted review identity.")
+        if any(not isinstance(row, dict) or not isinstance(row.get("fact_name"), str)
+               or not row["fact_name"] for row in answers):
+            raise DFMError("fact_invalid", "Every batch answer requires a fact name.")
+        references = [self._fact_scope_reference(row["fact_name"]) for row in answers]
+        if len(set(references)) != len(references):
+            raise DFMError("fact_invalid", "Duplicate batch answers are not allowed.")
+        store = self._store(project_id)
+        def check_identity(current):
+            require_saved_review(current)
+            snapshot = self._latest_discovery_snapshot(current)
+            if (current.revision != expected_revision or snapshot is None
+                    or snapshot.snapshot_id != expected_snapshot_id):
+                raise DFMError("manifest_conflict", "The analysis form snapshot changed; refresh it.")
+            if any(group.status == "pending_review" for group in current.review_groups):
+                raise DFMError("review_group_stale", "Finish the current review before submitting analysis answers.")
+        current = store.load()
+        check_identity(current)
+        expected = {self._fact_scope_reference(row.clarification_id.removeprefix("clarification_"))
+                    for row in self._open_clarifications(current, phase="analysis")}
+        if set(references) != expected:
+            raise DFMError("fact_invalid", "Answer exactly the current analysis questions; refresh the form.")
+        cache = {}
+        for row in answers:
+            self._prepare_confirmed_fact(current, row, cache)
+        # Keep the accepted form's stricter scope/completeness checks, while
+        # using the team's single durable batch commit. Its revision CAS also
+        # rejects any edit made after these read-only checks.
+        return self.confirm_clarification_batch(
+            project_id,
+            [{"fact_name": row["fact_name"], "value": row["fact_value"]} for row in answers],
+            expected_snapshot_id=expected_snapshot_id,
+            expected_revision=expected_revision,
+        )
+
     def project(self, action: str, **params: Any) -> dict[str, Any]:
         if action == "ontology_status":
             return {
@@ -4576,200 +4782,11 @@ class DFMService:
                 ),
             }
         if action == "confirm_fact":
-            name, check_id, referenced_feature_id = self._fact_scope_reference(
-                str(params.get("fact_name") or "")
-            )
-            explicit_feature_id = str(params.get("feature_id") or "").strip() or None
-            if (
-                explicit_feature_id
-                and referenced_feature_id
-                and explicit_feature_id != referenced_feature_id
-            ):
-                raise DFMError(
-                    "fact_invalid",
-                    "feature_id conflicts with the scoped fact reference.",
-                )
-            feature_id = explicit_feature_id or referenced_feature_id
-            if not name:
-                raise DFMError("fact_invalid", "fact_name is required.")
-
-            raw_value = params.get("fact_value")
-            normalized_value = self._normalize_fact_value(name, raw_value)
-            if name == "process":
-                if check_id or feature_id:
-                    raise DFMError(
-                        "fact_invalid",
-                        "process cannot be Check- or Feature-scoped.",
-                    )
-                self.process_registry.get(normalized_value)
-            else:
-                manifest = self._store(project_id).load()
-                process = str(manifest.process or self.config.default_process)
-                snapshot = next(
-                    (
-                        item
-                        for item in reversed(manifest.discovery_snapshots)
-                        if item.status == "frozen"
-                    ),
-                    None,
-                )
-                if check_id and (
-                    name not in self._CHECK_SCOPED_FACTS.get(process, ())
-                    or snapshot is None
-                    or check_id
-                    not in self._applicable_analysis_check_ids(manifest, snapshot)
-                ):
-                    raise DFMError(
-                        "fact_invalid",
-                        "This factor is not required by the discovered Check.",
-                        {"fact_name": name, "check_id": check_id},
-                    )
-                if feature_id:
-                    requirement = next(
-                        (
-                            item
-                            for item in self.process_registry.get(
-                                process
-                            ).fact_requirements()
-                            if self._canonical_fact_name(item.name) == name
-                        ),
-                        None,
-                    )
-                    feature_ref = f"{name}@{check_id}" if check_id else name
-                    allowed_feature_ids = self.clarification_feature_refs(
-                        project_id, feature_ref
-                    )
-                    if (
-                        requirement is None
-                        or requirement.impact_scope != "特征实例级"
-                        or feature_id not in allowed_feature_ids
-                    ):
-                        raise DFMError(
-                            "fact_invalid",
-                            "This factor is not required by the discovered Feature instance.",
-                            {"fact_name": name, "feature_id": feature_id},
-                        )
-                choices = (
-                    ()
-                    if name == "pull_dir"
-                    else self.clarification_choices(
-                        process, f"{name}@{check_id}" if check_id else name
-                    )
-                )
-                if check_id and not choices:
-                    raise DFMError(
-                        "fact_invalid",
-                        "The discovered Check has no published choices for this factor.",
-                        {"fact_name": name, "check_id": check_id},
-                    )
-                if choices:
-                    if isinstance(normalized_value, str):
-                        normalized_value = normalized_value.strip()
-                    if normalized_value not in choices:
-                        raise DFMError(
-                            "fact_invalid",
-                            "Fact value is not a published option for this factor.",
-                            {
-                                "fact_name": name,
-                                "value": raw_value,
-                                "allowed_values": list(choices),
-                            },
-                        )
-
-            fact = FactRecord(
-                f"fact_{uuid4().hex[:16]}",
-                name,
-                normalized_value,
-                "user",
-                "confirmed",
-                check_id=check_id,
-                feature_id=feature_id,
-            )
-
-            def confirm(current: ProjectManifest) -> ProjectManifest:
-                plans = []
-                for plan in current.plans:
-                    affected = self._affected_operations_for_fact(plan, name)
-                    geometric_affected = bool(plan.plan_fragments) and (
-                        name in {"process", "model_units"}
-                        or any(
-                            name in binding.required_fact_names
-                            for binding in plan.rule_bindings
-                            if isinstance(binding, GeometricRuleBinding)
-                        )
-                    )
-                    plans.append(
-                        replace(
-                            plan,
-                            status="invalidated",
-                            invalidated_by=f"fact:{name}",
-                            affected_operation_ids=affected,
-                        )
-                        if affected or geometric_affected
-                        else plan
-                    )
-                return replace(
-                    current,
-                    facts=[*current.facts, fact],
-                    observations=[
-                        replace(item, status="confirmed_by_user")
-                        if check_id is None
-                        and feature_id is None
-                        and self._observation_factor_name(item) == name
-                        and item.value == normalized_value
-                        and item.status
-                        in {"candidate", "needs_confirmation", "conflict"}
-                        else item
-                        for item in current.observations
-                    ],
-                    process=normalized_value if name == "process" else current.process,
-                    process_source=(
-                        "user_confirmed"
-                        if name == "process"
-                        else current.process_source
-                    ),
-                    domain=(
-                        "injection_molding"
-                        if name == "process" and normalized_value == "injection"
-                        else "die_casting"
-                        if name == "process" and normalized_value == "die_casting"
-                        else current.domain
-                    ),
-                    clarifications=[
-                        replace(item, status="answered", answer=fact.value)
-                        if item.clarification_id
-                        == self._clarification_id(
-                            name,
-                            check_id=check_id,
-                            feature_id=feature_id,
-                        )
-                        else item
-                        for item in current.clarifications
-                    ],
-                    plans=plans,
-                    updated_at=_utc_now(),
-                )
-
-            manifest = self._store(project_id).update(confirm)
-            pending_startup = self._open_clarifications(manifest, phase="discovery")
-            if pending_startup:
-                next_action = "clarify"
-            elif name in self._DISCOVERY_FACT_NAMES or not any(
-                item.status == "frozen" for item in manifest.discovery_snapshots
-            ):
-                next_action = "discover"
-            elif self._open_clarifications(manifest, phase="analysis"):
-                next_action = "clarify"
-            else:
-                next_action = "plan"
-            response = {
-                "ok": True,
-                "project_id": project_id,
-                "fact": fact.to_dict(),
-                "revision": manifest.revision,
-                "next_action": next_action,
-            }
-            return self._after_workflow_update(project_id, response) if name not in self._DISCOVERY_FACT_NAMES else response
+            store = self._store(project_id)
+            fact = self._prepare_confirmed_fact(store.load(), params)
+            manifest = store.update(lambda current: self._apply_confirmed_facts(current, [fact]))
+            response = self._confirmed_fact_response(manifest, fact)
+            return self._after_workflow_update(project_id, response) if fact.name not in self._DISCOVERY_FACT_NAMES else response
         if action == "status":
             manifest = self._reconcile_clarifications(project_id)
             context = self._context(manifest)

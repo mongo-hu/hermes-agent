@@ -471,25 +471,18 @@ def clarify_tool(
                 {"error": "Every DFM analysis question requires an answer.", "missing": missing},
                 ensure_ascii=False,
             )
-        confirmed_facts = []
+        if (len(raw_answers) != len(answers) or set(answers) != set(expected)
+                or any(not isinstance(item, dict) for item in raw_answers)):
+            return json.dumps({"error": "Submit each current DFM analysis answer exactly once."}, ensure_ascii=False)
+        accepted = dfm_batch_context.get("_accepted_state") or dfm_batch_context
         try:
-            save_batch = getattr(dfm_service, "confirm_clarification_batch", None)
-            if callable(save_batch):
-                accepted = dfm_batch_context.get("_accepted_state") or dfm_batch_context
-                confirmed = save_batch(
-                    dfm_project_id,
-                    [{"fact_name": name, "value": str(answers[name]).strip()} for name in expected],
-                    expected_revision=accepted.get("revision"),
-                    expected_snapshot_id=accepted.get("snapshot_id"),
-                )
-                confirmed_facts = confirmed["facts"]
-            else:
-                for name in expected:
-                    confirmed = dfm_service.project(
-                        "confirm_fact", project_id=dfm_project_id,
-                        fact_name=name, fact_value=str(answers[name]).strip(),
-                    )
-                    confirmed_facts.append(confirmed["fact"])
+            confirmed = dfm_service.confirm_analysis_facts(
+                dfm_project_id,
+                [{"fact_name": name, "fact_value": str(answers[name]).strip()} for name in expected],
+                expected_snapshot_id=accepted.get("snapshot_id"),
+                expected_revision=accepted.get("revision"),
+            )
+            confirmed_facts = confirmed["facts"]
         except DFMError as exc:
             return json.dumps(exc.to_dict(), ensure_ascii=False)
     elif dfm_service is not None:
