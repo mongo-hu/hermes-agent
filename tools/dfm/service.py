@@ -59,6 +59,10 @@ from .feature_exclusions import (
 )
 from .ontology import BackgroundOntologySync, LocalOntologyStore, OntologySynchronizer
 from .ontology.catalog_contract import catalog_feature_kind
+from .report_catalog import require_report_support, select_report_metadata
+from .reporting.presentation_sources import freeze_report_presentation_sources
+from .reporting.display_name import validate_report_display_name, validate_frozen_display_name
+from .reporting.report_sources import freeze_report_discovery_sources
 from .runtime.plan_wait import plan_wait_details
 from .project.inputs import InputRegistrar
 from .project.manifest import ManifestStore
@@ -3424,6 +3428,29 @@ class DFMService:
         """Return UI metadata for one pending ontology-driven question."""
         return self.clarification_metadata_batch(project_id, [fact_name])[fact_name]
 
+    def analysis_clarification_context(self, project_id: str) -> dict[str, Any] | None:
+        """Read a fresh batch form without reconciling or writing project state."""
+        from tools.clarify_tool import _dfm_analysis_batch_context
+
+        manifest = self._store(project_id).load()
+        if self._open_clarifications(manifest, phase="discovery"):
+            return None
+        snapshot = self._latest_discovery_snapshot(manifest)
+        if snapshot is None:
+            return None
+        context = _dfm_analysis_batch_context(self, project_id, {
+            "process": manifest.process,
+            "open_clarifications": [
+                item.to_dict() for item in self._open_clarifications(manifest, phase="analysis")
+            ],
+        })
+        if context is not None and (
+            context.get("revision") != manifest.revision
+            or context.get("snapshot_id") != snapshot.snapshot_id
+        ):
+            raise DFMError("manifest_conflict", "DFM review changed while refreshing the form.")
+        return context
+
     def clarification_metadata_batch(self, project_id: str, fact_names: list[str]) -> dict[str, dict[str, Any]]:
         """Read one committed revision for the entire question batch."""
         if not fact_names:
@@ -4038,6 +4065,8 @@ class DFMService:
         project_id: str,
         run_id: str,
         wait_seconds: object = 0,
+        *,
+        on_update: Callable[[RunRecord], None] | None = None,
     ) -> dict[str, Any]:
         """Return the complete deterministic Runtime when Agent editing can begin."""
 
@@ -4059,6 +4088,7 @@ class DFMService:
             run = self.jobs.status(project_id, run_id)
             if run.status not in {RunStatus.QUEUED, RunStatus.RUNNING}:
                 break
+            self.jobs.require_report_support(run)
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 return {
@@ -4115,6 +4145,23 @@ class DFMService:
                 {"run_id": run_id, "status": run.status.value},
             )
 
+        self.jobs.require_report_support(run)
+        if (run.plan_snapshot or {}).get("report_metadata") is not None:
+            self.jobs.start_report(project_id, run_id, on_update=on_update)
+            while True:
+                context = self.jobs.report_interpretation_context(project_id, run_id)
+                current = self.jobs.status(project_id, run_id)
+                if context is not None:
+                    return {"ok": True, "project_id": project_id, "ready": True, "complete": False,
+                            "next_action": "render_html", "interpretation_context": context["context"],
+                            "remaining_seconds": context["remaining_seconds"],
+                            "run": self._report_run_dict(current)}
+                if current.status is not RunStatus.REPORTING or time.monotonic() >= deadline:
+                    complete = current.status is not RunStatus.REPORTING
+                    return {"ok": True, "project_id": project_id, "ready": False, "complete": complete,
+                            "next_action": "result" if current.status is RunStatus.SUCCEEDED else "status" if complete else "report_context",
+                            "run": self._report_run_dict(current)}
+                time.sleep(min(0.05, max(0, deadline - time.monotonic())))
         runtime_artifact = next(
             (
                 item
@@ -4184,6 +4231,16 @@ class DFMService:
                 "complete": True,
                 "next_action": "result",
             }
+        self.jobs.require_report_support(run)
+        if (run.plan_snapshot or {}).get("report_metadata") is not None:
+            accepted = self.jobs.submit_report_interpretation(
+                project_id, run_id, llm_content, on_update=on_update
+            )
+            current = self.jobs.status(project_id, run_id)
+            return {"ok": True, "project_id": project_id, "accepted": accepted,
+                    "complete": current.status is not RunStatus.REPORTING,
+                    "next_action": "result" if current.status is RunStatus.SUCCEEDED else "status",
+                    "run": self._report_run_dict(current)}
         if run.status not in {
             RunStatus.REPORTING,
             RunStatus.SUCCEEDED,
@@ -4336,8 +4393,10 @@ class DFMService:
         self,
         project_id: str,
         params: dict[str, Any],
-    ) -> Callable[[RunRecord], None]:
+    ) -> Callable[[RunRecord], None] | None:
         progress_callback = params.get("_tool_progress_callback")
+        if not callable(progress_callback):
+            return None
         tool_call_id = str(params.get("_tool_call_id") or "")
 
         def on_update(updated: RunRecord) -> None:
@@ -4363,6 +4422,14 @@ class DFMService:
                     item
                     for item in reversed(updated.artifacts)
                     if item.kind == "report_html"
+                ),
+                None,
+            )
+            fact_html_report = next(
+                (
+                    item
+                    for item in reversed(updated.artifacts)
+                    if item.kind == "report_fact_html"
                 ),
                 None,
             )
@@ -4410,6 +4477,16 @@ class DFMService:
                             ).resolve()
                         )
                         if html_report is not None
+                        else None
+                    ),
+                    report_fact_html=(
+                        str(
+                            (
+                                self.workspace.project_dir(project_id)
+                                / fact_html_report.relative_path
+                            ).resolve()
+                        )
+                        if fact_html_report is not None
                         else None
                     ),
                     is_error=updated.status in {RunStatus.FAILED, RunStatus.BLOCKED},
@@ -4732,6 +4809,7 @@ class DFMService:
                         current = self.jobs.status(project_id, run.run_id)
                         if current.status not in {RunStatus.QUEUED, RunStatus.RUNNING} or current.stage == "sealing":
                             break
+                        self.jobs.require_report_support(current)
                         planned = self.analysis("plan", project_id=project_id, base_plan_id=current.plan_id,
                                                 analyzer_key=current.analyzer_key)
                         if "plan" not in planned:
@@ -4761,6 +4839,21 @@ class DFMService:
         if not guarded or not project_id:
             return self._analysis(action, **params)
         store = self._store(project_id)
+        # Refuse only the selected plan/run, before clarification reconciliation
+        # or review recovery can write a successor. Other plans remain usable.
+        manifest = store.load()
+        selected_plan_id = params.get("plan_id") if action == "start" else params.get("base_plan_id") if action == "plan" else None
+        if selected_plan_id:
+            selected_plan = next((item for item in manifest.plans if item.plan_id == selected_plan_id), None)
+            if selected_plan is not None:
+                self.jobs.require_plan_report_support(selected_plan)
+        if action in {"report_context", "render_html"}:
+            selected_run_id = self._resolve_run_id(manifest, params.get("run_id"), action)
+            selected_run = self.jobs.status(project_id, selected_run_id)
+            if not (selected_run.status is RunStatus.SUCCEEDED and any(
+                item.kind == "report_html" for item in selected_run.artifacts
+            )):
+                self.jobs.require_report_support(selected_run)
         manifest = reconcile_legacy_confirmation_failure(store)
         identity = save_identity(action, params, manifest)
         barrier = manifest.capabilities.get("review_save_failure")
@@ -5907,6 +6000,24 @@ class DFMService:
                             )
                         merged_rules[rule_id] = rule
                     process_plan = replace(process_plan, rules=merged_rules)
+            report_metadata = select_report_metadata(
+                process_plan.report_catalog if process_plan else None,
+                snapshot_id=process_plan.ontology_snapshot_id if process_plan else "",
+                snapshot_sha256=process_plan.ontology_snapshot_sha256 if process_plan else "",
+                enabled=self.config.report_enabled,
+                parent_plan=parent_plan,
+            )
+            if report_metadata is not None:
+                if parent_plan is None:
+                    report_metadata["display_name"] = validate_report_display_name(
+                        params.get("report_display_name"),
+                        cover_fields={
+                            "analysis_date": now[:10],
+                            "ruleset": report_metadata["source"]["rule_set_version"],
+                        },
+                    )
+                else:
+                    validate_frozen_display_name(report_metadata.get("display_name"))
             plan = PlanRecord(
                 f"plan_{uuid4().hex[:16]}",
                 manifest.input_mode or str(analyzer_key),
@@ -5925,6 +6036,7 @@ class DFMService:
                 ontology_snapshot_sha256=(
                     process_plan.ontology_snapshot_sha256 if process_plan else ""
                 ),
+                report_metadata=report_metadata,
                 input_ids=[item.input_id for item in active_inputs],
                 input_hashes={item.input_id: item.sha256 for item in active_inputs},
                 rules=process_plan.rules if process_plan else {},
@@ -5949,6 +6061,19 @@ class DFMService:
                     ))),
                 } for item in open_clarifications] if geometric_plan else [],
             )
+            if report_metadata is not None:
+                plan = replace(plan, report_metadata={
+                    **report_metadata,
+                    "discovery_sources": freeze_report_discovery_sources(
+                        manifest, plan, parent_plan=parent_plan,
+                    ),
+                })
+                plan = replace(plan, report_metadata={
+                    **plan.report_metadata,
+                    "presentation_sources": freeze_report_presentation_sources(
+                        manifest, plan, parent_plan=parent_plan,
+                    ),
+                })
             capability = analyzer.capability(self._context(manifest, plan))
             plan = replace(
                 plan,
@@ -6086,6 +6211,7 @@ class DFMService:
                 project_id,
                 run_id,
                 params.get("wait_seconds", 0),
+                on_update=self._tool_progress_listener(project_id, params),
             )
         if action == "render_html":
             return self._render_html(

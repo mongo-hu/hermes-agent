@@ -58,10 +58,11 @@ function joinPath(base: string, rel: string) {
   return `${base.replace(/\/+$/, '')}/${rel.replace(/^\.?\//, '')}`
 }
 
-function pathToFileUrl(path: string) {
-  const encoded = path
+function pathToFileUrl(filePath: string) {
+  const normalized = filePath.replace(/\\/g, '/')
+  const encoded = normalized
     .split('/')
-    .map(part => encodeURIComponent(part))
+    .map((part, idx) => (idx === 0 && /^[A-Za-z]:$/.test(part) ? part : encodeURIComponent(part)))
     .join('/')
 
   return `file://${encoded.startsWith('/') ? encoded : `/${encoded}`}`

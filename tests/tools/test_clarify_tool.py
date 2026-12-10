@@ -10,6 +10,7 @@ from tools.clarify_tool import (
     check_clarify_requirements,
     MAX_CHOICES,
     CLARIFY_SCHEMA,
+    _dfm_analysis_batch_context,
     _flatten_choice,
 )
 
@@ -108,6 +109,53 @@ class TestDiscoveryQuestionHandoff:
         save_batch.assert_called_once()
         assert len(result["dfm_facts"]) == 2
         assert result["next_action"] == "plan"
+
+    @pytest.mark.parametrize("batch_available", [False, True])
+    def test_metadata_batch_keeps_form_payload_and_legacy_service_fallback(
+        self, reviewed_dfm, monkeypatch, batch_available
+    ):
+        names = ["material", "finish#wall"]
+        metadata = {
+            name: {
+                "runtime_key": name.partition("#")[0],
+                "check_id": None,
+                "feature_id": "wall" if "#" in name else None,
+                "feature_kind": "main_wall" if "#" in name else "",
+                "feature_refs": ["wall"],
+                "impact_scope": "特征实例级" if "#" in name else "整件级",
+                "has_default": "#" in name,
+                "default_value": "yes" if "#" in name else None,
+            } for name in names
+        }
+        calls = []
+
+        def single(project_id, name):
+            assert project_id == "dfm_test"
+            assert not batch_available, "Batch forms must not read each field separately."
+            calls.append(name)
+            return metadata[name]
+
+        def batch(project_id, requested):
+            assert project_id == "dfm_test"
+            assert requested == names
+            calls.append(requested)
+            return metadata
+
+        monkeypatch.setattr(reviewed_dfm, "clarification_metadata", single, raising=False)
+        if batch_available:
+            monkeypatch.setattr(reviewed_dfm, "clarification_metadata_batch", batch, raising=False)
+        project = reviewed_dfm.project("status", project_id="dfm_test")["project"]
+        context = _dfm_analysis_batch_context(reviewed_dfm, "dfm_test", project)
+        assert context == {
+            "mode": "dfm_analysis_batch", "project_id": "dfm_test",
+            "snapshot_id": "snapshot-reviewed", "revision": 7,
+            "items": [
+                {"clarification_id": row["clarification_id"], "fact_name": name,
+                 "question": row["question"], "choices": ["yes", "no"], **metadata[name]}
+                for row, name in zip(reviewed_dfm.pending, names)
+            ],
+        }
+        assert calls == ([names] if batch_available else names)
 
     @pytest.mark.parametrize("review_pending", [False, True])
     def test_review_opens_batch_without_another_model_call(self, reviewed_dfm, review_pending):

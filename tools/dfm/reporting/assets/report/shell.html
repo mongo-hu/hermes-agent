@@ -1,0 +1,40 @@
+<!doctype html><html lang="zh-CN" data-theme="light"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>DFM 分析报告</title><script>(function(){try{var s=window.localStorage.getItem('dfm-report-theme')||window.localStorage.getItem('dfm-report-theme:'+window.location.pathname);if(s==='dark')document.documentElement.dataset.theme='dark';}catch(e){}})();</script><style>__REPORT_CSS__</style></head><body>
+<header class="report-toolbar screen-only" role="banner">
+  <div class="tb-identity">
+    <strong id="reportHeading" class="tb-title trunc">DFM 分析报告</strong>
+    <span id="reportPublicId" class="tb-id num trunc"></span>
+  </div>
+  <div class="tb-nav">
+    <div class="tb-pop-wrap">
+      <button id="tocBtn" class="tb-btn tb-ghost" type="button" aria-haspopup="menu" aria-expanded="false">目录 ▾</button>
+      <div id="tocMenu" class="tb-popover tb-toc-menu" role="menu" hidden></div>
+    </div>
+    <button id="prevPage" class="tb-btn tb-icon" type="button" aria-label="上一页" disabled>‹</button>
+    <span id="pageIndicator" class="tb-pages" aria-live="polite"><b id="currentPage" class="num">1</b><span class="tb-pages-sep"> / <span id="totalPages" class="num">1</span></span></span>
+    <button id="nextPage" class="tb-btn tb-icon" type="button" aria-label="下一页" disabled>›</button>
+    <div class="tb-pop-wrap" id="jumpIssueWrap">
+      <button id="jumpIssueBtn" class="tb-btn tb-ghost" type="button" aria-haspopup="dialog" aria-expanded="false">跳到问题号</button>
+      <div id="jumpIssuePop" class="tb-popover tb-jump-pop" role="dialog" aria-label="跳到问题号" hidden>
+        <label class="tb-jump-label" for="jumpIssueInput">输入问题号</label>
+        <div class="tb-jump-row">
+          <input id="jumpIssueInput" class="tb-input num" type="text" inputmode="numeric" placeholder="如 1 或 01" autocomplete="off">
+          <button id="jumpIssueGo" class="tb-btn tb-pri" type="button">跳转</button>
+        </div>
+        <div id="jumpIssueError" class="tb-jump-err" hidden></div>
+      </div>
+    </div>
+  </div>
+  <div class="tb-actions">
+    <span id="readiness" class="sr-only" role="status">正在排版</span>
+    <span id="unsavedBadge" class="tb-unsaved" hidden>● 有未保存的修改</span>
+    <span id="themeSeg" class="tb-seg" role="group" aria-label="报告主题"><button type="button" data-t="light" class="on" aria-pressed="true">白色</button><button type="button" data-t="dark" aria-pressed="false">黑色</button></span>
+    <button id="cardRing" class="tb-btn" type="button" hidden>卡片环</button>
+    <button id="openViewer" class="tb-btn" type="button" hidden>三维查看</button>
+    <span id="viewerUnavailableNote" class="tb-muted" hidden></span>
+    <button id="saveHtml" class="tb-btn" type="button" disabled>另存 HTML</button>
+    <button id="print" class="tb-btn tb-pri" type="button" disabled>正在排版</button>
+  </div>
+</header>
+<div id="reportNotice" class="report-banner screen-only" role="status" hidden><span id="reportNoticeText"></span><span id="reportNoticeActions"></span></div>
+<main id="reportPages" aria-label="DFM分析报告"></main><div id="measure" aria-hidden="true"></div>
+<script id="reportDocument" type="application/json">__REPORT_DOCUMENT__</script><script id="pagePlan" type="application/json">__REPORT_PAGE_PLAN__</script><script id="reportIntegrity" type="application/json">__REPORT_INTEGRITY__</script><script id="fontLicenses" type="application/json">__REPORT_FONT_LICENSES__</script><script>__REPORT_RUNTIME__</script></body></html>

@@ -1,11 +1,14 @@
 import { describe, expect, it } from 'vitest'
 
 import {
+  dfmFactReportFromToolProgress,
   dfmHtmlReportPathFromToolComplete,
   dfmHtmlReportFromToolComplete,
   dfmHtmlReportFromSessionMessages,
+  dfmReportProgressFromToolEvent,
   dfmViewerTargetFromSessionMessages,
-  dfmViewerTargetFromToolComplete
+  dfmViewerTargetFromToolComplete,
+  formatDfmReportStage
 } from './dfm-viewer-events'
 
 describe('owned DFM reports', () => {
@@ -415,5 +418,42 @@ describe('DFM analysis failures', () => {
         preview
       )?.failure?.message
     ).toBe('Worker stopped.')
+  })
+})
+
+describe('DFM report progress and early fact preview events', () => {
+  it('maps report sub-stages to Chinese status labels', () => {
+    expect(formatDfmReportStage('report_projecting')).toBe('整理工程事实')
+    expect(formatDfmReportStage('report_evidence')).toBe('渲染定位证据图')
+    expect(formatDfmReportStage('report_rendering')).toBe('分页排版与生成事实版')
+    expect(formatDfmReportStage('report_fact_ready')).toBe('事实版已就绪')
+    expect(formatDfmReportStage('report_editing')).toBe('生成 AI 解读中')
+    expect(formatDfmReportStage('report_finalizing')).toBe('封装最终报告与 PDF')
+  })
+
+  it('extracts progress and early fact report target from background progress events', () => {
+    const ev = {
+      name: 'dfm_analysis',
+      project_id: 'dfm_1',
+      run_id: 'run_9',
+      status: 'reporting',
+      stage: 'report_fact_ready',
+      percent: 97,
+      report_fact_html: 'D:/proj/runs/run_9/artifacts/report_candidates/abc/report.html'
+    }
+    const prog = dfmReportProgressFromToolEvent(ev)
+    expect(prog).toEqual({
+      projectId: 'dfm_1',
+      runId: 'run_9',
+      status: 'reporting',
+      stage: 'report_fact_ready',
+      percent: 97
+    })
+    expect(dfmFactReportFromToolProgress(ev)).toEqual({
+      path: 'D:/proj/runs/run_9/artifacts/report_candidates/abc/report.html',
+      projectId: 'dfm_1',
+      runId: 'run_9',
+      isFactPreview: true
+    })
   })
 })

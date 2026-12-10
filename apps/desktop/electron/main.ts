@@ -26,7 +26,8 @@ import {
   screen,
   session,
   shell,
-  systemPreferences
+  systemPreferences,
+  webContents
 } from 'electron'
 import nodePty from 'node-pty'
 
@@ -62,6 +63,7 @@ import {
   uninstallArgsForMode
 } from './desktop-uninstall'
 import { installEmbedReferer } from './embed-referer'
+import { exportOpenReportPdf, prepareOpenReportSave } from './report-save'
 import { readDirForIpc } from './fs-read-dir'
 import { probeGatewayWebSocket } from './gateway-ws-probe'
 import { scanGitRepos } from './git-repo-scan'
@@ -94,6 +96,7 @@ import {
 } from './hardening'
 import { createLinkTitleWindow, guardLinkTitleSession, readLinkTitleWindowTitle } from './link-title-window'
 import { serializeJsonBody, setJsonRequestHeaders } from './oauth-net-request'
+import { createPreviewFileProtocolHandler, PREVIEW_PARTITION } from './preview-file-protocol'
 import {
   buildSessionWindowUrl,
   chatWindowWebPreferences,
@@ -781,6 +784,15 @@ protocol.registerSchemesAsPrivileged([
   }
 ])
 
+function registerPreviewFileProtocol() {
+  const previewSession = session.fromPartition(PREVIEW_PARTITION)
+  const handler = createPreviewFileProtocolHandler({
+    fallbackFetch: (url, init) => electronNet.fetch(url, init),
+    resolveReadableFile: url => resolveReadableFileForIpc(url, { purpose: 'Preview file' })
+  })
+  previewSession.protocol.handle('file', handler)
+}
+
 function registerMediaProtocol() {
   protocol.handle(MEDIA_PROTOCOL, async request => {
     let resolvedPath
@@ -1124,7 +1136,7 @@ async function openPreviewInBrowser(rawUrl) {
   return openExternalUrl(raw)
 }
 
-async function savePreviewFile(rawTarget) {
+async function savePreviewFile(rawTarget, ownerId) {
   const raw = String(rawTarget || '').trim()
 
   if (!raw) {
@@ -1132,6 +1144,28 @@ async function savePreviewFile(rawTarget) {
   }
 
   const { realPath } = await resolveReadableFileForIpc(raw, { purpose: 'Save preview file' })
+
+  const report = await prepareOpenReportSave(realPath, ownerId, webContents.getAllWebContents())
+  if (report) {
+    let saved = false
+    try {
+      const result = await dialog.showSaveDialog(mainWindow, {
+        title: '另存当前报告', defaultPath: report.content.filename,
+        filters: [{ name: '离线 HTML 报告', extensions: ['html'] }]
+      })
+      if (result.canceled || !result.filePath) return false
+      const destination = path.resolve(result.filePath)
+      const original = path.resolve(realPath)
+      if ((IS_WINDOWS ? destination.toLowerCase() : destination) === (IS_WINDOWS ? original.toLowerCase() : original)) {
+        throw new Error('请使用新文件名另存，保留原报告。')
+      }
+      await fs.promises.writeFile(result.filePath, report.content.html, 'utf8')
+      saved = true
+      return true
+    } finally {
+      await report.finish(saved)
+    }
+  }
 
   const result = await dialog.showSaveDialog(mainWindow, {
     title: 'Save Preview File',
@@ -7815,7 +7849,27 @@ ipcMain.handle('hermes:openPreviewInBrowser', async (_event, url) => {
   }
 })
 
-ipcMain.handle('hermes:savePreviewFile', async (_event, target) => savePreviewFile(target))
+ipcMain.handle('hermes:savePreviewFile', async (event, target) => savePreviewFile(target, event.sender.id))
+ipcMain.handle('hermes:exportReportPdf', async (event, target, options) => {
+  const raw = String(target || '').trim()
+  if (!raw) throw new Error('A report path is required')
+  const { realPath } = await resolveReadableFileForIpc(raw, { purpose: 'Export report PDF' })
+  const exported = await exportOpenReportPdf(
+    realPath,
+    event.sender.id,
+    webContents.getAllWebContents(),
+    options && typeof options === 'object' ? options : {}
+  )
+  if (!exported) throw new Error('未找到可导出的当前报告窗口。')
+  const result = await dialog.showSaveDialog(mainWindow, {
+    title: options?.dark ? '导出黑色 PDF' : '导出白色 PDF',
+    defaultPath: exported.filename,
+    filters: [{ name: 'PDF 文档', extensions: ['pdf'] }]
+  })
+  if (result.canceled || !result.filePath) return false
+  await fs.promises.writeFile(result.filePath, exported.pdf)
+  return true
+})
 
 // User-configurable default project directory. The renderer reads this on
 // settings mount and seeds the value into the picker; writing back persists
@@ -8673,6 +8727,7 @@ app.whenReady().then(() => {
 
   installMediaPermissions()
   registerMediaProtocol()
+  registerPreviewFileProtocol()
   installEmbedReferer()
   registerDeepLinkProtocol()
   ensureWslWindowsFonts()

@@ -36,6 +36,7 @@ from ..contracts import (
 )
 from ..errors import DFMError
 from ..geometry.capability_scope import geometric_feature_kinds
+from ..report_catalog import compile_report_catalog
 from .catalog_contract import (
     catalog_feature_kind,
     catalog_json_field,
@@ -273,6 +274,7 @@ class CompiledOntologyPlan:
     binding_selectors: dict[str, dict[str, dict[str, Any]]]
     accepted_fact_names: set[str]
     skipped_checks: list[SkippedCheck] = field(default_factory=list)
+    report_catalog: dict[str, Any] | None = None
 
 
 class LocalOntologyStore:
@@ -945,6 +947,7 @@ class LocalOntologyStore:
         requirements = self.fact_requirements(process)
         accepted = {item["name"] for item in requirements}
         with self._connect() as connection:
+            report_catalog = compile_report_catalog(connection, identity.to_dict())
             instance_appearance_checks = self._instance_appearance_checks(connection)
             factor_rows = connection.execute(
                 "SELECT concept_id, properties_json FROM ontology_concept "
@@ -1085,6 +1088,7 @@ class LocalOntologyStore:
             binding_selectors=selectors,
             accepted_fact_names=accepted,
             skipped_checks=skipped,
+            report_catalog=report_catalog,
         )
 
     @contextmanager

@@ -26,6 +26,35 @@ from tools.dfm.findings import materialize_evaluated_findings
 FIXTURE_ROOT = Path(__file__).resolve().parents[2] / "fixtures" / "dfm" / "nx"
 
 
+def test_deferred_images_retain_uncovered_geometry_without_image_references(tmp_path, monkeypatch):
+    artifacts = _write_pipeline_inputs(tmp_path)
+    engine = FieldEvidenceEngine()
+    monkeypatch.setattr(engine, "_render", lambda *args: pytest.fail("Deferred images must not render"))
+
+    generated = engine.materialize(tmp_path, "run_1", artifacts, render_images=False)
+
+    assert {item.kind for item in generated} == {"evidence_geometry", "evidence_records"}
+    documents = {item.kind: json.loads((tmp_path / item.relative_path).read_text(encoding="utf-8"))
+                 for item in generated}
+    geometry = documents["evidence_geometry"]
+    records = documents["evidence_records"]
+    coverage = records["coverage"]
+    assert records["schema_version"] == geometry["schema_version"] == 3
+    assert records["run_id"] == geometry["run_id"] == "run_1"
+    assert records["input_sha256"] == geometry["input_sha256"]
+    assert records["records"] == []
+    assert coverage["required_patch_count"] == len(geometry["failed_patches"]) == 1
+    assert coverage["uncovered_patch_ids"] == geometry["coverage_requirements"]["required_patch_ids"]
+    assert coverage["covered_patch_count"] == coverage["covered_sample_count"] == 0
+    assert coverage["coverage_ratio"] == 0.0
+    assert coverage["required_sample_count"] == 2
+    assert coverage["uncovered_sample_refs"] == geometry["coverage_requirements"]["failed_sample_refs"]
+    assert not list((tmp_path / "runs/run_1/artifacts").glob("*.png"))
+    # Empty image references remain honest; do not invent precise Finding status.
+    findings = materialize_evaluated_findings(tmp_path, [*artifacts, *generated])
+    assert findings and all(not item.evidence_refs for item in findings)
+
+
 def test_rule_binding_evaluates_nx_measurement_without_diagnostic_hint():
     measurement = MeasurementRecord(
         measurement_id="measurement_draft_fixed_half_min",

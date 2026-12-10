@@ -148,6 +148,11 @@ dfm = [
   "rapidocr-onnxruntime>=1.4.0",
   "pymupdf>=1.20.0",
   "playwright>=1.62.0,<2",
+  # Semantic cover-name wrapping; runs before an analysis plan is persisted.
+  "budoux>=0.7.0,<0.9",
+  # Reproducible static report subsets; no font download at report generation.
+  "fonttools==4.60.1",
+  "brotli==1.1.0",
   # DFM ontology catalogs validate rule packages at import/startup time.
   # Keep this in the runtime extra (not only `dev`) so a production DFM
   # installation can start without ModuleNotFoundError.
@@ -351,6 +356,7 @@ locales = ["locales/*.yaml"]
 hermes_cli = ["web_dist/**/*", "tui_dist/**/*", "scripts/install.sh", "scripts/install.ps1"]
 gateway = ["assets/**/*"]
 "tools.dfm.reporting.html" = ["vendor/*.js", "editor_runtime/*.html", "editor_runtime/*.js", "editor_runtime/*.json"]
+"tools.dfm.reporting" = ["assets/display_name/*.woff2", "assets/display_name/*.json", "assets/display_name/*.txt", "assets/report/*.html", "assets/report/*.css", "assets/report/*.js", "assets/report/fonts/*.woff2", "assets/report/fonts/*.json", "assets/report/fonts/*.txt"]
 plugins = [
   "*/dashboard/manifest.json",
   "*/dashboard/dist/*",

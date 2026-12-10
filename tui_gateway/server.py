@@ -179,6 +179,7 @@ _LONG_HANDLERS = frozenset(
     {
         "billing.step_up",
         "browser.manage",
+        "clarify.refresh",
         "cli.exec",
         # Completion RPCs run inline on the reader thread by default, but both
         # can block it for seconds: complete.path spawns `git ls-files` and
@@ -3828,6 +3829,7 @@ def _on_tool_progress(
             "project_id",
             "viewer_manifest",
             "report_html",
+            "report_fact_html",
             "is_error",
         ):
             value = _kwargs.get(key)
@@ -10594,6 +10596,82 @@ def _respond(rid, params, key):
 @method("clarify.respond")
 def _(rid, params: dict) -> dict:
     return _respond(rid, params, "answer")
+
+
+@method("clarify.refresh")
+def _(rid, params: dict) -> dict:
+    """Refresh the same pending form; never answer or resume its waiting turn."""
+    from tui_gateway.dfm_continuation import ContinuationError, bound_project, checked_state
+    from tools.dfm.service import get_dfm_service
+
+    request_id = params.get("request_id", "")
+    with _prompt_lock:
+        entry = _pending.get(request_id)
+        kind, payload = _pending_prompt_payloads.get(request_id, ("", {}))
+        if entry is None or entry[1].is_set():
+            return _dfm_continuation_error(rid, "dfm_request_expired", "This DFM question is no longer waiting.")
+        owner, event = entry
+        context = payload.get("context")
+        if kind != "clarify.request" or not isinstance(context, dict) or context.get("mode") != "dfm_analysis_batch":
+            return _dfm_continuation_error(rid, "dfm_continuation_invalid", "Only an active DFM analysis form can be refreshed.")
+        previous = copy.deepcopy(context)
+    session = _sessions.get(owner)
+    if params.get("session_id") != owner or session is None or _session_source(session) != "desktop":
+        return _dfm_continuation_error(rid, "dfm_session_mismatch", "This DFM question belongs to another conversation.")
+
+    def check_owner():
+        if _sessions.get(owner) is not session:
+            raise ContinuationError("dfm_request_expired", "This conversation is no longer active.")
+        if session.get("_turn_cancel_requested") or session.get("_dfm_stopped"):
+            raise ContinuationError("dfm_continuation_stopped", "Analysis was stopped; this question is no longer active.")
+        if bound_project(session) != previous.get("project_id"):
+            raise ContinuationError("dfm_session_mismatch", "The conversation now belongs to another DFM project.")
+
+    try:
+        with session["history_lock"]:
+            check_owner()
+        home_token = set_hermes_home_override(session["profile_home"]) if session.get("profile_home") else None
+        try:
+            service = get_dfm_service()
+            fresh = service.analysis_clarification_context(previous["project_id"])
+            if (not isinstance(fresh, dict) or fresh.get("mode") != "dfm_analysis_batch"
+                    or fresh.get("project_id") != previous["project_id"] or not fresh.get("items")):
+                raise ContinuationError("dfm_request_expired", "This analysis no longer has a pending parameter form.")
+            state = checked_state(service, {
+                "project_id": fresh["project_id"], "snapshot_id": fresh.get("snapshot_id"),
+                "expected_revision": fresh.get("revision"),
+            })
+            if state.get("workflow_run", {}).get("status") in {"succeeded", "failed", "cancelled", "blocked"}:
+                raise ContinuationError("dfm_run_terminal", "This analysis has ended; open its result instead.")
+            if state.get("pending_review_group_count"):
+                raise ContinuationError("dfm_review_incomplete", "Finish the remaining review before refreshing the form.")
+            if state.get("next_action") != "clarify":
+                raise ContinuationError("dfm_request_expired", "This analysis no longer awaits this parameter form.")
+        finally:
+            if home_token is not None:
+                reset_hermes_home_override(home_token)
+        with session["history_lock"]:
+            check_owner()
+            with _prompt_lock:
+                if (_pending.get(request_id) != (owner, event) or event.is_set()
+                        or _pending_prompt_payloads.get(request_id, (None, None))[1] is not payload):
+                    raise ContinuationError("dfm_request_expired", "This DFM question is no longer waiting.")
+                if payload.get("context") is not context or context != previous:
+                    raise ContinuationError("dfm_review_stale", "The DFM form changed during refresh; refresh it again.")
+                # The waiting clarify_tool callback still owns this exact dict.
+                # Replace all questions in place so its expected answers follow
+                # the new form, rather than only changing a displayed revision.
+                context.clear()
+                context.update(copy.deepcopy(fresh))
+                payload["question"] = f"特征识别已完成，请在右侧 DFM 模型中一次性补充 {len(fresh['items'])} 项分析条件。"
+                payload["choices"] = None
+                refreshed = copy.deepcopy(payload)
+                refreshed.update(request_id=request_id, session_id=owner)
+    except ContinuationError as exc:
+        return _dfm_continuation_error(rid, exc.reason, str(exc))
+    except Exception as exc:
+        return _dfm_continuation_error(rid, "dfm_continuation_unavailable", str(exc))
+    return _ok(rid, {"status": "refreshed", "pending_clarify": refreshed})
 
 
 @method("terminal.read.respond")

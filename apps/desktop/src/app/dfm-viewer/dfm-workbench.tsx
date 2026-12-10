@@ -3,7 +3,8 @@ import { type ReactNode, useEffect, useState } from 'react'
 
 import { Codicon } from '@/components/ui/codicon'
 import type { DfmContinuationInput } from '@/lib/dfm-continuation'
-import type { DfmViewerTarget } from '@/store/dfm-viewer'
+import { formatDfmReportStage } from '@/lib/dfm-viewer-events'
+import { $dfmReportProgress, type DfmViewerTarget } from '@/store/dfm-viewer'
 import { notifyError } from '@/store/notifications'
 import { $dfmReportRecord, $previewTarget, setPreviewTarget } from '@/store/preview'
 
@@ -27,11 +28,19 @@ interface DfmWorkbenchProps {
 export function DfmWorkbench({ analysisView, onContinueAnalysis, target }: DfmWorkbenchProps) {
   const record = useStore($dfmReportRecord)
   const preview = useStore($previewTarget)
+  const reportProgress = useStore($dfmReportProgress)
   const identity = record?.normalized.dfmReport
   const report =
     identity &&
     (!target || (target.projectId === identity.projectId && (!target.runId || target.runId === identity.runId)))
       ? record.normalized
+      : null
+  const isFactPreview = Boolean(report?.dfmReport?.isFactPreview)
+  const activeProgress =
+    reportProgress &&
+    reportProgress.status === 'reporting' &&
+    (!target || (target.projectId === reportProgress.projectId && (!target.runId || target.runId === reportProgress.runId)))
+      ? reportProgress
       : null
   const reportKey = report ? `${identity?.sessionId}:${identity?.projectId}:${identity?.runId}:${report.url}` : ''
   const showingReport = Boolean(
@@ -46,6 +55,8 @@ export function DfmWorkbench({ analysisView, onContinueAnalysis, target }: DfmWo
   const [openedReportKey, setOpenedReportKey] = useState('')
   const [reloadRequest, setReloadRequest] = useState(0)
   const [reportSideBySide, setReportSideBySide] = useState(false)
+  const [savingReport, setSavingReport] = useState(false)
+  const [exportingPdf, setExportingPdf] = useState<'white' | 'black' | null>(null)
   const expandedReading = showingReport && !reportSideBySide
 
   useEffect(() => setReportSideBySide(false), [reportKey])
@@ -62,6 +73,34 @@ export function DfmWorkbench({ analysisView, onContinueAnalysis, target }: DfmWo
       await window.hermesDesktop.openPreviewInBrowser(report.url)
     } catch (error) {
       notifyError(error, '无法打开报告')
+    }
+  }
+
+  async function saveReport() {
+    if (!report || savingReport) return
+    setSavingReport(true)
+    try {
+      if (!window.hermesDesktop?.savePreviewFile) throw new Error('桌面报告保存入口不可用。')
+      // The main bridge serializes this webview's current document. A cancelled
+      // file picker returns false and leaves its pending edits unchanged.
+      await window.hermesDesktop.savePreviewFile(report.path || report.url)
+    } catch (error) {
+      notifyError(error, '无法另存报告')
+    } finally {
+      setSavingReport(false)
+    }
+  }
+
+  async function exportReportPdf(dark: boolean) {
+    if (!report || exportingPdf) return
+    setExportingPdf(dark ? 'black' : 'white')
+    try {
+      if (!window.hermesDesktop?.exportReportPdf) throw new Error('桌面 PDF 导出入口不可用。')
+      await window.hermesDesktop.exportReportPdf(report.path || report.url, { dark, printBackground: true })
+    } catch (error) {
+      notifyError(error, dark ? '无法导出黑色 PDF' : '无法导出白色 PDF')
+    } finally {
+      setExportingPdf(null)
     }
   }
 
@@ -103,14 +142,22 @@ export function DfmWorkbench({ analysisView, onContinueAnalysis, target }: DfmWo
               className={`size-1.5 rounded-full ${
                 target?.failure
                   ? 'bg-red-500'
-                  : !target || target.status === 'completed'
-                    ? 'bg-emerald-500'
-                    : target.status === 'discovery'
-                      ? 'bg-amber-500'
-                      : 'bg-sky-500'
+                  : activeProgress
+                    ? 'bg-sky-500'
+                    : !target || target.status === 'completed'
+                      ? 'bg-emerald-500'
+                      : target.status === 'discovery'
+                        ? 'bg-amber-500'
+                        : 'bg-sky-500'
               }`}
             />
-            {target?.failure ? '分析未完成' : target ? STATUS_COPY[target.status] : '报告已生成'}
+            {target?.failure
+              ? '分析未完成'
+              : activeProgress
+                ? `${formatDfmReportStage(activeProgress.stage)}${activeProgress.percent !== undefined ? ` ${activeProgress.percent}%` : ''}`
+                : target
+                  ? STATUS_COPY[target.status]
+                  : '报告已生成'}
           </span>
         </div>
       </header>
@@ -151,7 +198,7 @@ export function DfmWorkbench({ analysisView, onContinueAnalysis, target }: DfmWo
             </div>
             {report && !showingReport && (
               <button className="ml-auto text-sm text-primary" onClick={() => setPreviewTarget(report)} type="button">
-                查看报告
+                {isFactPreview ? '查看事实版报告' : '查看报告'}
               </button>
             )}
             {showingReport && (
@@ -167,6 +214,15 @@ export function DfmWorkbench({ analysisView, onContinueAnalysis, target }: DfmWo
                 <button className="text-sm" onClick={() => setReloadRequest(value => value + 1)} type="button">
                   重新加载报告
                 </button>
+                <button className="text-sm disabled:opacity-50" disabled={savingReport} onClick={() => void saveReport()} type="button">
+                  {savingReport ? '正在另存…' : '另存报告'}
+                </button>
+                <button className="text-sm disabled:opacity-50" disabled={exportingPdf !== null} onClick={() => void exportReportPdf(false)} type="button">
+                  {exportingPdf === 'white' ? '导出中…' : '导出白色 PDF'}
+                </button>
+                <button className="text-sm disabled:opacity-50" disabled={exportingPdf !== null} onClick={() => void exportReportPdf(true)} type="button">
+                  {exportingPdf === 'black' ? '导出中…' : '导出黑色 PDF'}
+                </button>
                 <button className="text-sm" onClick={() => void openReportExternally()} type="button">
                   在浏览器打开
                 </button>
@@ -174,6 +230,17 @@ export function DfmWorkbench({ analysisView, onContinueAnalysis, target }: DfmWo
                   文字较小时，可用报告右下角的 ＋／－ 或 Ctrl＋滚轮缩放。放映请先在浏览器打开。
                 </span>
               </>
+            )}
+            {isFactPreview && (
+              <span className="basis-full text-xs text-primary" role="status">
+                事实版已就绪，可先查看；AI 解读生成中…
+              </span>
+            )}
+            {!isFactPreview && activeProgress && (
+              <span className="basis-full text-xs text-muted-foreground" role="status">
+                报告生成中：{formatDfmReportStage(activeProgress.stage)}
+                {activeProgress.percent !== undefined ? `（${activeProgress.percent}%）` : ''}
+              </span>
             )}
           </div>
           <div className="relative min-h-0 overflow-hidden">

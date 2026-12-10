@@ -1,0 +1,310 @@
+"""Optional AI text cannot replace facts, bypass source identity, or extend time."""
+from copy import deepcopy
+from dataclasses import replace
+import hashlib
+import json
+from threading import Event
+import time
+
+import pytest
+
+from tests.tools.dfm.test_report_input import report_case, managed_case
+from tests.tools.dfm.test_fact_document import fact_input
+from tests.tools.dfm.test_fact_report_jobs import _ready, _candidate
+from tests.tools.dfm.test_report_editor_context import collect, rebuild
+from tools.dfm.analyzers.base import CancellationToken
+from tools.dfm.contracts import ArtifactRecord, RunStatus
+from tools.dfm.errors import DFMError
+from tools.dfm.reporting.fact_document import project_fact_document
+from tools.dfm.reporting.fact_interpretation import (
+    CONTENT_VERSION, PROVENANCE, STATUS_TEXT, apply_interpretation,
+    interpretation_context, validate_interpretation,
+)
+from tools.dfm.reporting.fact_runtime import FALLBACK_KINDS, input_identity
+from tools.dfm.reporting.report_input import read_report_input
+from tools.dfm.service import DFMService
+
+
+def content(context):
+    category = context["categories"][0]
+    numbers = [row["number"] for row in category["representative_issues"]]
+    return {"schema_version": CONTENT_VERSION, "status": "generated",
+            "categories": [{"category_number": category["number"], "paragraphs": [
+                {"text": "请结合本类未通过问题复核壁厚，并保持壁厚均匀。", "evidence_issue_numbers": numbers}]}],
+            "summary": [{"text": "未完成项应补齐适用条件后复核，不能作为通过。", "evidence_issue_numbers": []}]}
+
+
+def test_context_has_all_coverage_but_only_three_stable_sample_issues(fact_input):
+    doc = project_fact_document(fact_input).document
+    doc["issues"] = [{**deepcopy(doc["issues"][0]), "number": index} for index in range(1, 201)]
+    doc["categories"][0]["issue_numbers"] = list(range(1, 201))
+    before = deepcopy(doc)
+    context = interpretation_context(doc)
+    assert doc == before
+    assert context["counts"] == doc["counts"]
+    assert len(context["categories"]) == len(doc["categories"])
+    assert [row["number"] for row in context["categories"][0]["representative_issues"]] == [1, 2, 3]
+    assert context["categories"][0]["issue_count"] == 200
+    assert context["coverage_gaps"] and "source_gap_indices" not in json.dumps(context)
+    assert all("units" in row for row in context["categories"][0]["groups"])
+    assert not any(key in json.dumps(context) for key in ("data_uri", "evaluation_id", "feature_id", "source_gap_indices"))
+
+
+def test_context_pages_round_trip_all_categories_groups_and_long_gaps(fact_input):
+    context = interpretation_context(project_fact_document(fact_input).document)
+    context["coverage_gaps"] *= 200
+    result = {"ok": True, "project_id": "private.project", "run": {"run_id": "private.run"},
+              "ready": True, "interpretation_context": context, "remaining_seconds": 120}
+    pages, records = collect(result)
+    assert len(pages) > 1
+    assert rebuild(records) == {"context": context}
+    assert all(page["context_contract"] == "dfm.report-editor/v2" for page in pages)
+    assert all(page["remaining_seconds"] == 120 for page in pages)
+
+
+@pytest.mark.parametrize("text", ["<script>alert(1)</script>", "来源：Excel源表.xlsx", "已获批准，可以放行。",
+    "结果为9999 mm。", "sha256=" + "a"*64, "rule_id=private", "参考https://example.com", "严重度：高"])
+def test_invalid_paragraph_is_dropped_without_discarding_other_valid_text(fact_input, text):
+    doc = project_fact_document(fact_input).document
+    context = interpretation_context(doc)
+    proposed = content(context)
+    proposed["categories"][0]["paragraphs"].append({"text": text, "evidence_issue_numbers": []})
+    accepted = validate_interpretation(proposed, context)
+    assert len(accepted["categories"][0]["paragraphs"]) == 1
+    result = apply_interpretation(doc, status="generated", content=accepted)
+    assert result["summary"]["ai"]["status"] == "generated"
+    assert result["categories"][0]["interpretation"]["provenance"] == PROVENANCE
+    for key in ("issues", "counts", "gaps", "gap_groups", "not_applicable_results", "evidence"):
+        assert result[key] == doc[key]
+    assert result["summary"]["manual_note"] == doc["summary"]["manual_note"]
+
+
+@pytest.mark.parametrize("status", list(STATUS_TEXT))
+def test_fallback_status_is_distinct_and_readonly_with_facts_preserved(fact_input, status):
+    doc = project_fact_document(fact_input).document
+    result = apply_interpretation(doc, status=status)
+    assert result["summary"]["ai"]["text"] == STATUS_TEXT[status]
+    assert result["summary"]["ai"]["status"] == status
+    assert result["counts"] == doc["counts"] and result["issues"] == doc["issues"]
+
+
+def _facts(project, run, source, **kwargs):
+    rows = _candidate(project, run, source)
+    directory = (project / rows[0].relative_path).parent
+    doc = project_fact_document(read_report_input(project, source, run=run)).document
+    def artifact(name, kind, data, media):
+        path = directory / name
+        path.write_bytes(data)
+        return ArtifactRecord("artifact." + name, kind, path.relative_to(project).as_posix(), media, run.created_at,
+            run_id=run.run_id, logical_id=input_identity(source), size_bytes=len(data), sha256=hashlib.sha256(data).hexdigest())
+    rows.append(artifact("document.json", "report_fact_document", json.dumps(doc).encode(), "application/json"))
+    if kwargs.get("ai_enabled"):
+        for status, kinds in FALLBACK_KINDS.items():
+            for key, kind in kinds.items():
+                data = (("<html>"+status+"</html>").encode() if key == "html" else
+                        b"%PDF-1.7\n" + status.encode() if key == "pdf" else json.dumps({"pages":[1],"status":status}).encode())
+                rows.append(artifact(status+"."+key, kind, data,
+                    {"html":"text/html","pdf":"application/pdf","page_plan":"application/json"}[key]))
+    return rows
+
+
+def _service(manager):
+    # Real methods/imports/store; only the optional browser boundary is replaced
+    # in these race tests. End-to-end render tests cover actual Chromium output.
+    service = object.__new__(DFMService)
+    service.jobs, service.workspace = manager, manager.workspace
+    return service
+
+
+def _running(managed_case, monkeypatch, *, budget=3, builder=_facts, wait_ready=3):
+    manager, store, manifest, run, sources = managed_case
+    frozen = deepcopy(run.plan_snapshot)
+    frozen["report_metadata"]["report_catalog"]["checks"].append({"check_id":"check.other",
+        "name":"其他检查", "risk_category_ids":[], "feature_type_ids":[], "rule_version_ids":[]})
+    run = replace(run, plan_snapshot=frozen)
+    manifest = replace(manifest, runs=[run])
+    store.save(manifest)
+    managed_case = manager, store, manifest, run, sources
+    manager, store, project, run_id = _ready(managed_case)
+    manager.config = replace(manager.config, report_ai_enabled=True, report_ai_budget_seconds=budget)
+    monkeypatch.setattr("tools.dfm.runtime.jobs.generate_fact_candidate", builder)
+    # Exercise the scheduler's real ownership/future registration. Calling its
+    # private executor directly would make report_context appear to need a
+    # second recovery job and create a race that production scheduling avoids.
+    manager.start_report(project, run_id)
+    key = manager._report_job_key(run_id)
+    future, token = manager._futures[key], manager._tokens[key]
+    class ReportJob:
+        def is_alive(self):
+            return not future.done()
+        def join(self, timeout=None):
+            try:
+                future.result(timeout=timeout)
+            except TimeoutError:
+                pass
+    worker = ReportJob()
+    limit = time.monotonic() + wait_ready
+    while (project, run_id) not in manager._report_ai_windows and worker.is_alive() and time.monotonic() < limit:
+        time.sleep(.01)
+    assert (project, run_id) in manager._report_ai_windows, manager.status(project, run_id).error
+    return manager, store, project, run_id, worker, token
+
+
+def test_actual_service_chain_accepts_v2_and_commits_before_deadline(managed_case, monkeypatch):
+    manager, store, project, run_id, worker, token = _running(managed_case, monkeypatch)
+    service = _service(manager)
+    response = service._report_context(project, run_id)
+    assert response["ready"] and response["remaining_seconds"] <= 3
+    scheduled = manager._futures[manager._report_job_key(run_id)]
+    assert service._report_context(project, run_id)["ready"]
+    assert manager._futures[manager._report_job_key(run_id)] is scheduled
+    accepted = service._render_html(project, run_id, content(response["interpretation_context"]))
+    assert accepted["accepted"]
+    worker.join(3)
+    run = manager.status(project, run_id)
+    assert run.status is RunStatus.SUCCEEDED, run.error
+    before = run.to_dict()
+    assert not manager.submit_report_interpretation(project, run_id, content(response["interpretation_context"]))
+    assert manager.status(project, run_id).to_dict() == before
+
+
+def test_enabled_missing_agent_response_is_real_timeout_not_not_enabled(managed_case, monkeypatch):
+    manager, store, project, run_id, worker, token = _running(managed_case, monkeypatch, budget=.15)
+    worker.join(2)
+    run = manager.status(project, run_id)
+    assert run.status is RunStatus.SUCCEEDED
+    output = next(row for row in run.artifacts if row.kind == "report_html")
+    assert (store.project_dir / output.relative_path).read_text() == "<html>timeout</html>"
+    plans = [row for row in run.artifacts if row.kind == "dfm_report_pages"]
+    assert any(json.loads((store.project_dir / row.relative_path).read_bytes()).get("status")=="timeout" for row in plans)
+
+
+def test_explicit_model_failure_finishes_facts_without_waiting_budget(managed_case, monkeypatch):
+    manager, store, project, run_id, worker, token = _running(managed_case, monkeypatch)
+    response = manager.report_interpretation_context(project, run_id)
+    start = time.monotonic()
+    assert manager.submit_report_interpretation(project, run_id, {"schema_version": CONTENT_VERSION, "status":"failed"})
+    worker.join(1)
+    assert not worker.is_alive() and time.monotonic()-start < 1
+    output = next(row for row in manager.status(project, run_id).artifacts if row.kind == "report_html")
+    assert (store.project_dir / output.relative_path).read_text() == "<html>failed</html>"
+
+
+def test_stuck_ai_renderer_cannot_block_timeout_or_late_overwrite(managed_case, monkeypatch):
+    entered, release = Event(), Event()
+    def build(*args, **kwargs):
+        if kwargs.get("interpretation"):
+            entered.set()
+            release.wait(3)
+        return _facts(*args, **kwargs)
+    manager, store, project, run_id, worker, token = _running(managed_case, monkeypatch, budget=.3, builder=build)
+    response = manager.report_interpretation_context(project, run_id)
+    manager.submit_report_interpretation(project, run_id, content(response["context"]))
+    assert entered.wait(1)
+    worker.join(1)
+    assert not worker.is_alive()
+    before = manager.status(project, run_id).to_dict()
+    assert before["status"] == "succeeded"
+    release.set()
+    time.sleep(.15)
+    assert manager.status(project, run_id).to_dict() == before
+
+
+def test_user_cancel_during_ai_window_wins_and_preserves_fact_candidate(managed_case, monkeypatch):
+    manager, store, project, run_id, worker, token = _running(managed_case, monkeypatch)
+    manager.cancel(project, run_id)
+    token.cancel()
+    worker.join(1)
+    run = manager.status(project, run_id)
+    assert run.status is RunStatus.CANCELLED
+    assert any(row.kind == "report_fact_html" for row in run.artifacts)
+    assert not any(row.kind == "report_html" for row in run.artifacts)
+
+
+def test_corrupt_fact_document_is_failure_not_optional_ai_fallback(managed_case, monkeypatch):
+    manager, store, project, run_id, worker, token = _running(managed_case, monkeypatch)
+    source = manager._report_ai_windows[(project, run_id)]["document"]
+    (store.project_dir / source.relative_path).write_text("tampered")
+    with pytest.raises(DFMError, match="损坏"):
+        manager.report_interpretation_context(project, run_id)
+    worker.join(1)
+    run = manager.status(project, run_id)
+    assert run.status is RunStatus.FAILED and run.error["code"] == "report_candidate_invalid"
+    assert not any(row.kind == "report_html" for row in run.artifacts)
+
+
+@pytest.mark.parametrize("code,status", [("report_input_invalid", RunStatus.FAILED),
+    ("report_candidate_invalid", RunStatus.FAILED), ("report_fact_failed", RunStatus.SUCCEEDED)])
+def test_ai_renderer_integrity_failure_is_never_disguised_as_optional_ai_failure(managed_case, monkeypatch, code, status):
+    def build(*args, **kwargs):
+        if kwargs.get("interpretation"):
+            raise DFMError(code, "isolated failure")
+        return _facts(*args, **kwargs)
+    manager, store, project, run_id, worker, token = _running(managed_case, monkeypatch, builder=build)
+    response = manager.report_interpretation_context(project, run_id)
+    manager.submit_report_interpretation(project, run_id, content(response["context"]))
+    worker.join(1)
+    run = manager.status(project, run_id)
+    assert run.status is status
+    final = [row for row in run.artifacts if row.kind == "report_html"]
+    if status is RunStatus.FAILED:
+        assert run.error["code"] == code and not final
+    else:
+        assert (store.project_dir / final[0].relative_path).read_text() == "<html>failed</html>"
+
+
+def test_shutdown_during_ai_preserves_facts_and_recovery_does_not_reopen_ai(managed_case, monkeypatch):
+    manager, store, project, run_id, worker, token = _running(managed_case, monkeypatch)
+    manager.shutdown()
+    worker.join(1)
+    assert manager.status(project, run_id).status is RunStatus.REPORTING
+    from tools.dfm.runtime.jobs import JobManager
+    replacement = JobManager(manager.workspace, manager.registry, manager.config, reconcile=False)
+    monkeypatch.setattr("tools.dfm.runtime.jobs.generate_fact_candidate", lambda *_a, **_k: pytest.fail("Recovery must use facts"))
+    replacement._execute_report(project, run_id, None, CancellationToken())
+    try:
+        assert replacement.status(project, run_id).status is RunStatus.SUCCEEDED
+        assert not replacement._report_ai_windows
+    finally:
+        replacement.shutdown()
+
+
+def test_recovery_with_only_fixed_input_builds_facts_without_starting_ai(managed_case, monkeypatch):
+    manager, store, project, run_id = _ready(managed_case)
+    store.update(lambda current: replace(current,runs=[replace(r,owner_pid=None,runtime_id=None) for r in current.runs]))
+    builds=[]
+    def build(*args,**kwargs):
+        builds.append(kwargs["ai_enabled"])
+        return _candidate(*args,**kwargs)
+    monkeypatch.setattr("tools.dfm.runtime.jobs.generate_fact_candidate",build)
+    from tools.dfm.runtime.jobs import JobManager
+    config=replace(manager.config,report_ai_enabled=True,report_ai_budget_seconds=180)
+    replacement=JobManager(manager.workspace,manager.registry,config,reconcile=True)
+    try:
+        limit=time.monotonic()+3
+        while replacement.status(project,run_id).status is RunStatus.REPORTING and time.monotonic()<limit:
+            time.sleep(.01)
+        assert replacement.status(project,run_id).status is RunStatus.SUCCEEDED
+        assert builds==[False] and not replacement._report_ai_windows
+    finally:
+        replacement.shutdown()
+
+
+def test_ai_result_that_misses_manifest_deadline_uses_timeout_facts(managed_case, monkeypatch):
+    manager, store, project, run_id, worker, token = _running(managed_case, monkeypatch, budget=.3)
+    original_attach = manager.attach_artifacts
+    first = True
+    def late_attach(*args, **kwargs):
+        nonlocal first
+        if first:
+            first = False
+            time.sleep(.35)
+        return original_attach(*args, **kwargs)
+    monkeypatch.setattr(manager, "attach_artifacts", late_attach)
+    response = manager.report_interpretation_context(project, run_id)
+    assert manager.submit_report_interpretation(project, run_id, content(response["context"]))
+    worker.join(2)
+    run = manager.status(project, run_id)
+    assert run.status is RunStatus.SUCCEEDED
+    output = next(row for row in run.artifacts if row.kind == "report_html")
+    assert (store.project_dir / output.relative_path).read_text() == "<html>timeout</html>"

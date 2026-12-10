@@ -298,3 +298,116 @@ def test_existing_pending_question_cannot_spawn_a_second_agent_turn(gateway):
     server, _, _ = gateway
     seed_wait(server)
     assert reason(prompt(server, manual_resume=True)) == "dfm_session_busy"
+
+
+def prepare_refresh(gateway, monkeypatch):
+    server, session, state = gateway
+    event = seed_wait(server)
+    callback_context = context("dfm_analysis_batch")
+    callback_context["items"] = [{"fact_name": "old-factor", "question": "Old question"}]
+    server._pending_prompt_payloads["question-1"][1]["context"] = callback_context
+    state.update(snapshot_id="snapshot-edited", revision=9)
+    fresh = {**callback_context, "snapshot_id": "snapshot-edited", "revision": 9,
+             "items": [{"fact_name": "new-factor", "question": "New question", "choices": ["yes", "no"]}]}
+    service = SimpleNamespace(analysis_clarification_context=lambda _project: fresh,
+                              review_state=lambda _project: state)
+    monkeypatch.setattr("tools.dfm.service.get_dfm_service", lambda: service)
+    return event, callback_context, fresh, service
+
+
+def refresh(server, **overrides):
+    return server._methods["clarify.refresh"]("refresh", {
+        "request_id": "question-1", "session_id": "runtime-1", **overrides,
+    })
+
+
+def test_refresh_replaces_same_callback_context_without_submitting(gateway, monkeypatch):
+    server, _, _ = gateway
+    event, callback_context, fresh, _ = prepare_refresh(gateway, monkeypatch)
+    result = refresh(server)["result"]
+    pending = result["pending_clarify"]
+    assert pending["session_id"] == "runtime-1"
+    assert pending["request_id"] == "question-1"
+    assert pending["context"] == fresh
+    assert pending["choices"] is None
+    assert callback_context is server._pending_prompt_payloads["question-1"][1]["context"]
+    assert callback_context == fresh
+    assert not event.is_set()
+    assert not server._answers
+    # Rendering must not gain a mutable alias into the registered request.
+    pending["context"]["items"].clear()
+    assert callback_context["items"]
+    assert reason(answer(server)) == "dfm_review_stale"
+    assert not event.is_set()
+    assert answer(server, dfm_context=request(snapshot_id="snapshot-edited", expected_revision=9))["result"]["status"] == "ok"
+
+
+@pytest.mark.parametrize("mutation,expected", [
+    ("wrong_session", "dfm_session_mismatch"), ("wrong_project", "dfm_session_mismatch"),
+    ("stopped", "dfm_continuation_stopped"), ("cancelled", "dfm_continuation_stopped"),
+    ("answered", "dfm_request_expired"), ("removed", "dfm_request_expired"),
+    ("ordinary", "dfm_continuation_invalid"), ("tui", "dfm_session_mismatch"),
+    ("terminal", "dfm_run_terminal"), ("pending_review", "dfm_review_incomplete"),
+    ("save_pending", "dfm_review_save_pending"), ("no_longer_clarify", "dfm_request_expired"),
+    ("state_changed", "dfm_review_stale"), ("empty", "dfm_request_expired"),
+])
+def test_refresh_never_consumes_an_invalid_or_obsolete_wait(gateway, monkeypatch, mutation, expected):
+    server, session, state = gateway
+    event, callback_context, fresh, _ = prepare_refresh(gateway, monkeypatch)
+    kwargs = {}
+    if mutation == "wrong_session": kwargs["session_id"] = "other"
+    if mutation == "wrong_project": session["_dfm_project_id"] = "other"
+    if mutation == "stopped": session["_dfm_stopped"] = True
+    if mutation == "cancelled": session["_turn_cancel_requested"] = True
+    if mutation == "answered": event.set()
+    if mutation == "removed": server._pending.clear()
+    if mutation == "ordinary": callback_context["mode"] = "ordinary"
+    if mutation == "tui": session["source"] = "tui"
+    if mutation == "terminal": state["workflow_run"] = {"status": "succeeded"}
+    if mutation == "pending_review": state["pending_review_group_count"] = 1
+    if mutation == "save_pending": state["next_action"] = "wait_review_save"
+    if mutation == "no_longer_clarify": state["next_action"] = "plan"
+    if mutation == "state_changed": state["revision"] = 10
+    if mutation == "empty": fresh["items"] = []
+    assert reason(refresh(server, **kwargs)) == expected
+    assert callback_context["revision"] == 8
+    assert not server._answers
+    if mutation != "answered":
+        assert not event.is_set()
+
+
+@pytest.mark.parametrize("mutation,expected", [
+    ("cancel", "dfm_continuation_stopped"), ("expire", "dfm_request_expired"),
+    ("answer", "dfm_request_expired"), ("replace_request", "dfm_request_expired"),
+    ("concurrent_refresh", "dfm_review_stale"),
+])
+def test_refresh_rechecks_wait_after_slow_read(gateway, monkeypatch, mutation, expected):
+    server, session, _ = gateway
+    event, callback_context, fresh, service = prepare_refresh(gateway, monkeypatch)
+    def slow_read(_project):
+        if mutation == "cancel": session["_turn_cancel_requested"] = True
+        if mutation == "expire": server._pending.clear()
+        if mutation == "answer": event.set()
+        if mutation == "replace_request":
+            kind, payload = server._pending_prompt_payloads["question-1"]
+            server._pending_prompt_payloads["question-1"] = (kind, dict(payload))
+        if mutation == "concurrent_refresh": callback_context["revision"] = 10
+        return fresh
+    service.analysis_clarification_context = slow_read
+    assert reason(refresh(server)) == expected
+    assert callback_context["items"][0]["fact_name"] == "old-factor"
+    assert not server._answers
+
+
+def test_refresh_uses_session_profile_and_restores_context(gateway, monkeypatch, tmp_path):
+    from hermes_constants import get_hermes_home_override
+    server, session, _ = gateway
+    _, _, fresh, service = prepare_refresh(gateway, monkeypatch)
+    session["profile_home"] = str(tmp_path / "isolated-profile")
+    previous = get_hermes_home_override()
+    def read(_project):
+        assert get_hermes_home_override() == session["profile_home"]
+        return fresh
+    service.analysis_clarification_context = read
+    assert refresh(server)["result"]["status"] == "refreshed"
+    assert get_hermes_home_override() == previous

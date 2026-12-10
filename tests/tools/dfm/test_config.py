@@ -73,6 +73,32 @@ def test_dfm_config_reads_legacy_evidence_limit_as_marker_density():
     assert config.max_evidence_markers_per_image == 6
 
 
+def test_report_policy_does_not_replace_analysis_timeout():
+    config = load_dfm_config({"dfm": {
+        "runtime": {"timeout_seconds": 321},
+        "report": {"enabled": True, "ai_enabled": False, "ai_budget_seconds": 45},
+    }})
+
+    assert config.report_enabled is True
+    assert config.report_ai_enabled is False
+    assert load_dfm_config({}).report_ai_enabled is True
+    assert config.report_ai_budget_seconds == 45
+    assert config.timeout_seconds == 321
+    assert load_dfm_config({}).report_enabled is False
+
+
+@pytest.mark.parametrize("report", [
+    None, [], "enabled", {"enabled": "false"}, {"enabled": 1},
+    {"ai_budget_seconds": 0}, {"ai_budget_seconds": -1},
+    {"ai_budget_seconds": True}, {"ai_budget_seconds": 1.5},
+    {"ai_enabled": "false"}, {"ai_enabled": 0},
+])
+def test_report_policy_rejects_ambiguous_or_unbounded_budget(report):
+    with pytest.raises(DFMError) as error:
+        load_dfm_config({"dfm": {"report": report}})
+    assert error.value.code == "config_invalid"
+
+
 @pytest.mark.parametrize(
     ("legacy", "canonical", "analyzer_key"),
     [

@@ -8,7 +8,13 @@ import { translateNow } from '@/i18n'
 import { type GatewayEventPayload, textPart } from '@/lib/chat-messages'
 import { coerceGatewayText, coerceThinkingText, normalizePersonalityValue } from '@/lib/chat-runtime'
 import { playCompletionSound } from '@/lib/completion-sound'
-import { dfmHtmlReportFromToolComplete, dfmHtmlReportPathFromToolComplete, dfmViewerTargetFromToolComplete } from '@/lib/dfm-viewer-events'
+import {
+  dfmFactReportFromToolProgress,
+  dfmHtmlReportFromToolComplete,
+  dfmHtmlReportPathFromToolComplete,
+  dfmReportProgressFromToolEvent,
+  dfmViewerTargetFromToolComplete
+} from '@/lib/dfm-viewer-events'
 import { gatewayEventRequiresSessionId } from '@/lib/gateway-events'
 import { triggerHaptic } from '@/lib/haptics'
 import { normalizeOrLocalPreviewTarget } from '@/lib/local-preview'
@@ -17,7 +23,7 @@ import { isProviderSetupErrorMessage } from '@/lib/provider-setup-errors'
 import { clearClarifyRequest, readDfmClarificationContext, setClarifyRequest } from '@/store/clarify'
 import { setSessionCompacting } from '@/store/compaction'
 import { refreshBackgroundProcesses } from '@/store/composer-status'
-import { readDfmViewerTarget, showDfmViewer } from '@/store/dfm-viewer'
+import { readDfmViewerTarget, setDfmReportProgress, showDfmViewer } from '@/store/dfm-viewer'
 import { $gateway } from '@/store/gateway'
 import { dispatchNativeNotification } from '@/store/native-notifications'
 import { notify } from '@/store/notifications'
@@ -377,6 +383,21 @@ export function useGatewayEventHandler(deps: GatewayEventDeps) {
         if (isActiveEvent) {
           setPetActivity({ reasoning: false, toolRunning: true })
         }
+
+        if (event.type === 'tool.progress') {
+          const dfmProgress = dfmReportProgressFromToolEvent(payload)
+          if (dfmProgress) {
+            setDfmReportProgress(sessionId, dfmProgress)
+          }
+          const factReport = dfmFactReportFromToolProgress(payload)
+          if (DFM_PRODUCT_MODE && factReport) {
+            const reportSessionId = isActiveEvent ? $selectedStoredSessionId.get() || sessionId : sessionId
+            void normalizeOrLocalPreviewTarget(factReport.path, undefined, { enrichRemote: false }).then(target => {
+              if (!target) return
+              registerDfmReport(reportSessionId, factReport, target)
+            })
+          }
+        }
       } else if (event.type === 'tool.complete') {
         if (sessionId) {
           flushQueuedDeltas(sessionId)
@@ -419,8 +440,24 @@ export function useGatewayEventHandler(deps: GatewayEventDeps) {
           showDfmViewer(sessionId, dfmViewerTarget, { activate: isActiveEvent })
         }
 
+        if (sessionId) {
+          const dfmProgress = dfmReportProgressFromToolEvent(payload)
+          if (dfmProgress) {
+            setDfmReportProgress(sessionId, dfmProgress)
+          }
+        }
+
         const dfmReport = dfmHtmlReportFromToolComplete(payload)
+        const dfmFactReport = !dfmReport && DFM_PRODUCT_MODE ? dfmFactReportFromToolProgress(payload) : null
         const dfmHtmlReportPath = DFM_PRODUCT_MODE ? dfmReport?.path : dfmHtmlReportPathFromToolComplete(payload)
+
+        if (sessionId && dfmFactReport) {
+          const reportSessionId = isActiveEvent ? $selectedStoredSessionId.get() || sessionId : sessionId
+          void normalizeOrLocalPreviewTarget(dfmFactReport.path, undefined, { enrichRemote: false }).then(target => {
+            if (!target) return
+            registerDfmReport(reportSessionId, dfmFactReport, target)
+          })
+        }
 
         if (sessionId && dfmHtmlReportPath) {
           // Keep an explicit artifact row in the composer after the preview is

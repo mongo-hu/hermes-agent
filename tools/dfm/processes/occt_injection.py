@@ -129,4 +129,5 @@ def compile_occt_injection_plan(
         ontology_snapshot_id=base.ontology_snapshot_id,
         ontology_snapshot_sha256=base.ontology_snapshot_sha256,
         skipped_checks=base.skipped_checks,
+        report_catalog=base.report_catalog,
     )

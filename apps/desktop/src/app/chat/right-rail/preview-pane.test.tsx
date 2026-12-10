@@ -129,4 +129,49 @@ describe('PreviewPane console state', () => {
 
     expect(setTitlebarToolGroup).toHaveBeenCalledTimes(initialCalls)
   })
+
+  it('shows Chinese error copy and an open-in-browser action when a DFM report fails to load', () => {
+    const openPreviewInBrowser = vi.fn(async () => undefined)
+    vi.stubGlobal('window', { ...window, hermesDesktop: { openPreviewInBrowser } })
+    const url = 'file:///D:/reports/very-long-path/report.html'
+    const { container } = render(
+      <I18nProvider configClient={null} initialLocale="en">
+        <PreviewPane
+          embedded
+          target={{
+            dfmReport: {
+              isFactPreview: false,
+              path: 'D:/reports/very-long-path/report.html',
+              projectId: 'proj-1',
+              runId: 'run-1',
+              sessionId: 'sess-1'
+            },
+            kind: 'file',
+            label: 'report.html',
+            path: 'D:/reports/very-long-path/report.html',
+            previewKind: 'html',
+            renderMode: 'preview',
+            source: 'D:/reports/very-long-path/report.html',
+            url
+          }}
+        />
+      </I18nProvider>
+    )
+    const webview = container.querySelector('webview')!
+    act(() =>
+      webview.dispatchEvent(
+        Object.assign(new Event('did-fail-load'), {
+          errorCode: -6,
+          errorDescription: 'ERR_FILE_NOT_FOUND',
+          validatedURL: url
+        })
+      )
+    )
+    expect(screen.getByText('报告在工作台内加载失败')).toBeTruthy()
+    expect(screen.getByText(/找不到报告文件/)).toBeTruthy()
+    expect(screen.queryByText(/Preview failed to load/i)).toBeNull()
+    expect(screen.queryByText(/ERR_FILE_NOT_FOUND/)).toBeNull()
+    fireEvent.click(screen.getByRole('button', { name: '在浏览器中打开' }))
+    expect(openPreviewInBrowser).toHaveBeenCalledWith(url)
+  })
 })

@@ -958,6 +958,55 @@ def test_geometric_scopes_keep_catalog_types_and_analysis_questions(
     assert dfm._open_clarifications(manifest, phase="analysis") == []
 
 
+def test_clarification_form_metadata_uses_one_detached_project_for_all_fields(
+    service, monkeypatch
+):
+    from tools.dfm.project.manifest import ManifestStore
+
+    dfm, _temp = service
+    project_id = dfm.project("create", name="Many pending conditions")["project_id"]
+    features = [
+        FeatureRecord(f"wall-{index}", "main_wall", [], 1.0, status="confirmed")
+        for index in range(64)
+    ]
+    snapshot = DiscoverySnapshotRecord(
+        snapshot_id="discovery-current", created_at="2026-12-03T00:00:00Z",
+        input_hashes={}, observation_refs=[], feature_refs=[row.feature_id for row in features],
+        region_refs=[], fusion_link_refs=[], provider_versions={}, content_sha256="a" * 64,
+    )
+    dfm._store(project_id).update(lambda current: replace(
+        current, input_mode="step", features=features, discovery_snapshots=[snapshot],
+    ))
+    names = ["material", "material@check.main_wall_minimum_thickness", "unknown"] + [
+        f"material#wall-{index}" for index in range(len(features))
+    ]
+    expected = {name: dfm.clarification_metadata(project_id, name) for name in names}
+    original_load = ManifestStore.load
+    original_definitions = dfm.ontology_store.factor_definitions
+    loads, definitions = [], []
+
+    def load(store):
+        loads.append(store.project_dir)
+        return original_load(store)
+
+    def factor_definitions(process):
+        definitions.append(process)
+        return original_definitions(process)
+
+    monkeypatch.setattr(ManifestStore, "load", load)
+    monkeypatch.setattr(dfm.ontology_store, "factor_definitions", factor_definitions)
+    actual = dfm.clarification_metadata_batch(project_id, names)
+    assert actual == expected
+    assert len(loads) == 1
+    assert definitions == ["injection"]
+    assert actual["material#wall-63"]["feature_refs"] == ["wall-63"]
+    assert actual["material#wall-63"]["feature_kind"] == "main_wall"
+    assert actual["material@check.main_wall_minimum_thickness"]["check_id"] == "check.main_wall_minimum_thickness"
+    assert actual["unknown"]["feature_refs"] == []
+    assert dfm.clarification_metadata_batch(project_id, []) == {}
+    assert len(loads) == 1
+
+
 def test_geometric_binding_keeps_one_local_scope_waiting_while_another_is_ready(
     service,
 ):
