@@ -1922,10 +1922,88 @@ def populate_fact_evidence(project_dir: Path, payload: dict, projection, output_
     evaluations = {row["evaluation_id"]: row for row in payload["evaluations"]["evaluations"]}
     measurements = {row["result_id"]: row for row in payload["geometric_results"]["results"]}
     by_evaluation = defaultdict(list)
+    witness_evaluations = set()
+    witness_faces = {}
+
+    def validate_witness(patch, scene_ref, prepared):
+        """Verify geometric supports without claiming a failed scalar-field area."""
+        if "field_ref" not in patch or patch["field_ref"] is not None:
+            raise _invalid("A geometric witness cannot claim a scalar field.")
+        segment = patch.get("witness_segment")
+        if not isinstance(segment, list) or len(segment) != 2:
+            raise _invalid("A fixed witness segment is invalid.")
+        for point in segment:
+            _point(point)
+        _point(patch.get("focus_point"))
+        if patch.get("surface_normal") is not None:
+            _point(patch["surface_normal"])
+        bounds = patch.get("bounds")
+        if not isinstance(bounds, dict):
+            raise _invalid("A fixed witness bound is invalid.")
+        minimum, maximum = _point(bounds.get("minimum")), _point(bounds.get("maximum"))
+        if any(a > b for a, b in zip(minimum, maximum)):
+            raise _invalid("A fixed witness bound is reversed.")
+
+        topology_ref = aliases.get(patch.get("topology_map_ref"), patch.get("topology_map_ref"))
+        if topology_ref not in mesh_refs:
+            raise _invalid("A geometric witness references an unpinned topology map.")
+        topology = read(topology_ref, "topology_map")
+        scene = read(scene_ref, "render_scene")
+        topology_id, mesh_id = patch.get("topology_snapshot_ref"), patch.get("render_mesh_snapshot_ref")
+        if (not isinstance(topology_id, str) or not topology_id
+                or not isinstance(mesh_id, str) or not mesh_id
+                or topology_id != (topology.get("topology_snapshot") or {}).get("topology_snapshot_id")
+                or topology_id != scene.get("topology_snapshot_ref")
+                or mesh_id != topology.get("render_mesh_snapshot_ref")
+                or mesh_id != (scene.get("render_mesh_snapshot") or {}).get("render_mesh_snapshot_id")):
+            raise _invalid("A geometric witness belongs to another topology or render mesh.")
+        if (topology.get("scene_ref") is not None
+                and aliases.get(topology["scene_ref"], topology["scene_ref"]) != scene_ref):
+            raise _invalid("A geometric witness topology belongs to another scene.")
+        linked_geometry = set()
+        for mid in patch["measurement_ids"]:
+            result = measurements[mid]
+            if (not result.get("input_sha256") or result["input_sha256"] != scene.get("input_sha256")
+                    or result["input_sha256"] != topology.get("input_sha256")):
+                raise _invalid("A geometric witness belongs to another measurement input.")
+            linked_geometry.update(json.dumps(ref, sort_keys=True)
+                                   for ref in (result.get("evidence") or {}).get("geometry_refs", []))
+        if topology_ref not in witness_faces:
+            faces = defaultdict(list)
+            for face in topology.get("faces", []):
+                faces[json.dumps(face.get("geometry_ref"), sort_keys=True)].append(face)
+            witness_faces[topology_ref] = faces
+        refs, triangles = patch.get("geometry_refs"), patch.get("triangle_refs")
+        if not isinstance(refs, list) or not isinstance(triangles, list):
+            raise _invalid("A geometric witness has invalid support references.")
+        supports = set()
+        for ref in refs:
+            key = json.dumps(ref, sort_keys=True)
+            faces = witness_faces[topology_ref].get(key, [])
+            if (not isinstance(ref, dict) or ref.get("kind") != "face"
+                    or ref.get("input_sha256") != scene["input_sha256"]
+                    or ref.get("topology_snapshot_id") != topology_id
+                    or key not in linked_geometry or len(faces) != 1):
+                raise _invalid("A geometric witness support is not linked to its measurement and topology.")
+            for triangle in faces[0].get("triangle_refs", []):
+                triangle_key = _key(triangle)
+                if triangle_key[0] != mesh_id or triangle_key not in prepared.triangle_by_key:
+                    raise _invalid("A geometric witness support references a foreign triangle.")
+                supports.add(triangle_key)
+        if not {_key(ref) for ref in triangles}.issubset(supports):
+            raise _invalid("A geometric witness triangle is outside its verified supports.")
+
     for record in list(sources.values()):
         if record.kind != "evidence_geometry":
             continue
         for patch in read(record.artifact_id).get("failed_patches", []):
+            is_witness = patch.get("coverage_mode") == "geometric_witness"
+            if is_witness:
+                ids = patch.get("measurement_ids")
+                if (not isinstance(ids, list) or not ids
+                        or any(not isinstance(mid, str) or mid not in measurements for mid in ids)
+                        or len(set(ids)) != len(ids)):
+                    raise _invalid("A geometric witness has invalid measurement identities.")
             evaluation = evaluations.get(patch.get("evaluation_id"))
             if evaluation is None or evaluation["outcome"] != "fail":
                 raise _invalid("A fixed evidence patch does not belong to a failed evaluation.")
@@ -1935,9 +2013,20 @@ def populate_fact_evidence(project_dir: Path, payload: dict, projection, output_
             scene_ref = aliases.get(patch.get("scene_ref"), patch.get("scene_ref"))
             if scene_ref not in scenes:
                 raise _invalid("A fixed evidence patch references a foreign mesh.")
-            if patch.get("coverage_mode") not in {"failed_samples", "contributing_regions"}:
+            if patch.get("coverage_mode") not in {"failed_samples", "contributing_regions", "geometric_witness"}:
                 raise _invalid("A fixed evidence patch has no trustworthy coverage mode.")
             prepared = scenes[scene_ref]
+            if is_witness:
+                validate_witness(patch, scene_ref, prepared)
+                witness_evaluations.add(patch["evaluation_id"])
+                if patch["triangle_refs"]:
+                    # Only the verified support triangles are drawable. The
+                    # measured segment is neither a red area nor public data.
+                    derived = {key: deepcopy(patch[key]) for key in (
+                        "patch_id", "triangle_refs", "focus_point", "bounds")}
+                    derived.update(scene_ref=scene_ref, coverage_mode="contributing_regions", field_ref=None)
+                    by_evaluation[patch["evaluation_id"]].append(derived)
+                continue
             if any(_key(ref) not in prepared.triangle_by_key for ref in patch.get("triangle_refs", [])):
                 raise _invalid("A fixed evidence patch references a missing triangle.")
             # A finite point can guide a view but cannot turn into an accurate
@@ -2142,7 +2231,7 @@ def populate_fact_evidence(project_dir: Path, payload: dict, projection, output_
         patches = by_evaluation.get(evaluation_id, [])
         # When precise sampled cells are absent, a participating measurement
         # face can only be shown as its yellow calculation range.
-        if not patches:
+        if not patches and evaluation_id not in witness_evaluations:
             refs = [ref for mid in evaluations[evaluation_id]["measurement_ids"]
                     for ref in (measurements[mid].get("evidence") or {}).get("geometry_refs", [])]
             ref_keys = {json.dumps(r, sort_keys=True) for r in refs}

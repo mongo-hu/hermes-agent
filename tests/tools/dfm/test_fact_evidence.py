@@ -224,6 +224,207 @@ def test_exact_cells_are_red_and_geometry_aliases_resolve_without_leaking_ids(ev
     assert "scene.hermes" in (output/"evidence-provenance.json").read_text()
 
 
+@pytest.fixture
+def witness_case(evidence_case):
+    root, output, payload, projection, docs, patch, seal = evidence_case
+    scene, topology = docs["scene.hermes"][1], docs["map.hermes"][1]
+    scene.update(input_sha256="a" * 64, topology_snapshot_ref="topology.private",
+                 render_mesh_snapshot={"render_mesh_snapshot_id": "mesh.private"})
+    topology.update(input_sha256="a" * 64, render_mesh_snapshot_ref="mesh.private",
+                    topology_snapshot={"topology_snapshot_id": "topology.private"})
+    geometry = topology["faces"][0]["geometry_ref"]
+    geometry.update(kind="face", index=1)
+    patch.update(coverage_mode="geometric_witness", field_ref=None,
+                 topology_map_ref="map.worker", topology_snapshot_ref="topology.private",
+                 render_mesh_snapshot_ref="mesh.private", geometry_refs=[deepcopy(geometry)],
+                 witness_segment=[[0, 1, 0], [2, 1, 0]], sample_ids=[])
+    payload["geometric_results"]["results"][0]["evidence"]["field_refs"] = []
+    del docs["field.private"]
+    return evidence_case
+
+
+@pytest.mark.parametrize("include_viewer", [False, True])
+@pytest.mark.parametrize("topology_scene_ref", [False, True])
+def test_geometric_witness_uses_only_verified_triangles_as_yellow_without_scalar_field(
+        witness_case, include_viewer, topology_scene_ref):
+    root, output, payload, projection, docs, patch, seal = witness_case
+    if not topology_scene_ref:
+        del docs["map.hermes"][1]["scene_ref"]  # Actual team producer permits this.
+        patch["surface_normal"] = None  # A finite segment need not yield a normal.
+    sealed = deepcopy(seal())
+    before = deepcopy((projection.document, docs, projection.issue_sources))
+    source_bytes = {row["relative_path"]: (root / row["relative_path"]).read_bytes()
+                    for row in payload["sources"]}
+    document, _ = populate_fact_evidence(root, payload, projection, output, include_viewer=include_viewer)
+    assert (projection.document, docs, projection.issue_sources) == before
+    assert payload == sealed
+    assert all((root / name).read_bytes() == raw for name, raw in source_bytes.items())
+    assert document["issues"][0]["location"]["kind"] == "range"
+    local = document["evidence"][document["issues"][0]["image_index"]]
+    assert "黄色" in local["caption"] and "红色" not in local["caption"]
+    image = Image.open(output / "view-2.png")
+    assert not any(r > 200 and g < 80 and b < 80 for r, g, b, a in image.getdata() if a)
+    if include_viewer:
+        model = document["viewer"]["models"][0]
+        assert model["highlights"] == [{"issue_number": 1, "kind": "range", "triangles": [0]}]
+        assert model["fields"] == []
+        assert all(region["kind"] == "range" for evidence in document["evidence"]
+                   for region in evidence["regions"])
+    public = json.dumps(document)
+    for hidden in ("private", "witness_segment", "geometric_witness", "topology_map_ref"):
+        assert hidden not in public
+
+
+@pytest.mark.parametrize("include_viewer", [False, True])
+@pytest.mark.parametrize("coincident", [False, True])
+def test_point_or_segment_witness_never_falls_back_to_available_measurement_faces(
+        witness_case, include_viewer, coincident):
+    root, output, payload, projection, docs, patch, seal = witness_case
+    patch["triangle_refs"] = []
+    if coincident:
+        patch["witness_segment"] = [[1, 1, 0], [1, 1, 0]]
+    # Keep BOTH linked measurement geometry and a topology face with two
+    # triangles. The old generic fallback would otherwise paint that face.
+    assert payload["geometric_results"]["results"][0]["evidence"]["geometry_refs"]
+    assert len(docs["map.hermes"][1]["faces"][0]["triangle_refs"]) == 2
+    document, _ = populate_fact_evidence(root, seal(), projection, output, include_viewer=include_viewer)
+    assert document["issues"][0]["location"] == {
+        "kind": "unmarked", "text": "未标出：没有可验证的局部定位。"}
+    assert len(document["evidence"]) == 1
+    assert "image_index" not in document["issues"][0]
+    if include_viewer:
+        assert document["viewer"]["models"][0]["highlights"] == []
+        assert all(not evidence["regions"] for evidence in document["evidence"])
+
+
+@pytest.mark.parametrize("damage", [
+    "segment_missing", "segment_one", "segment_three", "endpoint_short", "endpoint_bool",
+    "endpoint_string", "endpoint_nan", "endpoint_inf", "focus_null", "normal_nan",
+    "minimum_missing", "maximum_inf", "bounds_reversed", "field_missing", "field_nonnull",
+    "measurement_empty", "measurement_duplicate", "measurement_unknown", "measurement_unrelated",
+    "evaluation_unknown", "evaluation_pass", "topology_unpinned", "topology_wrong_kind",
+    "topology_id", "scene_topology_id", "mesh_id", "scene_mesh_id", "topology_scene",
+    "scene_input", "topology_input", "second_measurement_input", "support_foreign",
+    "support_full_ref", "support_topology", "support_ambiguous", "outside_support",
+    "triangle_mesh", "triangle_primitive", "triangle_index", "triangle_bool", "topology_bytes",
+])
+def test_geometric_witness_rejects_invalid_coordinates_and_source_association(witness_case, damage):
+    root, output, payload, projection, docs, patch, seal = witness_case
+    topology, scene = docs["map.hermes"][1], docs["scene.hermes"][1]
+    result = payload["geometric_results"]["results"][0]
+    evaluation = payload["evaluations"]["evaluations"][0]
+    if damage == "segment_missing": del patch["witness_segment"]
+    if damage == "segment_one": patch["witness_segment"].pop()
+    if damage == "segment_three": patch["witness_segment"].append([0, 0, 0])
+    if damage == "endpoint_short": patch["witness_segment"][0] = [0, 0]
+    if damage == "endpoint_bool": patch["witness_segment"][0][0] = True
+    if damage == "endpoint_string": patch["witness_segment"][0][0] = "0"
+    if damage == "endpoint_nan": patch["witness_segment"][0][0] = float("nan")
+    if damage == "endpoint_inf": patch["witness_segment"][1][0] = float("inf")
+    if damage == "focus_null": patch["focus_point"] = None
+    if damage == "normal_nan": patch["surface_normal"][0] = float("nan")
+    if damage == "minimum_missing": del patch["bounds"]["minimum"]
+    if damage == "maximum_inf": patch["bounds"]["maximum"][0] = float("inf")
+    if damage == "bounds_reversed": patch["bounds"]["minimum"][0] = 4
+    if damage == "field_missing": del patch["field_ref"]
+    if damage == "field_nonnull": patch["field_ref"] = "invented.field"
+    if damage == "measurement_empty": patch["measurement_ids"] = []
+    if damage == "measurement_duplicate": patch["measurement_ids"] *= 2
+    if damage == "measurement_unknown": payload["geometric_results"]["results"] = []
+    if damage == "measurement_unrelated": evaluation["measurement_ids"] = []
+    if damage == "evaluation_unknown": patch["evaluation_id"] = "unknown"
+    if damage == "evaluation_pass": evaluation["outcome"] = "pass"
+    if damage == "topology_unpinned": payload["result_manifest"]["mesh_refs"].remove("map.hermes")
+    if damage == "topology_wrong_kind": docs["map.hermes"] = ("scalar_field", topology)
+    if damage == "topology_id": topology["topology_snapshot"]["topology_snapshot_id"] = "other"
+    if damage == "scene_topology_id": scene["topology_snapshot_ref"] = "other"
+    if damage == "mesh_id": topology["render_mesh_snapshot_ref"] = "other"
+    if damage == "scene_mesh_id": scene["render_mesh_snapshot"]["render_mesh_snapshot_id"] = "other"
+    if damage == "topology_scene": topology["scene_ref"] = "other"
+    if damage == "scene_input": scene["input_sha256"] = "c" * 64
+    if damage == "topology_input": topology["input_sha256"] = "c" * 64
+    if damage == "second_measurement_input":
+        second = deepcopy(result)
+        second.update(result_id="result.second", input_sha256="c" * 64)
+        payload["geometric_results"]["results"].append(second)
+        evaluation["measurement_ids"].append("result.second")
+        patch["measurement_ids"].append("result.second")
+    if damage == "support_foreign": result["evidence"]["geometry_refs"] = []
+    if damage == "support_full_ref": patch["geometry_refs"][0]["index"] = 99
+    if damage == "support_topology": topology["faces"][0]["geometry_ref"]["index"] = 99
+    if damage == "support_ambiguous": topology["faces"].append(deepcopy(topology["faces"][0]))
+    if damage == "outside_support":
+        topology["faces"][0]["triangle_refs"] = [
+            {**patch["triangle_refs"][0], "triangle_id": 1}]
+    if damage in {"triangle_mesh", "triangle_primitive", "triangle_index", "triangle_bool"}:
+        key, value = {"triangle_mesh": ("render_mesh_snapshot_id", "other"),
+                      "triangle_primitive": ("primitive_id", "other"),
+                      "triangle_index": ("triangle_id", 99),
+                      "triangle_bool": ("triangle_id", True)}[damage]
+        patch["triangle_refs"] = [{**patch["triangle_refs"][0], key: value}]
+    seal()
+    if damage == "topology_bytes": (root / "map.hermes.json").write_text("{}")
+    with pytest.raises(DFMError):
+        populate_fact_evidence(root, payload, projection, output)
+
+
+def test_empty_witness_still_validates_topology_identity(witness_case):
+    root, output, payload, projection, docs, patch, seal = witness_case
+    patch["triangle_refs"] = []
+    docs["map.hermes"][1]["render_mesh_snapshot_ref"] = "foreign"
+    with pytest.raises(DFMError):
+        populate_fact_evidence(root, seal(), projection, output)
+
+
+@pytest.mark.parametrize("mode", ["failed_samples", "contributing_regions"])
+def test_old_coverage_modes_still_require_linked_scalar_fields(evidence_case, mode):
+    root, output, payload, projection, docs, patch, seal = evidence_case
+    patch["coverage_mode"] = mode
+    patch["field_ref"] = None
+    with pytest.raises(DFMError, match="field is not linked"):
+        populate_fact_evidence(root, seal(), projection, output)
+
+
+def test_geometric_witness_can_coexist_with_valid_precise_cells_without_recounting(evidence_case):
+    root, output, payload, projection, docs, patch, seal = evidence_case
+    precise = deepcopy(patch)
+    # Reuse the witness fixture's identity setup without removing the real field.
+    scene, topology = docs["scene.hermes"][1], docs["map.hermes"][1]
+    scene.update(input_sha256="a" * 64, topology_snapshot_ref="topology.private",
+                 render_mesh_snapshot={"render_mesh_snapshot_id": "mesh.private"})
+    topology.update(input_sha256="a" * 64, render_mesh_snapshot_ref="mesh.private",
+                    topology_snapshot={"topology_snapshot_id": "topology.private"})
+    topology["faces"][0]["geometry_ref"].update(kind="face", index=1)
+    patch.update(patch_id="witness.private", coverage_mode="geometric_witness", field_ref=None,
+                 topology_map_ref="map.hermes", topology_snapshot_ref="topology.private",
+                 render_mesh_snapshot_ref="mesh.private", geometry_refs=[deepcopy(topology["faces"][0]["geometry_ref"])],
+                 witness_segment=[[0, 1, 0], [2, 1, 0]], sample_ids=[],
+                 triangle_refs=[{**patch["triangle_refs"][0], "triangle_id": 1}])
+    docs["evidence.private"][1]["failed_patches"].append(precise)
+    document, _ = populate_fact_evidence(root, seal(), projection, output, include_viewer=True)
+    assert len(document["issues"]) == 1
+    assert document["viewer"]["models"][0]["highlights"] == [
+        {"issue_number": 1, "kind": "exact", "triangles": [0]},
+        {"issue_number": 1, "kind": "range", "triangles": [1]}]
+    assert projection.issue_sources == {1: "evaluation.private"}
+
+
+def test_same_witness_support_does_not_merge_two_failed_evaluations(witness_case):
+    root, output, payload, projection, docs, patch, seal = witness_case
+    second = deepcopy(payload["evaluations"]["evaluations"][0])
+    second["evaluation_id"] = "evaluation.second"
+    payload["evaluations"]["evaluations"].append(second)
+    docs["evidence.private"][1]["failed_patches"].append(
+        {**deepcopy(patch), "patch_id": "patch.second", "evaluation_id": "evaluation.second"})
+    projection.document["issues"].append({"number": 2})
+    projection.issue_sources[2] = "evaluation.second"
+    document, _ = populate_fact_evidence(root, seal(), projection, output, include_viewer=True)
+    assert [issue["number"] for issue in document["issues"]] == [1, 2]
+    assert document["viewer"]["models"][0]["highlights"] == [
+        {"issue_number": 1, "kind": "range", "triangles": [0]},
+        {"issue_number": 2, "kind": "range", "triangles": [0]}]
+
+
 def test_optional_viewer_uses_the_same_verified_cells_and_static_camera(evidence_case):
     root, output, payload, projection, docs, patch, seal = evidence_case
     document, files = populate_fact_evidence(root, seal(), projection, output, include_viewer=True)
