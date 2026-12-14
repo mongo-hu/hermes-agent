@@ -10,6 +10,7 @@ from datetime import datetime, timezone
 import hashlib
 import json
 import logging
+import math
 from pathlib import Path
 import os
 import re
@@ -509,10 +510,12 @@ class JobManager:
         recovering: bool = False,
     ) -> None:
         job_key = self._report_job_key(run_id)
+        fact_budget = None
         try:
             initial = self.status(project_id, run_id)
             self.require_report_support(initial)
             if self._is_fact_report(initial):
+                fact_budget = self.config.timeout_seconds
                 self._execute_fact_report(project_id, run_id, token, recovering=recovering)
                 return
             token.raise_if_cancelled()
@@ -559,6 +562,7 @@ class JobManager:
                 exc.code,
                 exc.message,
                 listener_key=job_key,
+                timeout_seconds=fact_budget if exc.code == "report_fact_timeout" else None,
             )
         except Exception:
             if self._closed and self._is_fact_report(self.status(project_id, run_id)):
@@ -1159,7 +1163,10 @@ class JobManager:
                 exc_info=True,
             )
             status = RunStatus.CANCELLED if exc.code == "run_cancelled" else RunStatus.FAILED
-            self._mark_failure(project_id, run_id, status, exc.code, exc.message)
+            self._mark_failure(
+                project_id, run_id, status, exc.code, exc.message,
+                timeout_seconds=exc.details.get("timeout_seconds") if exc.code == "geometry_operation_timeout" else None,
+            )
         except Exception:
             if self._closed and self._is_fact_report(self.status(project_id, run_id)):
                 return
@@ -1428,6 +1435,7 @@ class JobManager:
         message: str,
         *,
         listener_key: str | None = None,
+        timeout_seconds: int | float | None = None,
     ) -> None:
         try:
             updated = self._replace_run(
@@ -1443,12 +1451,63 @@ class JobManager:
                     updated_at=_utc_now(),
                     heartbeat_at=_utc_now(),
                     stage="cancelled" if status is RunStatus.CANCELLED else "failed",
-                    error={"code": code, "message": message},
+                    error={"code": code, "message": (
+                        self._timeout_message(project_id, run, code, timeout_seconds)
+                        if status is RunStatus.FAILED and code in {"geometry_operation_timeout", "report_fact_timeout"}
+                        else message
+                    )},
                 ),
             )
             self._notify(listener_key or run_id, updated)
         except DFMError:
             return
+
+    def _timeout_message(
+        self, project_id: str, run: RunRecord, code: str, limit: int | float | None,
+    ) -> str:
+        # The last progress sample identifies the step, not its duration.
+        # Never infer an unreported Worker deadline from the current settings.
+        if code == "geometry_operation_timeout":
+            action = "几何测量等待"
+            step = {
+                "geometrics.compute.queued": "等待几何测量",
+                "geometrics.compute": "计算几何量",
+                "thin_steel.sections": "薄钢截面测量",
+                "measure_rib_wall_faces": "加强筋壁面测量",
+                "measure_wall_thickness_faces": "壁厚测量",
+                "main_wall_field": "主体壁厚度场计算",
+            }.get(run.stage, "几何测量")
+        else:
+            action = "事实报告构建"
+            step = {
+                STAGE_REPORT_QUEUED: "报告排队",
+                "report_projecting": "整理工程事实",
+                "report_evidence": "渲染定位证据图",
+                STAGE_REPORT_RENDERING: "分页排版与生成事实版",
+                "report_fact_ready": "事实版已就绪",
+            }.get(run.stage, "事实报告生成")
+        try:
+            seconds = float(limit) if type(limit) in (int, float) else 0
+        except OverflowError:
+            seconds = 0
+        budget = f"时限 {seconds:g} 秒" if math.isfinite(seconds) and seconds > 0 else "具体时限未记录"
+        log = "未找到本次运行的日志文件"
+        try:
+            project = self.workspace.project_dir(project_id)
+            root = project / "runs" / run.run_id
+            if root.parent == project / "runs" and root.resolve() == root:
+                for relative in (run.event_log_path, run.worker_stderr_path, run.worker_stdout_path):
+                    if not relative or Path(relative).anchor:
+                        continue
+                    path = (project / relative).resolve()
+                    if (path.parent == root and path.name in {"events.jsonl", "worker.stderr.log", "worker.stdout.log"}
+                            and path.is_file()):
+                        log = f"运行日志：{path}"
+                        break
+        except (OSError, ValueError, RuntimeError):
+            # The failure must still commit if an optional log cannot be resolved.
+            pass
+        return f"{action}超时（{budget}），本次任务已停止。最后进度：{step}。{log}。"
 
     def _advance_stage(
         self,

@@ -3835,6 +3835,12 @@ def _on_tool_progress(
             value = _kwargs.get(key)
             if value is not None:
                 payload[key] = value
+        # DFM viewer failures read the existing message field. Do not
+        # promote arbitrary tool previews or internal diagnostics into it.
+        if (event_type == "background.tool.complete" and name == "dfm_analysis"
+                and payload.get("status") == "failed"
+                and _kwargs.get("dfm_timeout_code") in ("geometry_operation_timeout", "report_fact_timeout")):
+            payload["message"] = payload["preview"]
         _emit(
             "tool.complete" if event_type == "background.tool.complete" else "tool.progress",
             sid,

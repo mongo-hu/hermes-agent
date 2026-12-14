@@ -457,3 +457,15 @@ describe('DFM report progress and early fact preview events', () => {
     })
   })
 })
+
+it('keeps a failed DFM run terminal and shows only its forwarded timeout message', () => {
+  const previous = { manifestPath: 'C:/part/dfm_viewer.json', projectId: 'p', status: 'preview' as const }
+  const message = '几何测量等待超时（时限 900 秒），本次任务已停止。最后进度：薄钢截面测量。'
+  const payload = { name: 'dfm_analysis', project_id: 'p', run_id: 'r', status: 'failed', stage: 'failed',
+    preview: message, text: message, message }
+  expect(dfmViewerTargetFromToolComplete(payload, previous)?.failure?.message).toBe(message)
+  expect(dfmReportProgressFromToolEvent(payload)?.status).toBe('failed')
+  expect(dfmViewerTargetFromToolComplete({ ...payload, project_id: 'other' }, previous)).toBeNull()
+  expect(dfmViewerTargetFromToolComplete({ ...payload, message: undefined }, previous)?.failure?.message)
+    .toBe('分析未完成，请查看对话中的错误详情。')
+})

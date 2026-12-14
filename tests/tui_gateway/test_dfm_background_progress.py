@@ -241,3 +241,39 @@ def test_completed_report_is_presented_from_artifacts_without_llm_turn(tmp_path,
     assert str(html_path) in session["history"][-1]["content"]
     assert any(item[0] == "message.complete" for item in emitted)
     assert session["running"] is False
+
+
+@pytest.mark.parametrize("code,message", [
+    ("geometry_operation_timeout", "几何测量等待超时（时限 900 秒）。"),
+    ("report_fact_timeout", "事实报告构建超时（时限 37 秒）。"),
+    ("geometry_protocol_invalid", "Internal diagnostics must not be promoted."),
+])
+def test_only_dfm_timeouts_reach_viewer_message(tmp_path, monkeypatch, server, code, message):
+    from tools.dfm.contracts import RunRecord, RunStatus
+    from tools.dfm.project.workspace import DFMWorkspace
+    from tools.dfm.service import DFMService
+
+    emitted = []
+    monkeypatch.setattr(server, "_tool_progress_enabled", lambda _sid: True)
+    monkeypatch.setattr(server, "_emit", lambda *args: emitted.append(args))
+    workspace = DFMWorkspace(tmp_path / "workspace")
+    project = workspace.create_project("Timeout preview")
+    service = DFMService(workspace=workspace, reconcile_jobs=False)
+    try:
+        listener = service._tool_progress_listener(project.project_id, {
+            "_tool_call_id": "tool-timeout",
+            "_tool_progress_callback": lambda *args, **kw: server._on_tool_progress("sid", *args, **kw),
+        })
+        listener(RunRecord("run-timeout", "test", "1", RunStatus.FAILED, "now", "now",
+                           stage="failed", error={"code": code, "message": message}))
+        event, sid, payload = emitted[-1]
+        assert (event, sid, payload["status"], payload["is_error"]) == ("tool.complete", "sid", "failed", True)
+        assert payload["project_id"] == project.project_id and payload["run_id"] == "run-timeout"
+        assert "dfm_timeout_code" not in payload
+        if code == "geometry_protocol_invalid":
+            assert "message" not in payload and message not in str(payload)
+            assert payload["preview"].startswith("DFM failed:")
+        else:
+            assert payload["message"] == payload["preview"] == payload["text"] == message
+    finally:
+        service.close()

@@ -4442,6 +4442,14 @@ class DFMService:
                 f"DFM {updated.status.value}: {updated.stage or 'working'} "
                 f"({updated.progress_percent}%, {len(updated.artifacts)} artifacts{latest_text})"
             )
+            timeout = {}
+            if updated.status is RunStatus.FAILED and updated.error:
+                code = updated.error.get("code")
+                message = updated.error.get("message")
+                if (code in ("geometry_operation_timeout", "report_fact_timeout")
+                        and isinstance(message, str) and message.strip()):
+                    preview = message
+                    timeout = {"dfm_timeout_code": code}
             try:
                 progress_callback(
                     "background.tool.complete"
@@ -4490,6 +4498,7 @@ class DFMService:
                         else None
                     ),
                     is_error=updated.status in {RunStatus.FAILED, RunStatus.BLOCKED},
+                    **timeout,
                 )
             except Exception:
                 return

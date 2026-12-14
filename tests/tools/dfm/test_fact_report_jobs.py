@@ -93,6 +93,11 @@ def test_fact_failure_is_explicit_and_preserves_fixed_input(managed_case, monkey
     manager._execute_report(project, run_id, None, CancellationToken())
     run = manager.status(project, run_id)
     assert run.status is RunStatus.FAILED and run.error["code"] == error
+    if error == "report_fact_timeout":
+        assert f"事实报告构建超时（时限 {manager.config.timeout_seconds} 秒）" in run.error["message"]
+        assert "最后进度：整理工程事实" in run.error["message"]
+    else:
+        assert run.error["message"] == "Test failure"
     assert manager._fixed_report_input(run) == source
     assert not any(row.kind == "report_html" for row in run.artifacts)
 
@@ -176,6 +181,13 @@ def test_damaged_registered_fact_is_not_a_missing_image_degradation(managed_case
 
 def test_deadline_includes_final_commit_not_only_browser_work(managed_case, monkeypatch):
     manager, store, project, run_id = _ready(managed_case)
+    manager.config = replace(manager.config, timeout_seconds=37)
+    log = store.project_dir / "runs" / run_id / "events.jsonl"
+    log.write_text("{}", encoding="utf-8")
+    store.update(lambda current: replace(current, runs=[
+        replace(item, event_log_path=log.relative_to(store.project_dir).as_posix())
+        for item in current.runs
+    ]))
     clock = [time.monotonic()]
     monkeypatch.setattr("tools.dfm.runtime.jobs.time.monotonic", lambda: clock[0])
     def late(*args, **kwargs):
@@ -186,6 +198,8 @@ def test_deadline_includes_final_commit_not_only_browser_work(managed_case, monk
     manager._execute_report(project, run_id, None, CancellationToken())
     run = manager.status(project, run_id)
     assert run.status is RunStatus.FAILED and run.error["code"] == "report_fact_timeout"
+    assert "事实报告构建超时（时限 37 秒）" in run.error["message"]
+    assert str(log.resolve()) in run.error["message"]
     assert not any(row.kind in {"report_html", "report_fact_html"} for row in run.artifacts)
 
 
