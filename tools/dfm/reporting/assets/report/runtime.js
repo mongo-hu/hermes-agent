@@ -823,6 +823,16 @@
     return x;
   }
 
+  function groupConclusion(groups) {
+    if (!groups.every(group => group.group_unmet_count > 0)) return '存在未满足的条件';
+    const count = '两三四五六七八九十'[groups.length - 2] || `${groups.length} `;
+    return `${count}组都有未满足的条件`;
+  }
+
+  function groupLogic(issue, groups) {
+    return groups.length > 1 ? '满足任一组' : issue.logic_text || '须同时满足';
+  }
+
   function card(issue,part,measurement=false){
     issue=presentationIssue(issue);
     const root=E('article','card issue-card'+(part.span===2?' wide':part.span===3?' full':'')+(measurement?' measure-card':''));
@@ -836,9 +846,9 @@
     const summary=()=>{
       const box=E('div','card-summary');
       if(groups.length){
-        const logic=issue.logic_text||issue.judgment?.text||'须同时满足',row=append(E('div','h ac g8'),E('span','tag',logic));
+        const logic=issue.logic_text||issue.judgment?.text||groupLogic(issue,groups),row=append(E('div','h ac g8'),E('span','tag',logic));
         if(groups.length===1&&groups[0].hint)row.append(E('span','f11 i3',groups[0].hint));box.append(row);
-        if(groups.length>1&&!(part.span===1&&groups.reduce((n,g)=>n+arr(g.conditions).length,0)<=3)){const failed=groups.filter(g=>g.group_unmet_count>0).length,conclusion=E('div','b7 f16',issue.judgment?.result_text||(failed===groups.length?'两组都有未满足的条件':'存在未满足的条件'));conclusion.style.lineHeight='1.4';box.append(conclusion);}
+        if(groups.length>1&&!(part.span===1&&groups.reduce((n,g)=>n+arr(g.conditions).length,0)<=3)){const conclusion=E('div','b7 f16',issue.judgment?.result_text||groupConclusion(groups));conclusion.style.lineHeight='1.4';box.append(conclusion);}
       }else if(!arr(part.flow_fields).includes('judgment')){
         if(issue.gate)box.append(append(E('div','jt'),tierStrip(issue.gate),chart(issue.judgment,false,part.chart_variant)));
         else box.append(chart(issue.judgment,false,part.chart_variant));
@@ -851,7 +861,7 @@
       const p=image(issue.image_index,'未提供可靠局部图','vis image-box card-first-image');if(part.image_height)p.style.height=`calc(${part.image_height}*var(--u))`;return p;
     };
     const continuation=()=>E('div','nxt mt-a continuation-note',`接下页：还有 ${part.remaining} 条，其中未满足 ${part.remaining_unmet} 条`);
-    if(part.continued&&pageRows.length){const first=pageRows.find(r=>r.group>=0);if(first)main.append(E('div','f12 i2',`${issue.logic_text||'须同时满足'} › ${first.group_label}（续） · ${first.logic_text||'须同时满足'}`));}
+    if(part.continued&&pageRows.length){const first=pageRows.find(r=>r.group>=0);if(first)main.append(E('div','f12 i2',`${groupLogic(issue,groups)} › ${first.group_label}（续） · ${first.logic_text||'须同时满足'}`));}
     if(part.span===3){
       const cols=E('div','ftop full-columns'+(part.continued?' continued':''));
       if(!part.continued){const left=append(E('div','fcol full-column'),picture(),summary());const n=notes();if(issue.summary_text&&!arr(part.flow_fields).includes('summary_text')&&n.firstElementChild)left.append(n.firstElementChild);if(n.childNodes.length){n.classList.add('mt-a');left.append(n);}cols.append(left);}
@@ -1888,10 +1898,9 @@
       const groups=arr(issue.condition_groups);
       if(cp.span>1&&groups.length){
         back.classList.add('wb');const left=append(E('div','dkl'),heading,number,part,check),right=E('div','dkr');
-        const failed=groups.filter(g=>g.group_unmet_count>0).length;
-        const conclusion=groups.length===2&&failed===2?'两组都有未满足的条件':failed===groups.length?`${failed} 组都有未满足的条件`:'存在未满足的条件';
+        const conclusion=groupConclusion(groups);
         append(left,append(E('div','dkcl mt-a'),E('span','k','结论'),E('span','dkcc',conclusion)),footer);
-        right.append(E('div','dkm','判定方式：'+(issue.logic_text||'须同时满足')));
+        right.append(E('div','dkm','判定方式：'+groupLogic(issue,groups)));
         const boxes=E('div','dkgs');
         groups.forEach((g,gi)=>{
           const all=arr(g.conditions),rows=visibleRows.filter(r=>r.group===gi);if(!rows.length)return;

@@ -203,6 +203,45 @@ def test_large_ring_mounts_visible_neighbors_only_and_does_not_run_when_idle(bro
         context.close()
 
 
+@pytest.mark.parametrize("count, logic, conclusion", [
+    (1, "须同时满足", None),
+    (2, "满足任一组", "两组都有未满足的条件"),
+    (4, "满足任一组", "四组都有未满足的条件"),
+])
+def test_group_logic_uses_the_whole_issue_across_cards_and_ring(browser, count, logic, conclusion):
+    document, plan = _fixture(2, mixed=True)
+    issue = document["issues"][0]
+    issue["judgment"] = {"kind": "conditions"}
+    rows = []
+    for index in range(count):
+        row = {"label": "壁厚", "measured_text": "1 mm", "requirement_text": "≥ 2 mm", "state": "fail"}
+        group = {"label": f"条件组{index + 1}", "logic_text": "组内同时满足",
+                 "group_unmet_count": 2, "conditions": [row, row]}
+        issue["condition_groups"].append(group)
+        rows.extend({**row, "group": index, "group_label": group["label"],
+                     "logic_text": group["logic_text"], "row": n} for n in range(2))
+    plan["pages"][0]["cards"][0]["columns"] = [rows[:-1]]
+    plan["pages"][1]["cards"][0]["rows"] = rows[-1:]
+    context, page = _open(browser, 2, mixed=True, fixture=(document, plan))
+    try:
+        cards = page.locator("#reportPages .issue-card")
+        if conclusion:
+            assert conclusion in cards.first.locator(".card-summary").inner_text()
+        assert cards.last.locator(".card-main").inner_text().startswith(
+            f"{logic} › 条件组{count}（续） · 组内同时满足")
+        page.locator("#cardRing").click()
+        page.evaluate("reportRuntime.cardRing.setView('out')")
+        _idle(page)
+        backs = page.locator(".report-ring-page .dkb")
+        assert backs.count() == 2
+        for back in backs.all():
+            assert back.locator(".dkm").inner_text() == "判定方式：" + logic
+            if conclusion:
+                assert back.locator(".dkcc").inner_text() == conclusion
+    finally:
+        context.close()
+
+
 def test_overflowing_summary_keeps_group_and_part_counts_and_full_front(browser):
     document, plan = _fixture(4, mixed=True)
     issue = document["issues"][0]
