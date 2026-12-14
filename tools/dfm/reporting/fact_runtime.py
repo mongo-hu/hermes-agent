@@ -1,0 +1,259 @@
+"""Build an immutable factual report in a bounded, project-owned subprocess.
+
+This module does not write the project manifest. JobManager registers a fully
+validated candidate and commits the final report in separate atomic updates.
+"""
+from __future__ import annotations
+
+from datetime import datetime, timezone
+import hashlib
+import json
+from pathlib import Path
+import subprocess
+import sys
+import time
+from uuid import uuid4
+
+from ..contracts import ArtifactRecord, RunRecord
+from ..errors import DFMError
+from .bounded_process import BoundedProcessCancelled, run_bounded
+from .report_input import read_report_input
+
+
+FACT_KINDS = {"html": "report_fact_html", "pdf": "report_fact_pdf", "page_plan": "dfm_report_pages"}
+FALLBACK_KINDS = {status: {key: f"report_fact_{status}_{key}" for key in FACT_KINDS}
+                  for status in ("failed", "timeout")}
+RESOURCE_KINDS = frozenset({"report_evidence_image", "report_evidence_metadata", "report_fact_document",
+                          "report_ai_content", *(kind for pair in FALLBACK_KINDS.values() for kind in pair.values())})
+CANDIDATE_KINDS = frozenset({*FACT_KINDS.values(), *RESOURCE_KINDS})
+SOURCE_FAILURE_CODES = frozenset({"report_input_invalid", "report_candidate_invalid", "artifact_invalid",
+    "artifact_hash_mismatch", "report_evidence_invalid", "report_presentation_sources_invalid",
+    "report_presentation_sources_missing", "report_projection_invalid", "report_version_unsupported"})
+_MEDIA = {"html": "text/html", "pdf": "application/pdf", "page_plan": "application/json"}
+_CHILD_BOOTSTRAP = """import contextlib,json,sys
+r=json.load(sys.stdin)
+sys.path[:0]=r.pop('python_path')
+# Optional geometry/PDF dependencies may print import diagnostics. Keep them
+# out of the single JSON control message, without ignoring malformed output.
+with contextlib.redirect_stdout(sys.stderr):
+    try:
+        from tools.dfm.reporting.fact_runtime import build_in_process
+        result=build_in_process(r)
+    except Exception as exc:
+        import traceback
+        traceback.print_exc()
+        result={'error': {'code': getattr(exc,'code','report_fact_failed')}}
+print(json.dumps(result,ensure_ascii=True))
+"""
+
+
+def input_identity(artifact: ArtifactRecord) -> str:
+    return "report-input:" + artifact.sha256
+
+
+def build_in_process(request: dict) -> dict:
+    """Private worker entry; the parent supplies stdin only after Job assignment."""
+    from .fact_document import project_fact_document
+    from .fact_evidence import populate_fact_evidence
+    from .fact_renderer import render_fact_document
+    from .fact_interpretation import apply_interpretation
+
+    project_dir = Path(request["project_dir"]).resolve()
+    output_dir = Path(request["output_dir"]).resolve()
+    artifact = ArtifactRecord.from_dict(request["input"])
+    allowed = project_dir / "runs" / artifact.run_id / "artifacts" / "report_candidates"
+    if not output_dir.is_relative_to(allowed.resolve()):
+        raise DFMError("report_candidate_invalid", "Report candidates must belong to this Run.")
+    progress_file_raw = request.get("progress_file")
+    progress_file = Path(progress_file_raw).resolve() if progress_file_raw else None
+    if progress_file is not None and not progress_file.is_relative_to(allowed.resolve()):
+        progress_file = None
+
+    def report_progress(stage: str, percent: int) -> None:
+        if progress_file is None:
+            return
+        try:
+            progress_file.parent.mkdir(parents=True, exist_ok=True)
+            tmp = progress_file.with_suffix(".tmp")
+            tmp.write_text(json.dumps({"stage": stage, "percent": int(percent)}), encoding="utf-8")
+            tmp.replace(progress_file)
+        except OSError:
+            pass
+
+    def _load_base_document() -> dict:
+        source = ArtifactRecord.from_dict(request["base_document"])
+        path = (project_dir / source.relative_path).resolve()
+        if (source.run_id != artifact.run_id or source.logical_id != input_identity(artifact)
+                or source.kind != "report_fact_document" or not path.is_relative_to(allowed.resolve())):
+            raise DFMError("report_candidate_invalid", "AI解读的事实来源不符。")
+        raw = path.read_bytes()
+        if len(raw) != source.size_bytes or hashlib.sha256(raw).hexdigest() != source.sha256:
+            raise DFMError("report_candidate_invalid", "AI解读的事实来源已损坏。")
+        return json.loads(raw)
+
+    payload = read_report_input(project_dir, artifact)
+    output_dir.mkdir(parents=True, exist_ok=False)
+    include_black_pdf = bool(request.get("include_black_pdf", False))
+    fallback_status = request.get("fallback_status")
+    if request.get("interpretation") is not None:
+        report_progress("report_finalizing", 99)
+        document = apply_interpretation(_load_base_document(), status="generated", content=request["interpretation"])
+        content_path = output_dir / "interpretation.json"
+        content_path.write_text(json.dumps(request["interpretation"], ensure_ascii=False), encoding="utf-8")
+        evidence_files = [{"path": str(content_path), "kind": "report_ai_content", "media": "application/json"}]
+        rendered = render_fact_document(document, output_dir, include_black_pdf=include_black_pdf)
+    elif fallback_status in FALLBACK_KINDS:
+        report_progress("report_finalizing", 99)
+        document = apply_interpretation(_load_base_document(), status=fallback_status)
+        evidence_files = []
+        rendered = render_fact_document(document, output_dir, include_black_pdf=include_black_pdf)
+    else:
+        report_progress("report_projecting", 91)
+        projection = project_fact_document(payload)
+        document, evidence_files = populate_fact_evidence(
+            project_dir, payload, projection, output_dir, include_viewer=True,
+            progress_callback=report_progress,
+        )
+        document_path = output_dir / "report_document.json"
+        document_path.write_text(json.dumps(document, ensure_ascii=False, allow_nan=False), encoding="utf-8")
+        evidence_files.append({"path": str(document_path), "kind": "report_fact_document", "media": "application/json"})
+        rendered = render_fact_document(
+            document, output_dir, include_black_pdf=include_black_pdf,
+            progress_callback=report_progress,
+        )
+        if request.get("pre_render_fallbacks"):
+            for status, kinds in FALLBACK_KINDS.items():
+                fallback = render_fact_document(
+                    apply_interpretation(document, status=status),
+                    output_dir / status,
+                    include_black_pdf=include_black_pdf,
+                )
+                evidence_files.extend({"path": str(fallback[key]), "kind": kind, "media": _MEDIA[key]}
+                                      for key, kind in kinds.items())
+    return {**{key: str(rendered[key]) for key in FACT_KINDS}, "resources": evidence_files}
+
+
+def generate_fact_candidate(project_dir: Path, run: RunRecord, input_artifact: ArtifactRecord,
+                            *, deadline: float, cancellation, ai_enabled: bool = False,
+                            interpretation: dict | None = None,
+                            base_document: ArtifactRecord | None = None,
+                            fallback_status: str | None = None,
+                            on_progress=None) -> list[ArtifactRecord]:
+    """Validate fixed inputs and build facts; no AI or mutable report state file."""
+    read_report_input(project_dir, input_artifact, run=run)
+    cancellation.raise_if_cancelled()
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        raise DFMError("report_fact_timeout", "事实报告构建超出运行时限。")
+    output_dir = project_dir / "runs" / run.run_id / "artifacts" / "report_candidates" / uuid4().hex
+    request = {"project_dir": str(project_dir.resolve()), "output_dir": str(output_dir.resolve()),
+               "input": input_artifact.to_dict(), "python_path": sys.path, "ai_enabled": ai_enabled}
+    if interpretation is not None:
+        if base_document is None:
+            raise DFMError("report_candidate_invalid", "AI解读缺少已登记的事实文档。")
+        request.update(interpretation=interpretation, base_document=base_document.to_dict())
+    elif fallback_status is not None:
+        if fallback_status not in FALLBACK_KINDS or base_document is None:
+            raise DFMError("report_candidate_invalid", "AI回退渲染缺少已登记的事实文档。")
+        request.update(fallback_status=fallback_status, base_document=base_document.to_dict())
+    progress_file = None
+    run_kwargs = {}
+    if on_progress is not None:
+        progress_file = output_dir.parent / f".progress-{output_dir.name}.json"
+        request["progress_file"] = str(progress_file.resolve())
+        last_sent = [None]
+
+        def _poll_progress() -> None:
+            try:
+                if not progress_file.is_file():
+                    return
+                data = json.loads(progress_file.read_text(encoding="utf-8"))
+                stage = data.get("stage")
+                percent = data.get("percent")
+                if isinstance(stage, str) and isinstance(percent, int) and (stage, percent) != last_sent[0]:
+                    last_sent[0] = (stage, percent)
+                    on_progress(stage, percent)
+            except (OSError, ValueError, TypeError):
+                pass
+
+        run_kwargs["on_tick"] = _poll_progress
+    # Waiting for stdin is deliberate: Windows Job membership is installed
+    # before this worker can start font tools or any browser descendants.
+    try:
+        result = run_bounded([sys.executable, "-c", _CHILD_BOOTSTRAP],
+                             input=json.dumps(request, ensure_ascii=True), timeout=remaining,
+                             cancelled=lambda: cancellation.is_cancelled, **run_kwargs)
+    except subprocess.TimeoutExpired as exc:
+        raise DFMError("report_fact_timeout", "事实报告构建超出运行时限。") from exc
+    except BoundedProcessCancelled as exc:
+        raise DFMError("run_cancelled", "事实报告构建已停止。") from exc
+    except OSError as exc:
+        raise DFMError("report_renderer_unavailable", "无法启动受控报告渲染进程。") from exc
+    finally:
+        if progress_file is not None:
+            try:
+                progress_file.unlink(missing_ok=True)
+            except OSError:
+                pass
+    if result.stderr or result.returncode:
+        # Diagnostics stay in the engineering directory, never in the HTML.
+        output_dir.mkdir(parents=True, exist_ok=True)
+        (output_dir / "render.stderr.log").write_text(result.stderr, encoding="utf-8")
+    if result.returncode:
+        raise DFMError("report_fact_failed", "事实报告生成失败，工程诊断已保留。")
+    try:
+        files = json.loads(result.stdout)
+        if isinstance(files, dict) and set(files) == {"error"}:
+            code = files["error"].get("code")
+            if code in SOURCE_FAILURE_CODES:
+                raise DFMError(code, "报告固定来源校验失败；诊断保留在工程目录。")
+            raise DFMError("report_fact_failed", "报告生成失败；工程诊断已保留。")
+        if not isinstance(files, dict) or set(files) != {*FACT_KINDS, "resources"}:
+            raise ValueError("Incomplete candidate")
+        artifacts = []
+        records = [{"path": files[key], "kind": kind, "media": _MEDIA[key], "role": key}
+                   for key, kind in FACT_KINDS.items()]
+        for resource in files["resources"]:
+            if resource["kind"] not in RESOURCE_KINDS:
+                raise ValueError("Unknown derived resource")
+            records.append(resource)
+        seen = set()
+        for record in records:
+            path = Path(record["path"]).resolve()
+            kind, key = record["kind"], record.get("role")
+            if not path.is_relative_to(output_dir.resolve()) or not path.is_file():
+                raise ValueError("Foreign candidate file")
+            if path in seen:
+                raise ValueError("Duplicate candidate path")
+            seen.add(path)
+            raw = path.read_bytes()
+            if not raw:
+                raise ValueError("Empty candidate file")
+            if (key == "pdf" or kind.endswith("_pdf")) and not raw.startswith(b"%PDF-"):
+                raise ValueError("Invalid PDF")
+            if (key == "page_plan" or kind.endswith("_page_plan")) and not isinstance(json.loads(raw), dict):
+                raise ValueError("Invalid page plan")
+            artifacts.append(ArtifactRecord(
+                "artifact_" + uuid4().hex, kind, path.relative_to(project_dir.resolve()).as_posix(), record["media"],
+                datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"),
+                run_id=run.run_id, logical_id=input_identity(input_artifact),
+                size_bytes=len(raw), sha256=hashlib.sha256(raw).hexdigest(),
+            ))
+        return artifacts
+    except (OSError, ValueError, TypeError, KeyError) as exc:
+        raise DFMError("report_candidate_invalid", "报告候选文件不完整或来源不符。") from exc
+
+
+def choose_fact_fallback(candidates: list[ArtifactRecord], status: str) -> list[ArtifactRecord]:
+    """Select a validated immutable HTML/PDF/page-plan triple, without rendering."""
+    kinds = FALLBACK_KINDS.get(status)
+    if kinds is None:
+        return [row for row in candidates if row.kind in FACT_KINDS.values()]
+    selected = []
+    for key, kind in kinds.items():
+        matching = [row for row in candidates if row.kind == kind]
+        if len(matching) != 1:
+            raise DFMError("report_candidate_invalid", "AI回退候选缺失或重复。")
+        from dataclasses import replace
+        selected.append(replace(matching[0], kind=FACT_KINDS[key]))
+    return selected

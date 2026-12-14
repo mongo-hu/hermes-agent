@@ -106,7 +106,7 @@ export const $sessionPreviewRegistry = atom<SessionPreviewRegistry>(loadSessionP
 
 export const $dfmReportRecord = computed(
   [$sessionPreviewRegistry, $selectedStoredSessionId, $activeSessionId],
-  (_registry, storedId, runtimeId) => getSessionDfmReportRecord(storedId || runtimeId)
+  (_registry, storedId, runtimeId) => getSessionDfmReportRecord(storedId) ?? getSessionDfmReportRecord(runtimeId)
 )
 
 $sessionPreviewRegistry.subscribe(persistSessionPreviewRegistry)
@@ -377,7 +377,22 @@ export function registerDfmReport(
 
   if (existing && JSON.stringify(existing.normalized) === JSON.stringify(normalized)) return existing
 
-  return registerSessionPreview(id, normalized, 'tool-result', report.path)
+  const registered = registerSessionPreview(id, normalized, 'tool-result', report.path)
+  // If the user already opened the early fact preview for this exact run, seamlessly
+  // switch the active preview to the final report once registered.
+  const active = $previewTarget.get()
+  if (
+    active?.dfmReport &&
+    active.dfmReport.sessionId === id &&
+    active.dfmReport.projectId === report.projectId &&
+    active.dfmReport.runId === report.runId &&
+    active.dfmReport.isFactPreview &&
+    !report.isFactPreview &&
+    registered
+  ) {
+    $previewTarget.set(registered.normalized)
+  }
+  return registered
 }
 
 export function getSessionDfmReportRecord(sessionId: string | null | undefined): SessionPreviewRecord | null {

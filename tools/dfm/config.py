@@ -69,6 +69,9 @@ class DFMConfig:
     geometry_job_poll_interval_ms: int = 100
     drawing_enabled: bool = True
     geometry_backend: str = GEOMETRY_BACKEND_OCCT_CPP_EXTERNAL
+    report_enabled: bool = False
+    report_ai_enabled: bool = True
+    report_ai_budget_seconds: int = 180
 
     @property
     def geometry_analyzer_key(self) -> str:
@@ -118,6 +121,15 @@ def load_dfm_config(config: Mapping[str, Any] | None = None) -> DFMConfig:
     drawing_enabled = _nested(
         config, "dfm", "drawing", "enabled", default=defaults.drawing_enabled
     )
+    report_config = _nested(config, "dfm", "report", default={})
+    if not isinstance(report_config, Mapping):
+        raise DFMError("config_invalid", "dfm.report must be a mapping.")
+    report_enabled = report_config.get("enabled", defaults.report_enabled)
+    if not isinstance(report_enabled, bool):
+        raise DFMError("config_invalid", "dfm.report.enabled must be boolean.")
+    report_ai_enabled = report_config.get("ai_enabled", defaults.report_ai_enabled)
+    if not isinstance(report_ai_enabled, bool):
+        raise DFMError("config_invalid", "dfm.report.ai_enabled must be boolean.")
     geometry_backend = _nested(
         config, "dfm", "geometry", "backend", default=defaults.geometry_backend
     )
@@ -190,6 +202,12 @@ def load_dfm_config(config: Mapping[str, Any] | None = None) -> DFMConfig:
         )
         max_markers_path = "dfm.evidence.max_rendered_findings"
     return DFMConfig(
+        report_enabled=report_enabled,
+        report_ai_enabled=report_ai_enabled,
+        report_ai_budget_seconds=_positive_int(
+            report_config.get("ai_budget_seconds", defaults.report_ai_budget_seconds),
+            "dfm.report.ai_budget_seconds",
+        ),
         runtime_python=runtime_python.strip(),
         default_process=normalized_process,
         max_concurrent_runs=_positive_int(

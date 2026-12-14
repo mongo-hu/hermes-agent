@@ -59,6 +59,10 @@ from .feature_exclusions import (
 )
 from .ontology import BackgroundOntologySync, LocalOntologyStore, OntologySynchronizer
 from .ontology.catalog_contract import catalog_feature_kind
+from .report_catalog import require_report_support, select_report_metadata
+from .reporting.presentation_sources import freeze_report_presentation_sources
+from .reporting.display_name import validate_report_display_name, validate_frozen_display_name
+from .reporting.report_sources import freeze_report_discovery_sources
 from .runtime.plan_wait import plan_wait_details
 from .project.inputs import InputRegistrar
 from .project.manifest import ManifestStore
@@ -3424,6 +3428,29 @@ class DFMService:
         """Return UI metadata for one pending ontology-driven question."""
         return self.clarification_metadata_batch(project_id, [fact_name])[fact_name]
 
+    def analysis_clarification_context(self, project_id: str) -> dict[str, Any] | None:
+        """Read a fresh batch form without reconciling or writing project state."""
+        from tools.clarify_tool import _dfm_analysis_batch_context
+
+        manifest = self._store(project_id).load()
+        if self._open_clarifications(manifest, phase="discovery"):
+            return None
+        snapshot = self._latest_discovery_snapshot(manifest)
+        if snapshot is None:
+            return None
+        context = _dfm_analysis_batch_context(self, project_id, {
+            "process": manifest.process,
+            "open_clarifications": [
+                item.to_dict() for item in self._open_clarifications(manifest, phase="analysis")
+            ],
+        })
+        if context is not None and (
+            context.get("revision") != manifest.revision
+            or context.get("snapshot_id") != snapshot.snapshot_id
+        ):
+            raise DFMError("manifest_conflict", "DFM review changed while refreshing the form.")
+        return context
+
     def clarification_metadata_batch(self, project_id: str, fact_names: list[str]) -> dict[str, dict[str, Any]]:
         """Read one committed revision for the entire question batch."""
         if not fact_names:
@@ -3797,11 +3824,15 @@ class DFMService:
                         or (feature_kind == "*" and item.kind in selector.get("feature_kinds", [])))
                 ]
 
+            # The same snapshot is consulted for every bound operand. Only
+            # membership uses this index; candidate traversal stays ordered.
+            snapshot_ids = frozenset(snapshot.feature_refs)
+
             def relationship_refs(feature):
                 refs: set[str] = set()
 
                 def collect(value):
-                    if isinstance(value, str) and value in snapshot.feature_refs:
+                    if isinstance(value, str) and value in snapshot_ids:
                         refs.add(value)
                     elif isinstance(value, dict):
                         for nested in value.values():
@@ -3829,7 +3860,7 @@ class DFMService:
                 for primary in primary_candidates:
                     selected_additional = []
                     complete = True
-                    related = relationship_refs(primary)
+                    related = relationship_refs(primary) if binding.additional_operands else ()
                     for operand in binding.additional_operands:
                         operand_candidates = candidates(
                             selector_map.get(operand.alias, {})
@@ -4038,6 +4069,8 @@ class DFMService:
         project_id: str,
         run_id: str,
         wait_seconds: object = 0,
+        *,
+        on_update: Callable[[RunRecord], None] | None = None,
     ) -> dict[str, Any]:
         """Return the complete deterministic Runtime when Agent editing can begin."""
 
@@ -4059,6 +4092,7 @@ class DFMService:
             run = self.jobs.status(project_id, run_id)
             if run.status not in {RunStatus.QUEUED, RunStatus.RUNNING}:
                 break
+            self.jobs.require_report_support(run)
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 return {
@@ -4115,6 +4149,23 @@ class DFMService:
                 {"run_id": run_id, "status": run.status.value},
             )
 
+        self.jobs.require_report_support(run)
+        if (run.plan_snapshot or {}).get("report_metadata") is not None:
+            self.jobs.start_report(project_id, run_id, on_update=on_update)
+            while True:
+                context = self.jobs.report_interpretation_context(project_id, run_id)
+                current = self.jobs.status(project_id, run_id)
+                if context is not None:
+                    return {"ok": True, "project_id": project_id, "ready": True, "complete": False,
+                            "next_action": "render_html", "interpretation_context": context["context"],
+                            "remaining_seconds": context["remaining_seconds"],
+                            "run": self._report_run_dict(current)}
+                if current.status is not RunStatus.REPORTING or time.monotonic() >= deadline:
+                    complete = current.status is not RunStatus.REPORTING
+                    return {"ok": True, "project_id": project_id, "ready": False, "complete": complete,
+                            "next_action": "result" if current.status is RunStatus.SUCCEEDED else "status" if complete else "report_context",
+                            "run": self._report_run_dict(current)}
+                time.sleep(min(0.05, max(0, deadline - time.monotonic())))
         runtime_artifact = next(
             (
                 item
@@ -4184,6 +4235,16 @@ class DFMService:
                 "complete": True,
                 "next_action": "result",
             }
+        self.jobs.require_report_support(run)
+        if (run.plan_snapshot or {}).get("report_metadata") is not None:
+            accepted = self.jobs.submit_report_interpretation(
+                project_id, run_id, llm_content, on_update=on_update
+            )
+            current = self.jobs.status(project_id, run_id)
+            return {"ok": True, "project_id": project_id, "accepted": accepted,
+                    "complete": current.status is not RunStatus.REPORTING,
+                    "next_action": "result" if current.status is RunStatus.SUCCEEDED else "status",
+                    "run": self._report_run_dict(current)}
         if run.status not in {
             RunStatus.REPORTING,
             RunStatus.SUCCEEDED,
@@ -4336,8 +4397,10 @@ class DFMService:
         self,
         project_id: str,
         params: dict[str, Any],
-    ) -> Callable[[RunRecord], None]:
+    ) -> Callable[[RunRecord], None] | None:
         progress_callback = params.get("_tool_progress_callback")
+        if not callable(progress_callback):
+            return None
         tool_call_id = str(params.get("_tool_call_id") or "")
 
         def on_update(updated: RunRecord) -> None:
@@ -4366,6 +4429,14 @@ class DFMService:
                 ),
                 None,
             )
+            fact_html_report = next(
+                (
+                    item
+                    for item in reversed(updated.artifacts)
+                    if item.kind == "report_fact_html"
+                ),
+                None,
+            )
             latest_text = (
                 f", latest {latest.kind}: {latest.relative_path}"
                 if latest is not None
@@ -4375,6 +4446,14 @@ class DFMService:
                 f"DFM {updated.status.value}: {updated.stage or 'working'} "
                 f"({updated.progress_percent}%, {len(updated.artifacts)} artifacts{latest_text})"
             )
+            timeout = {}
+            if updated.status is RunStatus.FAILED and updated.error:
+                code = updated.error.get("code")
+                message = updated.error.get("message")
+                if (code in ("geometry_operation_timeout", "report_fact_timeout")
+                        and isinstance(message, str) and message.strip()):
+                    preview = message
+                    timeout = {"dfm_timeout_code": code}
             try:
                 progress_callback(
                     "background.tool.complete"
@@ -4412,12 +4491,229 @@ class DFMService:
                         if html_report is not None
                         else None
                     ),
+                    report_fact_html=(
+                        str(
+                            (
+                                self.workspace.project_dir(project_id)
+                                / fact_html_report.relative_path
+                            ).resolve()
+                        )
+                        if fact_html_report is not None
+                        else None
+                    ),
                     is_error=updated.status in {RunStatus.FAILED, RunStatus.BLOCKED},
+                    **timeout,
                 )
             except Exception:
                 return
 
         return on_update
+
+    def _prepare_confirmed_fact(self, manifest: ProjectManifest, params: dict[str, Any], cache=None) -> FactRecord:
+        """Use the same validation for individual and atomic form answers."""
+        cache = {} if cache is None else cache
+        def cached(key, build):
+            if key not in cache:
+                cache[key] = build()
+            return cache[key]
+        name, check_id, referenced_feature_id = self._fact_scope_reference(
+            str(params.get("fact_name") or "")
+        )
+        explicit_feature_id = str(params.get("feature_id") or "").strip() or None
+        if (
+            explicit_feature_id
+            and referenced_feature_id
+            and explicit_feature_id != referenced_feature_id
+        ):
+            raise DFMError(
+                "fact_invalid",
+                "feature_id conflicts with the scoped fact reference.",
+            )
+        feature_id = explicit_feature_id or referenced_feature_id
+        if not name:
+            raise DFMError("fact_invalid", "fact_name is required.")
+
+        raw_value = params.get("fact_value")
+        normalized_value = self._normalize_fact_value(name, raw_value)
+        if name == "process":
+            if check_id or feature_id:
+                raise DFMError(
+                    "fact_invalid",
+                    "process cannot be Check- or Feature-scoped.",
+                )
+            self.process_registry.get(normalized_value)
+        else:
+            process = str(manifest.process or self.config.default_process)
+            snapshot = next(
+                (
+                    item
+                    for item in reversed(manifest.discovery_snapshots)
+                    if item.status == "frozen"
+                ),
+                None,
+            )
+            if check_id and (
+                name not in self._CHECK_SCOPED_FACTS.get(process, ())
+                or snapshot is None
+                or check_id
+                not in cached(("checks", process), lambda: self._applicable_analysis_check_ids(manifest, snapshot))
+            ):
+                raise DFMError(
+                    "fact_invalid",
+                    "This factor is not required by the discovered Check.",
+                    {"fact_name": name, "check_id": check_id},
+                )
+            if feature_id:
+                requirement = next(
+                    (
+                        item
+                        for item in cached(("requirements", process),
+                            lambda: self.process_registry.get(process).fact_requirements())
+                        if self._canonical_fact_name(item.name) == name
+                    ),
+                    None,
+                )
+                feature_ref = f"{name}@{check_id}" if check_id else name
+                allowed_feature_ids = cached(("features", feature_ref),
+                    lambda: self.clarification_feature_refs(manifest.project_id, feature_ref, manifest=manifest))
+                if (
+                    requirement is None
+                    or requirement.impact_scope != "特征实例级"
+                    or feature_id not in allowed_feature_ids
+                ):
+                    raise DFMError(
+                        "fact_invalid",
+                        "This factor is not required by the discovered Feature instance.",
+                        {"fact_name": name, "feature_id": feature_id},
+                    )
+            choices = (
+                ()
+                if name == "pull_dir"
+                else cached(("choices", process, name, check_id), lambda: self.clarification_choices(
+                    process, f"{name}@{check_id}" if check_id else name
+                ))
+            )
+            if check_id and not choices:
+                raise DFMError(
+                    "fact_invalid",
+                    "The discovered Check has no published choices for this factor.",
+                    {"fact_name": name, "check_id": check_id},
+                )
+            if choices:
+                if isinstance(normalized_value, str):
+                    normalized_value = normalized_value.strip()
+                if normalized_value not in choices:
+                    raise DFMError(
+                        "fact_invalid",
+                        "Fact value is not a published option for this factor.",
+                        {
+                            "fact_name": name,
+                            "value": raw_value,
+                            "allowed_values": list(choices),
+                        },
+                    )
+
+        fact = FactRecord(
+            f"fact_{uuid4().hex[:16]}",
+            name,
+            normalized_value,
+            "user",
+            "confirmed",
+            check_id=check_id,
+            feature_id=feature_id,
+        )
+
+        return fact
+
+    def _apply_confirmed_facts(self, current: ProjectManifest, facts: list[FactRecord]) -> ProjectManifest:
+        plans = []
+        for plan in current.plans:
+            affected_ids = []
+            invalidated_by = None
+            for fact in facts:
+                affected = self._affected_operations_for_fact(plan, fact.name)
+                geometric_affected = bool(plan.plan_fragments) and (
+                    fact.name in {"process", "model_units"}
+                    or any(fact.name in binding.required_fact_names for binding in plan.rule_bindings
+                           if isinstance(binding, GeometricRuleBinding)))
+                if affected or geometric_affected:
+                    affected_ids.extend(affected)
+                    invalidated_by = f"fact:{fact.name}"
+            plans.append(replace(plan, status="invalidated", invalidated_by=invalidated_by,
+                                 affected_operation_ids=list(dict.fromkeys(affected_ids)))
+                         if invalidated_by else plan)
+        observations = current.observations
+        clarifications = current.clarifications
+        process, process_source, domain = current.process, current.process_source, current.domain
+        for fact in facts:
+            observations = [replace(item, status="confirmed_by_user")
+                if fact.check_id is None and fact.feature_id is None
+                and self._observation_factor_name(item) == fact.name and item.value == fact.value
+                and item.status in {"candidate", "needs_confirmation", "conflict"} else item
+                for item in observations]
+            clarifications = [replace(item, status="answered", answer=fact.value)
+                if item.clarification_id == self._clarification_id(fact.name, check_id=fact.check_id,
+                                                                  feature_id=fact.feature_id) else item
+                for item in clarifications]
+            if fact.name == "process":
+                process, process_source = fact.value, "user_confirmed"
+                domain = "injection_molding" if fact.value == "injection" else "die_casting" if fact.value == "die_casting" else domain
+        return replace(current, facts=[*current.facts, *facts], observations=observations,
+                       process=process, process_source=process_source, domain=domain,
+                       clarifications=clarifications, plans=plans, updated_at=_utc_now())
+
+    def _confirmed_fact_response(self, manifest: ProjectManifest, fact: FactRecord) -> dict[str, Any]:
+        if self._open_clarifications(manifest, phase="discovery"):
+            next_action = "clarify"
+        elif fact.name in self._DISCOVERY_FACT_NAMES or not any(
+                item.status == "frozen" for item in manifest.discovery_snapshots):
+            next_action = "discover"
+        elif self._open_clarifications(manifest, phase="analysis"):
+            next_action = "clarify"
+        else:
+            next_action = "plan"
+        return {"ok": True, "project_id": manifest.project_id, "fact": fact.to_dict(),
+                "revision": manifest.revision, "next_action": next_action}
+
+    def confirm_analysis_facts(self, project_id: str, answers: list[dict[str, Any]], *,
+                               expected_snapshot_id: str, expected_revision: int) -> dict[str, Any]:
+        """Commit one accepted analysis form; no public tool or storage contract added."""
+        if (not isinstance(answers, list) or not answers or type(expected_revision) is not int
+                or not isinstance(expected_snapshot_id, str) or not expected_snapshot_id):
+            raise DFMError("fact_invalid", "An analysis batch requires answers and its accepted review identity.")
+        if any(not isinstance(row, dict) or not isinstance(row.get("fact_name"), str)
+               or not row["fact_name"] for row in answers):
+            raise DFMError("fact_invalid", "Every batch answer requires a fact name.")
+        references = [self._fact_scope_reference(row["fact_name"]) for row in answers]
+        if len(set(references)) != len(references):
+            raise DFMError("fact_invalid", "Duplicate batch answers are not allowed.")
+        store = self._store(project_id)
+        def check_identity(current):
+            require_saved_review(current)
+            snapshot = self._latest_discovery_snapshot(current)
+            if (current.revision != expected_revision or snapshot is None
+                    or snapshot.snapshot_id != expected_snapshot_id):
+                raise DFMError("manifest_conflict", "The analysis form snapshot changed; refresh it.")
+            if any(group.status == "pending_review" for group in current.review_groups):
+                raise DFMError("review_group_stale", "Finish the current review before submitting analysis answers.")
+        current = store.load()
+        check_identity(current)
+        expected = {self._fact_scope_reference(row.clarification_id.removeprefix("clarification_"))
+                    for row in self._open_clarifications(current, phase="analysis")}
+        if set(references) != expected:
+            raise DFMError("fact_invalid", "Answer exactly the current analysis questions; refresh the form.")
+        cache = {}
+        for row in answers:
+            self._prepare_confirmed_fact(current, row, cache)
+        # Keep the accepted form's stricter scope/completeness checks, while
+        # using the team's single durable batch commit. Its revision CAS also
+        # rejects any edit made after these read-only checks.
+        return self.confirm_clarification_batch(
+            project_id,
+            [{"fact_name": row["fact_name"], "value": row["fact_value"]} for row in answers],
+            expected_snapshot_id=expected_snapshot_id,
+            expected_revision=expected_revision,
+        )
 
     def project(self, action: str, **params: Any) -> dict[str, Any]:
         if action == "ontology_status":
@@ -4499,200 +4795,11 @@ class DFMService:
                 ),
             }
         if action == "confirm_fact":
-            name, check_id, referenced_feature_id = self._fact_scope_reference(
-                str(params.get("fact_name") or "")
-            )
-            explicit_feature_id = str(params.get("feature_id") or "").strip() or None
-            if (
-                explicit_feature_id
-                and referenced_feature_id
-                and explicit_feature_id != referenced_feature_id
-            ):
-                raise DFMError(
-                    "fact_invalid",
-                    "feature_id conflicts with the scoped fact reference.",
-                )
-            feature_id = explicit_feature_id or referenced_feature_id
-            if not name:
-                raise DFMError("fact_invalid", "fact_name is required.")
-
-            raw_value = params.get("fact_value")
-            normalized_value = self._normalize_fact_value(name, raw_value)
-            if name == "process":
-                if check_id or feature_id:
-                    raise DFMError(
-                        "fact_invalid",
-                        "process cannot be Check- or Feature-scoped.",
-                    )
-                self.process_registry.get(normalized_value)
-            else:
-                manifest = self._store(project_id).load()
-                process = str(manifest.process or self.config.default_process)
-                snapshot = next(
-                    (
-                        item
-                        for item in reversed(manifest.discovery_snapshots)
-                        if item.status == "frozen"
-                    ),
-                    None,
-                )
-                if check_id and (
-                    name not in self._CHECK_SCOPED_FACTS.get(process, ())
-                    or snapshot is None
-                    or check_id
-                    not in self._applicable_analysis_check_ids(manifest, snapshot)
-                ):
-                    raise DFMError(
-                        "fact_invalid",
-                        "This factor is not required by the discovered Check.",
-                        {"fact_name": name, "check_id": check_id},
-                    )
-                if feature_id:
-                    requirement = next(
-                        (
-                            item
-                            for item in self.process_registry.get(
-                                process
-                            ).fact_requirements()
-                            if self._canonical_fact_name(item.name) == name
-                        ),
-                        None,
-                    )
-                    feature_ref = f"{name}@{check_id}" if check_id else name
-                    allowed_feature_ids = self.clarification_feature_refs(
-                        project_id, feature_ref
-                    )
-                    if (
-                        requirement is None
-                        or requirement.impact_scope != "特征实例级"
-                        or feature_id not in allowed_feature_ids
-                    ):
-                        raise DFMError(
-                            "fact_invalid",
-                            "This factor is not required by the discovered Feature instance.",
-                            {"fact_name": name, "feature_id": feature_id},
-                        )
-                choices = (
-                    ()
-                    if name == "pull_dir"
-                    else self.clarification_choices(
-                        process, f"{name}@{check_id}" if check_id else name
-                    )
-                )
-                if check_id and not choices:
-                    raise DFMError(
-                        "fact_invalid",
-                        "The discovered Check has no published choices for this factor.",
-                        {"fact_name": name, "check_id": check_id},
-                    )
-                if choices:
-                    if isinstance(normalized_value, str):
-                        normalized_value = normalized_value.strip()
-                    if normalized_value not in choices:
-                        raise DFMError(
-                            "fact_invalid",
-                            "Fact value is not a published option for this factor.",
-                            {
-                                "fact_name": name,
-                                "value": raw_value,
-                                "allowed_values": list(choices),
-                            },
-                        )
-
-            fact = FactRecord(
-                f"fact_{uuid4().hex[:16]}",
-                name,
-                normalized_value,
-                "user",
-                "confirmed",
-                check_id=check_id,
-                feature_id=feature_id,
-            )
-
-            def confirm(current: ProjectManifest) -> ProjectManifest:
-                plans = []
-                for plan in current.plans:
-                    affected = self._affected_operations_for_fact(plan, name)
-                    geometric_affected = bool(plan.plan_fragments) and (
-                        name in {"process", "model_units"}
-                        or any(
-                            name in binding.required_fact_names
-                            for binding in plan.rule_bindings
-                            if isinstance(binding, GeometricRuleBinding)
-                        )
-                    )
-                    plans.append(
-                        replace(
-                            plan,
-                            status="invalidated",
-                            invalidated_by=f"fact:{name}",
-                            affected_operation_ids=affected,
-                        )
-                        if affected or geometric_affected
-                        else plan
-                    )
-                return replace(
-                    current,
-                    facts=[*current.facts, fact],
-                    observations=[
-                        replace(item, status="confirmed_by_user")
-                        if check_id is None
-                        and feature_id is None
-                        and self._observation_factor_name(item) == name
-                        and item.value == normalized_value
-                        and item.status
-                        in {"candidate", "needs_confirmation", "conflict"}
-                        else item
-                        for item in current.observations
-                    ],
-                    process=normalized_value if name == "process" else current.process,
-                    process_source=(
-                        "user_confirmed"
-                        if name == "process"
-                        else current.process_source
-                    ),
-                    domain=(
-                        "injection_molding"
-                        if name == "process" and normalized_value == "injection"
-                        else "die_casting"
-                        if name == "process" and normalized_value == "die_casting"
-                        else current.domain
-                    ),
-                    clarifications=[
-                        replace(item, status="answered", answer=fact.value)
-                        if item.clarification_id
-                        == self._clarification_id(
-                            name,
-                            check_id=check_id,
-                            feature_id=feature_id,
-                        )
-                        else item
-                        for item in current.clarifications
-                    ],
-                    plans=plans,
-                    updated_at=_utc_now(),
-                )
-
-            manifest = self._store(project_id).update(confirm)
-            pending_startup = self._open_clarifications(manifest, phase="discovery")
-            if pending_startup:
-                next_action = "clarify"
-            elif name in self._DISCOVERY_FACT_NAMES or not any(
-                item.status == "frozen" for item in manifest.discovery_snapshots
-            ):
-                next_action = "discover"
-            elif self._open_clarifications(manifest, phase="analysis"):
-                next_action = "clarify"
-            else:
-                next_action = "plan"
-            response = {
-                "ok": True,
-                "project_id": project_id,
-                "fact": fact.to_dict(),
-                "revision": manifest.revision,
-                "next_action": next_action,
-            }
-            return self._after_workflow_update(project_id, response) if name not in self._DISCOVERY_FACT_NAMES else response
+            store = self._store(project_id)
+            fact = self._prepare_confirmed_fact(store.load(), params)
+            manifest = store.update(lambda current: self._apply_confirmed_facts(current, [fact]))
+            response = self._confirmed_fact_response(manifest, fact)
+            return self._after_workflow_update(project_id, response) if fact.name not in self._DISCOVERY_FACT_NAMES else response
         if action == "status":
             manifest = self._reconcile_clarifications(project_id)
             context = self._context(manifest)
@@ -4732,6 +4839,7 @@ class DFMService:
                         current = self.jobs.status(project_id, run.run_id)
                         if current.status not in {RunStatus.QUEUED, RunStatus.RUNNING} or current.stage == "sealing":
                             break
+                        self.jobs.require_report_support(current)
                         planned = self.analysis("plan", project_id=project_id, base_plan_id=current.plan_id,
                                                 analyzer_key=current.analyzer_key)
                         if "plan" not in planned:
@@ -4761,6 +4869,21 @@ class DFMService:
         if not guarded or not project_id:
             return self._analysis(action, **params)
         store = self._store(project_id)
+        # Refuse only the selected plan/run, before clarification reconciliation
+        # or review recovery can write a successor. Other plans remain usable.
+        manifest = store.load()
+        selected_plan_id = params.get("plan_id") if action == "start" else params.get("base_plan_id") if action == "plan" else None
+        if selected_plan_id:
+            selected_plan = next((item for item in manifest.plans if item.plan_id == selected_plan_id), None)
+            if selected_plan is not None:
+                self.jobs.require_plan_report_support(selected_plan)
+        if action in {"report_context", "render_html"}:
+            selected_run_id = self._resolve_run_id(manifest, params.get("run_id"), action)
+            selected_run = self.jobs.status(project_id, selected_run_id)
+            if not (selected_run.status is RunStatus.SUCCEEDED and any(
+                item.kind == "report_html" for item in selected_run.artifacts
+            )):
+                self.jobs.require_report_support(selected_run)
         manifest = reconcile_legacy_confirmation_failure(store)
         identity = save_identity(action, params, manifest)
         barrier = manifest.capabilities.get("review_save_failure")
@@ -5907,6 +6030,24 @@ class DFMService:
                             )
                         merged_rules[rule_id] = rule
                     process_plan = replace(process_plan, rules=merged_rules)
+            report_metadata = select_report_metadata(
+                process_plan.report_catalog if process_plan else None,
+                snapshot_id=process_plan.ontology_snapshot_id if process_plan else "",
+                snapshot_sha256=process_plan.ontology_snapshot_sha256 if process_plan else "",
+                enabled=self.config.report_enabled,
+                parent_plan=parent_plan,
+            )
+            if report_metadata is not None:
+                if parent_plan is None:
+                    report_metadata["display_name"] = validate_report_display_name(
+                        params.get("report_display_name"),
+                        cover_fields={
+                            "analysis_date": now[:10],
+                            "ruleset": report_metadata["source"]["rule_set_version"],
+                        },
+                    )
+                else:
+                    validate_frozen_display_name(report_metadata.get("display_name"))
             plan = PlanRecord(
                 f"plan_{uuid4().hex[:16]}",
                 manifest.input_mode or str(analyzer_key),
@@ -5925,6 +6066,7 @@ class DFMService:
                 ontology_snapshot_sha256=(
                     process_plan.ontology_snapshot_sha256 if process_plan else ""
                 ),
+                report_metadata=report_metadata,
                 input_ids=[item.input_id for item in active_inputs],
                 input_hashes={item.input_id: item.sha256 for item in active_inputs},
                 rules=process_plan.rules if process_plan else {},
@@ -5949,6 +6091,19 @@ class DFMService:
                     ))),
                 } for item in open_clarifications] if geometric_plan else [],
             )
+            if report_metadata is not None:
+                plan = replace(plan, report_metadata={
+                    **report_metadata,
+                    "discovery_sources": freeze_report_discovery_sources(
+                        manifest, plan, parent_plan=parent_plan,
+                    ),
+                })
+                plan = replace(plan, report_metadata={
+                    **plan.report_metadata,
+                    "presentation_sources": freeze_report_presentation_sources(
+                        manifest, plan, parent_plan=parent_plan,
+                    ),
+                })
             capability = analyzer.capability(self._context(manifest, plan))
             plan = replace(
                 plan,
@@ -6086,6 +6241,7 @@ class DFMService:
                 project_id,
                 run_id,
                 params.get("wait_seconds", 0),
+                on_update=self._tool_progress_listener(project_id, params),
             )
         if action == "render_html":
             return self._render_html(

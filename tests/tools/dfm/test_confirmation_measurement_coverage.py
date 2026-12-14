@@ -10,11 +10,14 @@ from tools.dfm.contracts import (
     GeometricRuleOperand,
     PlanRecord,
     ReviewGroupRecord,
+    RunRecord,
+    RunStatus,
 )
 from tools.dfm.errors import DFMError, ReviewSaveError
 from tools.dfm.evaluation import EvaluationEngine
 from tools.dfm.project.manifest import ManifestStore
 from tools.dfm.project.workspace import DFMWorkspace
+from tools.dfm.runtime.jobs import JobManager
 from tools.dfm.service import DFMService
 from tools.dfm.project.review_barrier import review_save_failure_context
 
@@ -255,8 +258,18 @@ def test_failed_save_blocks_other_groups_plan_and_start_until_same_edit_succeeds
     workspace = DFMWorkspace(tmp_path / "dfm")
     manifest = workspace.create_project("review barrier")
     store = ManifestStore(workspace.project_dir(manifest.project_id))
+    # Reporting first checks format support for the selected persisted Run.
+    # Give that guard a real legacy Run so this test reaches the save barrier.
+    plan = PlanRecord("plan", "step", ["occt_cpp"], "ready", "now")
+    run = RunRecord(
+        "run", "occt_cpp", "test", RunStatus.REPORTING, "now", "now",
+        plan_id=plan.plan_id, plan_snapshot=plan.to_dict(),
+    )
+    store.update(lambda current: replace(current, plans=[plan], runs=[run]))
     service = object.__new__(DFMService)
     service._store = lambda project_id: store
+    service.jobs = object.__new__(JobManager)
+    service.jobs.workspace = workspace
     service._analysis = Mock(
         side_effect=ReviewSaveError.from_error(
             DFMError("geometry_invalid", "invalid main wall"), "accepted-edit"
@@ -269,7 +282,7 @@ def test_failed_save_blocks_other_groups_plan_and_start_until_same_edit_succeeds
     for action, extra in [
         ("plan", {}),
         ("start", {}),
-        ("render_html", {}),
+        ("render_html", {"run_id": run.run_id}),
         ("confirm_discovery", {"review_group_ids": ["boss"]}),
         ("remove_review_group", {"review_group_id": "boss"}),
     ]:

@@ -70,6 +70,7 @@ class FieldEvidenceEngine:
         artifacts: list[ArtifactRecord],
         *,
         max_markers_per_image: int = 10,
+        render_images: bool = True,
     ) -> list[ArtifactRecord]:
         by_kind = {item.kind: item for item in artifacts}
         measurements_artifact = by_kind.get("geometric_results") or by_kind.get(
@@ -235,7 +236,6 @@ class FieldEvidenceEngine:
                 _utc_now(),
             )
         ]
-
         records: list[EvidenceRecord | GeometricEvidenceRecord] = []
         evaluation_by_id = {
             str(item.get("evaluation_id")): item
@@ -250,7 +250,10 @@ class FieldEvidenceEngine:
         for patch in patches:
             patches_by_scene.setdefault(str(patch["scene_ref"]), []).append(patch)
 
-        for scene_ref in sorted(patches_by_scene):
+        # A deferred bitmap set still has real coverage requirements. Publish an
+        # empty record list with uncovered patches, never dangling image refs or
+        # a missing document that consumers could mistake for no requirements.
+        for scene_ref in (sorted(patches_by_scene) if render_images else ()):
             scene_artifact = artifact_by_id[scene_ref]
             scene = _read_json(project_dir, scene_artifact, payload_cache)
             prepared = prepared_by_scene.setdefault(scene_ref, prepare_scene(scene))

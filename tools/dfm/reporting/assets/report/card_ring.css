@@ -1,0 +1,31 @@
+/* Screen-only browsing of the same measured cards used by the page plan. */
+.report-ring-overlay{position:fixed;inset:0;z-index:1000;background:var(--page,#fff);overflow:auto;overscroll-behavior:contain;display:flex;align-items:center;justify-content:center}
+.report-ring-overlay[hidden]{display:none!important}
+.report-ring-overlay>.report-ring-stage{flex:none;margin:0;container-type:inline-size;min-width:960px}
+.report-ring-overlay .report-ring-page{margin:0;box-shadow:none;border:0;border-radius:0;overflow:hidden}
+.report-ring-page .rh{z-index:600;pointer-events:none}
+.report-ring-page .rh button,.report-ring-page .rh .seg{pointer-events:auto}
+.report-ring-page button{font:inherit;color:inherit;cursor:pointer}
+.report-ring-page .seg button{border:0;background:none;padding:calc(6*var(--u)) calc(12*var(--u));border-radius:var(--r-ctl)}
+.report-ring-page .seg button.on{background:var(--page,#fff);box-shadow:0 1px 3px rgba(0,0,0,.12)}
+.report-ring-page .ring-current{max-width:calc(240*var(--u));overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.report-ring-page .ring-controls{flex:none;gap:calc(8*var(--u))}
+.report-ring-page .dkscene{touch-action:pan-y pinch-zoom;outline:none}
+.report-ring-page .dkc{height:calc(var(--card-height,548)*var(--u))}
+.report-ring-page .dkc>.dkf{height:100%;width:100%;grid-column:auto!important}
+.report-ring-page .dkc:focus-visible{outline:calc(2*var(--u)) solid var(--accent);outline-offset:calc(3*var(--u))}
+.report-ring-page .ring-recall[hidden],.report-ring-page .ring-view[hidden],.report-ring-page .ring-current[hidden]{display:none}
+.report-ring-page .ring-navigation{position:absolute;left:calc(56*var(--u));bottom:calc(24*var(--u));display:flex;align-items:center;gap:calc(12*var(--u));z-index:600}
+.report-ring-page .ring-navigation button{background:var(--page,#fff);border:1px solid var(--rule);border-radius:var(--r-ctl);padding:calc(4*var(--u)) calc(12*var(--u))}
+.report-ring-page .ring-navigation button:disabled{opacity:.45;cursor:default}
+.report-ring-page .rf{pointer-events:none;z-index:599}
+.report-ring-page .rf .ring-page-number{margin-left:auto}
+.report-ring-page .dkbar{pointer-events:none}
+.report-ring-page.spread .dkbar,.report-ring-page.spread .ring-navigation{visibility:hidden}
+.report-ring-page .dkb{overflow:hidden}
+.report-ring-page .dkb .dkchk{overflow-wrap:anywhere}
+.report-ring-page .ring-summary-groups{display:flex;flex-direction:column;gap:calc(12*var(--u));font-size:calc(13*var(--u));line-height:1.6;border-top:1px solid var(--hair);padding-top:calc(16*var(--u))}
+.report-ring-page .ring-summary-group{display:flex;flex-direction:column;gap:calc(4*var(--u))}
+.report-ring-page .dkc.anim{transition:transform var(--duration-lg) var(--ease-in-out) var(--dl,0ms),scale var(--duration-ring-release) var(--ease-out)}
+@media(prefers-reduced-motion:reduce){.report-ring-page .dkc,.report-ring-page .dkc.anim,.report-ring-page .dkc.press,.report-ring-page .dkc.soft .dkf,.report-ring-page .dkc.soft .dkb{transition:none!important}.report-ring-page .dkc.press{scale:1}}
+@media print{.report-ring-overlay{display:none!important}}

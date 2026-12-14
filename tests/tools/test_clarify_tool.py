@@ -10,6 +10,7 @@ from tools.clarify_tool import (
     check_clarify_requirements,
     MAX_CHOICES,
     CLARIFY_SCHEMA,
+    _dfm_analysis_batch_context,
     _flatten_choice,
 )
 
@@ -43,6 +44,17 @@ def reviewed_dfm(monkeypatch):
             self.facts.append({"name": kwargs["fact_name"], "value": kwargs["fact_value"]})
             self.pending.pop(0)
             return {"fact": self.facts[-1], "next_action": "clarify" if self.pending else "plan"}
+
+        def confirm_analysis_facts(self, project_id, answers, **identity):
+            assert project_id == "dfm_test"
+            save_batch = getattr(self, "confirm_clarification_batch", None)
+            if callable(save_batch):
+                return save_batch(project_id,
+                    [{"fact_name": row["fact_name"], "value": row["fact_value"]} for row in answers],
+                    **identity)
+            assert identity == {"expected_snapshot_id": "snapshot-reviewed", "expected_revision": 7}
+            results = [self.project("confirm_fact", project_id=project_id, **row) for row in answers]
+            return {**results[-1], "facts": [row["fact"] for row in results]}
 
         def analysis(self, action, **kwargs):
             assert action == "confirm_discovery"
@@ -108,6 +120,110 @@ class TestDiscoveryQuestionHandoff:
         save_batch.assert_called_once()
         assert len(result["dfm_facts"]) == 2
         assert result["next_action"] == "plan"
+
+    @pytest.mark.parametrize("extra", ["duplicate", "unknown", "malformed"])
+    def test_analysis_batch_rejects_non_unique_or_unexpected_answers_before_service(self, reviewed_dfm, extra, monkeypatch):
+        def submit(_question, _choices, context):
+            answers = [{"fact_name": item["fact_name"], "value": "yes"} for item in context["items"]]
+            answers.append(dict(answers[0]) if extra == "duplicate" else
+                           {"fact_name": "unknown", "value": "yes"} if extra == "unknown" else "malformed")
+            return json.dumps({"answers": answers})
+        monkeypatch.setattr(reviewed_dfm, "confirm_analysis_facts", lambda *args, **kwargs: pytest.fail("Invalid form wrote facts"))
+        result = json.loads(clarify_tool("", callback=submit, dfm_project_id="dfm_test", dfm_fact_name="material"))
+        assert "error" in result
+        assert reviewed_dfm.facts == []
+
+    def test_analysis_batch_passes_accepted_identity_once_and_preserves_response(self, reviewed_dfm, monkeypatch):
+        calls = []
+        def submit(_question, _choices, context):
+            context["_accepted_state"] = {"snapshot_id": "snapshot-accepted", "revision": 9}
+            return json.dumps({"answers": [{"fact_name": item["fact_name"], "value": "yes"}
+                                          for item in context["items"]]})
+        def confirm(project_id, answers, **identity):
+            calls.append((project_id, answers, identity))
+            facts = [{"name": row["fact_name"], "value": row["fact_value"]} for row in answers]
+            return {"fact": facts[-1], "facts": facts, "next_action": "plan"}
+        monkeypatch.setattr(reviewed_dfm, "confirm_analysis_facts", confirm)
+        result = json.loads(clarify_tool("", callback=submit, dfm_project_id="dfm_test", dfm_fact_name="material"))
+        assert len(calls) == 1
+        assert calls[0][2] == {"expected_snapshot_id": "snapshot-accepted", "expected_revision": 9}
+        assert len(result["dfm_facts"]) == 2
+        assert result["dfm_fact"] == result["dfm_facts"][-1]
+        assert result["next_action"] == "plan"
+
+    @pytest.mark.parametrize("count", [330, 465])
+    def test_batch_followup_survives_tool_output_truncation(self, reviewed_dfm, count):
+        from tools.tool_result_storage import maybe_persist_tool_result
+
+        names = [f"appr_region_req#feature-rib-{index:020d}" for index in range(count)]
+        reviewed_dfm.pending[:] = [
+            {"clarification_id": f"clarification_{name}", "question": "外观区域？"} for name in names
+        ]
+        answers = [{"fact_name": name, "value": "非外观"} for name in names]
+
+        def desktop(question, choices, context=None):
+            assert [item["fact_name"] for item in context["items"]] == names
+            return json.dumps({"answers": answers}, ensure_ascii=False)
+
+        raw = clarify_tool("", callback=desktop, dfm_project_id="dfm_test", dfm_fact_name=names[0])
+        result = json.loads(raw)
+        assert json.loads(result["user_response"]) == {"answers": answers}
+        assert result["dfm_facts"] == reviewed_dfm.facts and len(result["dfm_facts"]) == count
+        assert result["dfm_fact"] == result["dfm_facts"][-1]
+        assert result["next_call"] == {
+            "tool": "dfm_analysis", "arguments": {"action": "plan", "project_id": "dfm_test"}
+        }
+        preview = maybe_persist_tool_result(raw, "clarify", "batch", threshold=1500)
+        assert "[Truncated:" in preview
+        assert preview.startswith('{"next_action": "plan", "next_call": ' + json.dumps(result["next_call"]))
+        assert result["instruction"] in preview
+
+    @pytest.mark.parametrize("batch_available", [False, True])
+    def test_metadata_batch_keeps_form_payload_and_legacy_service_fallback(
+        self, reviewed_dfm, monkeypatch, batch_available
+    ):
+        names = ["material", "finish#wall"]
+        metadata = {
+            name: {
+                "runtime_key": name.partition("#")[0],
+                "check_id": None,
+                "feature_id": "wall" if "#" in name else None,
+                "feature_kind": "main_wall" if "#" in name else "",
+                "feature_refs": ["wall"],
+                "impact_scope": "特征实例级" if "#" in name else "整件级",
+                "has_default": "#" in name,
+                "default_value": "yes" if "#" in name else None,
+            } for name in names
+        }
+        calls = []
+
+        def single(project_id, name):
+            assert project_id == "dfm_test"
+            assert not batch_available, "Batch forms must not read each field separately."
+            calls.append(name)
+            return metadata[name]
+
+        def batch(project_id, requested):
+            assert project_id == "dfm_test"
+            assert requested == names
+            calls.append(requested)
+            return metadata
+
+        monkeypatch.setattr(reviewed_dfm, "clarification_metadata", single, raising=False)
+        if batch_available:
+            monkeypatch.setattr(reviewed_dfm, "clarification_metadata_batch", batch, raising=False)
+        project = reviewed_dfm.project("status", project_id="dfm_test")["project"]
+        context = _dfm_analysis_batch_context(reviewed_dfm, "dfm_test", project)
+        assert context == {
+            "mode": "dfm_analysis_batch", "project_id": "dfm_test",
+            "snapshot_id": "snapshot-reviewed", "revision": 7,
+            "items": [
+                {"clarification_id": row["clarification_id"], "fact_name": name,
+                 "question": row["question"], "choices": ["yes", "no"], **metadata[name]}
+                for row, name in zip(reviewed_dfm.pending, names)
+            ],
+        }
+        assert calls == ([names] if batch_available else names)
 
     @pytest.mark.parametrize("review_pending", [False, True])
     def test_review_opens_batch_without_another_model_call(self, reviewed_dfm, review_pending):
@@ -572,6 +688,12 @@ class TestClarifyToolChoicesValidation:
                     },
                     "next_action": "clarify" if pending else "plan",
                 }
+
+            @staticmethod
+            def confirm_analysis_facts(project_id, answers, **identity):
+                assert identity == {"expected_snapshot_id": "snapshot-current", "expected_revision": 4}
+                results = [FakeService.project("confirm_fact", project_id=project_id, **row) for row in answers]
+                return {**results[-1], "facts": [row["fact"] for row in results]}
 
         monkeypatch.setattr("tools.dfm.service.get_dfm_service", FakeService)
         shown = []

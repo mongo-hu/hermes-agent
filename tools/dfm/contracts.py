@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from copy import deepcopy
 from dataclasses import asdict, dataclass, field
 from enum import Enum
 import math
@@ -338,6 +339,7 @@ class PlanRecord:
     plan_fragments: list["PlanFragmentRecord"] = field(default_factory=list)
     coverage_gaps: list[dict[str, Any]] = field(default_factory=list)
     pending_inputs: list[dict[str, Any]] = field(default_factory=list)
+    report_metadata: dict[str, Any] | None = None
 
     def active_plan_fragments(
         self, *, statuses: set[str] | None = None
@@ -389,9 +391,13 @@ class PlanRecord:
             ]
             values["affected_operation_ids"] = list(self.affected_operation_ids)
             values["regions"] = [item.to_dict() for item in self.regions]
+        if self.report_metadata is not None:
+            values["report_metadata"] = deepcopy(self.report_metadata)
         return values
 
     def validate(self) -> None:
+        if self.report_metadata is not None and not isinstance(self.report_metadata, dict):
+            raise DFMError("plan_report_metadata_invalid", "Report metadata must be an object when present.")
         if self.phase not in {"discovery", "analysis"}:
             raise DFMError(
                 "plan_phase_invalid",
@@ -526,6 +532,8 @@ class PlanRecord:
     @classmethod
     def from_dict(cls, payload: dict[str, Any]) -> "PlanRecord":
         values = dict(payload)
+        if "report_metadata" in values:
+            values["report_metadata"] = deepcopy(values["report_metadata"])
         values["rules"] = {
             key: EffectiveRule.from_dict(value)
             for key, value in values.get("rules", {}).items()

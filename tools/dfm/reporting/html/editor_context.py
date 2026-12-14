@@ -84,6 +84,8 @@ def _records(path, value):
 
 def report_editor_context(result, *, cursor=None):
     """Page one immutable report's editorial data, never a truncated JSON string."""
+    if result.get("ready") and "interpretation_context" in result:
+        return _interpretation_pages(result, cursor=cursor)
     if not result.get("ready") or "runtime" not in result:
         return result
     project_id, run_id = result["project_id"], result["run"]["run_id"]
@@ -131,6 +133,49 @@ def report_editor_context(result, *, cursor=None):
                             "next_cursor": next_cursor},
         })
 
+    end = offset
+    for record in records[offset:]:
+        page["context_records"].append(record)
+        continuation(end + 1)
+        if len(json.dumps(page, ensure_ascii=False)) > REPORT_CONTEXT_MAX_CHARS:
+            page["context_records"].pop()
+            break
+        end += 1
+    continuation(end)
+    if end == offset:
+        raise DFMError("report_context_invalid", "Report context cannot fit a bounded response.")
+    return page
+
+
+def _interpretation_pages(result, *, cursor=None):
+    """Reuse the bounded records protocol for optional v2 interpretations."""
+    context = result["interpretation_context"]
+    identity = sha256(_json([result["project_id"], result["run"]["run_id"], context]).encode()).hexdigest()
+    records = list(_records(["context"], context))
+    offset = 0
+    if cursor is not None:
+        try:
+            token, index = cursor.split(":")
+            offset = int(index)
+        except (ValueError, AttributeError):
+            raise DFMError("report_cursor_invalid", "Use the exact next_cursor.") from None
+        if token != identity:
+            raise DFMError("report_cursor_stale", "Report changed; restart report_context.")
+        if offset < 0 or offset >= len(records):
+            raise DFMError("report_cursor_invalid", "Report cursor is outside this context.")
+    page = {"ok": True, "project_id": result["project_id"], "run_id": result["run"]["run_id"],
+            "ready": True, "complete": False, "context_contract": "dfm.report-editor/v2",
+            "remaining_seconds": result["remaining_seconds"], "context_records": [],
+            "instruction": context["instruction"] + " 按next_call读完所有记录，按路径组合上下文；文本块按text_offset拼接。"
+                "全部读完后通过原render_html提交dfm-html-llm/v2。AI时限不会随翻页重置；无法完成可提交status=failed立即交付事实。"}
+    def continuation(end):
+        more = end < len(records)
+        next_cursor = f"{identity}:{end}" if more else None
+        page.update(context_complete=not more, next_action="report_context" if more else "render_html",
+                    next_call={"tool":"dfm_analysis", "arguments":{"action":"report_context",
+                        "project_id":result["project_id"], "run_id":result["run"]["run_id"],
+                        "report_cursor":next_cursor}} if more else None,
+                    report_page={"offset":offset, "returned":end-offset, "total":len(records), "next_cursor":next_cursor})
     end = offset
     for record in records[offset:]:
         page["context_records"].append(record)

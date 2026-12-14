@@ -1,5 +1,6 @@
 import { atom, computed } from 'nanostores'
 
+import type { DfmReportProgress } from '@/lib/dfm-viewer-events'
 import { PREVIEW_PANE_ID, RIGHT_RAIL_DFM_TAB_ID, selectRightRailTab } from './layout'
 import { setPaneOpen } from './panes'
 import { $activeSessionId, $selectedStoredSessionId } from './session'
@@ -15,9 +16,29 @@ export interface DfmViewerTarget {
 
 type DfmViewerTargets = Record<string, DfmViewerTarget>
 type DfmViewerDismissals = Record<string, true>
+type DfmReportProgressMap = Record<string, DfmReportProgress>
 
 export const $dfmViewerTargets = atom<DfmViewerTargets>({})
 export const $dismissedDfmViewers = atom<DfmViewerDismissals>({})
+export const $dfmReportProgressMap = atom<DfmReportProgressMap>({})
+
+export const $dfmReportProgress = computed(
+  [$dfmReportProgressMap, $activeSessionId, $selectedStoredSessionId],
+  (map, activeId, storedId) => (storedId && map[storedId]) || (activeId && map[activeId]) || null
+)
+
+export function setDfmReportProgress(sessionId: string, progress: DfmReportProgress | null) {
+  const id = canonicalSessionId(sessionId)
+  if (!id) return
+  const current = { ...$dfmReportProgressMap.get() }
+  if (!progress || ['succeeded', 'failed', 'cancelled'].includes(progress.status)) {
+    delete current[id]
+    if (sessionId !== id) delete current[sessionId]
+  } else {
+    current[id] = progress
+  }
+  $dfmReportProgressMap.set(current)
+}
 
 function currentSessionAliases(): string[] {
   return [...new Set([$selectedStoredSessionId.get(), $activeSessionId.get()].filter((id): id is string => !!id))]
@@ -71,11 +92,20 @@ export function readDfmViewerTarget(sessionId: string): DfmViewerTarget | null {
 export function showDfmViewer(
   sessionId: string,
   target: DfmViewerTarget,
-  { activate = true }: { activate?: boolean } = {}
+  { activate = true, updateOnly = false }: { activate?: boolean; updateOnly?: boolean } = {}
 ) {
   const id = canonicalSessionId(sessionId)
 
   if (!id) {
+    return
+  }
+
+  if (updateOnly) {
+    // Keep the original key and its dismissal when a runtime session just
+    // acquired a stored alias. Never select a tab for a cleared error.
+    const targets = $dfmViewerTargets.get()
+    const key = targets[id] ? id : sessionId
+    if (targets[key]) $dfmViewerTargets.set({ ...targets, [key]: target })
     return
   }
 

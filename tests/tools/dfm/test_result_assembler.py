@@ -6,7 +6,39 @@ from tools.dfm.contracts import ArtifactRecord, EffectiveRule, PlanRecord
 from tools.dfm.reporting import result_assembler
 
 
-def test_shared_report_assembles_failed_evaluation_and_evidence(tmp_path):
+@pytest.mark.parametrize("include_records", [False, True])
+def test_geometry_without_rendered_images_does_not_claim_complete_coverage(tmp_path, include_records):
+    output = tmp_path / "runs/run_1/artifacts"
+    output.mkdir(parents=True)
+    payloads = {
+        "measurements": {"measurements": []},
+        "evaluations": {"evaluations": []},
+        "evidence_geometry": {"failed_patches": [{"patch_id": "patch-1",
+            "coverage_mode": "failed_samples", "sample_refs": ["sample-1", "sample-2"]}]},
+    }
+    if include_records:
+        # Legacy records may omit the later coverage field; the same fallback applies.
+        payloads["evidence_records"] = {"records": []}
+    artifacts = []
+    for kind, payload in payloads.items():
+        path = output / f"{kind}.json"
+        path.write_text(json.dumps(payload), encoding="utf-8")
+        artifacts.append(ArtifactRecord(kind, kind, path.relative_to(tmp_path).as_posix(),
+                                        "application/json", "now"))
+    result_assembler.materialize_result_reports(
+        tmp_path, "run_1", PlanRecord("plan_1", "step", ["step"], "ready", "now"), artifacts)
+    report = json.loads((output / "dfm_report.json").read_text(encoding="utf-8"))
+    assert report["evidence_coverage"] == {
+        "required_patch_count": 1, "covered_patch_count": 0, "coverage_ratio": 0.0,
+        "covered_patch_ids": [], "uncovered_patch_ids": ["patch-1"],
+        "required_sample_count": 2, "covered_sample_count": 0,
+        "uncovered_sample_refs": ["sample-1", "sample-2"],
+    }
+    assert "0/1 patches" in (output / "dfm_report.md").read_text(encoding="utf-8")
+
+
+@pytest.mark.parametrize("quality", [{"backend": "pythonocc_demo", "certified": False}, None])
+def test_shared_report_assembles_failed_evaluation_and_evidence(tmp_path, quality):
     run_id = "run_1"
     output = tmp_path / "runs" / run_id / "artifacts"
     output.mkdir(parents=True)
@@ -17,7 +49,7 @@ def test_shared_report_assembles_failed_evaluation_and_evidence(tmp_path):
                 {
                     "measurement_id": "measurement-draft",
                     "algorithm_version": "pythonocc-objective-v4",
-                    "quality": {"backend": "pythonocc_demo", "certified": False},
+                    "quality": quality,
                 }
             ],
         },
@@ -163,11 +195,11 @@ def test_shared_report_assembles_failed_evaluation_and_evidence(tmp_path):
     report = json.loads((output / "dfm_report.json").read_text(encoding="utf-8"))
     assert len(report["issues"]) == 1
     assert report["issues"][0]["images"] == ["evidence_001.png"]
-    assert report["issues"][0]["metric"]["backend"] == "pythonocc_demo"
+    assert report["issues"][0]["metric"]["backend"] == (quality or {}).get("backend")
     assert report["issues"][0]["metric"]["actual_unit"] == "degree"
     assert report["issues"][0]["title"] == "主体壁－拔模角"
     assert report["issues"][0]["recommendation"] == "增加主体壁拔模角并复核出模方向。"
-    assert report["issues"][0]["metric"]["certified"] is False
+    assert report["issues"][0]["metric"]["certified"] is (quality or {}).get("certified")
     assert report["issues"][0]["severity"] == "warning"
     assert report["issues"][0]["severity_rationale"] == "Draft angle affects release."
     assert report["issues"][0]["localization"]["status"] == "precise"

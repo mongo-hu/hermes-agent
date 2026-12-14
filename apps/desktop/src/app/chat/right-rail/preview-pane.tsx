@@ -69,21 +69,71 @@ function isModuleMimeError(message: string): boolean {
   return lower.includes('failed to load module script') && lower.includes('mime type')
 }
 
+function dfmReportErrorReason(error: PreviewLoadErrorState): string {
+  const desc = error.description.toLowerCase()
+  const codePart = typeof error.code === 'number' ? `（错误码 ${error.code}）` : ''
+
+  if (error.code === -6 || desc.includes('err_file_not_found') || desc.includes('not found')) {
+    return `找不到报告文件，可能路径过长、文件被移动或尚未写入完成${codePart}。`
+  }
+
+  if (error.code === -10 || desc.includes('err_access_denied') || desc.includes('denied')) {
+    return `没有权限读取该报告文件${codePart}。`
+  }
+
+  if (desc.includes('module script') || desc.includes('mime type')) {
+    return `报告页面脚本未能正常加载${codePart}。`
+  }
+
+  if (desc.includes('connection') || desc.includes('refused')) {
+    return `无法连接到本地预览服务${codePart}。`
+  }
+
+  return `工作台内嵌视图未能加载该报告，可点击下方按钮重试或在浏览器中打开${codePart}。`
+}
+
 function PreviewLoadError({
   consoleHeight = 0,
+  dfmReport = false,
   error,
+  onOpenInBrowser,
   onRestartServer,
   onRetry,
   restarting
 }: {
   consoleHeight?: number
+  dfmReport?: boolean
   error: PreviewLoadErrorState
+  onOpenInBrowser?: () => void
   onRestartServer?: () => void
   onRetry: () => void
   restarting?: boolean
 }) {
   const { t } = useI18n()
   const copy = t.preview.web
+
+  if (dfmReport) {
+    return (
+      <PreviewEmptyState
+        body={
+          <>
+            <div className="text-xs text-muted-foreground">{dfmReportErrorReason(error)}</div>
+            <div className="mt-1 break-all font-mono text-[0.6875rem] text-muted-foreground/75">
+              {compactUrl(error.url)}
+            </div>
+          </>
+        }
+        consoleHeight={consoleHeight}
+        primaryAction={
+          onOpenInBrowser
+            ? { label: '在浏览器中打开', onClick: onOpenInBrowser }
+            : { label: '重新加载', onClick: onRetry }
+        }
+        secondaryAction={onOpenInBrowser ? { label: '重新加载', onClick: onRetry } : undefined}
+        title="报告在工作台内加载失败"
+      />
+    )
+  }
 
   return (
     <PreviewEmptyState
@@ -697,7 +747,20 @@ export function PreviewPane({
           {loadError && (
             <PreviewLoadError
               consoleHeight={consoleOpen ? consoleHeight : 0}
+              dfmReport={Boolean(target.dfmReport)}
               error={loadError}
+              onOpenInBrowser={
+                target.dfmReport
+                  ? () => {
+                      const bridge = window.hermesDesktop?.openPreviewInBrowser
+                      if (bridge) {
+                        void bridge(loadError.url)
+                      } else {
+                        void window.hermesDesktop?.openExternal?.(loadError.url)
+                      }
+                    }
+                  : undefined
+              }
               onRestartServer={target.kind === 'url' && onRestartServer ? () => void restartServer() : undefined}
               onRetry={reloadPreview}
               restarting={restartingServer}

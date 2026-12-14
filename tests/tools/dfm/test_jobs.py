@@ -849,6 +849,55 @@ def test_waiting_replacement_refreshes_findings_and_viewer_without_more_geometry
     assert finding.stale_reason == "plan_replaced"
 
 
+@pytest.mark.parametrize("stage,limit,label", [
+    ("geometrics.compute", 900, "计算几何量"),
+    ("thin_steel.sections", 1800, "薄钢截面测量"),
+    ("measure_rib_wall_faces", 900, "加强筋壁面测量"),
+])
+def test_timeout_records_last_progress_and_registered_log(job_env, stage, limit, label):
+    workspace, project, registry, analyzer, managers = job_env
+
+    def timed_out(context, cancellation):
+        context.event_sink(WorkerEvent(1, "progress", stage=stage, percent=42))
+        raise DFMError("geometry_operation_timeout", "Worker timeout.", {"timeout_seconds": limit})
+
+    analyzer.run = timed_out
+    manager = JobManager(workspace, registry, DFMConfig())
+    managers.append(manager)
+    run = manager.start(project, "test")
+    failed = _wait_status(manager, project, run.run_id, RunStatus.FAILED)
+    log = workspace.project_dir(project) / failed.event_log_path
+    assert log.is_file() and failed.stage == "failed" and failed.progress_percent == 42
+    assert failed.error == {
+        "code": "geometry_operation_timeout",
+        "message": f"几何测量等待超时（时限 {limit} 秒），本次任务已停止。最后进度：{label}。运行日志：{log}。",
+    }
+    assert failed.plan_snapshot == run.plan_snapshot and failed.elapsed_seconds is None
+    manager._mark_failure(project, run.run_id, RunStatus.FAILED, "report_fact_timeout", "late")
+    assert manager.status(project, run.run_id).error == failed.error
+
+
+@pytest.mark.parametrize("limit", [None, True, -1, float("inf")])
+def test_timeout_does_not_invent_budget_or_expose_foreign_log(job_env, limit):
+    workspace, project, registry, _, managers = job_env
+    manager = JobManager(workspace, registry, DFMConfig(), reconcile=False)
+    managers.append(manager)
+    other = workspace.project_dir(project) / "runs/another/events.jsonl"
+    other.parent.mkdir(parents=True)
+    other.write_text("foreign")
+    run = RunRecord("run-timeout", "test", "1", RunStatus.RUNNING, "now", "now",
+                    stage="geometrics.compute.queued", event_log_path="runs/another/events.jsonl",
+                    worker_stderr_path=str(other))
+    ManifestStore(workspace.project_dir(project)).update(lambda current: replace(current, runs=[run]))
+    manager._mark_failure(project, run.run_id, RunStatus.FAILED, "geometry_operation_timeout",
+                          "timeout", timeout_seconds=limit)
+    failed = manager.status(project, run.run_id)
+    assert failed.status is RunStatus.FAILED
+    assert failed.error["message"] == (
+        "几何测量等待超时（具体时限未记录），本次任务已停止。最后进度：等待几何测量。未找到本次运行的日志文件。"
+    )
+
+
 def test_incomplete_inventory_parks_for_attention_and_can_resume(job_env):
     manager, project_id, analyzer, plan = _waiting_fragment_setup(job_env)
     pending = replace(plan.plan_fragments[1], blocking_reasons=[{

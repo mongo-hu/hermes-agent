@@ -2,10 +2,13 @@ import { act, cleanup, fireEvent, render, screen } from '@testing-library/react'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
 import type { DfmViewerTarget } from '@/store/dfm-viewer'
+import { notifyError } from '@/store/notifications'
 import { $previewTarget, clearSessionPreviewRegistry, registerDfmReport } from '@/store/preview'
 import { $activeSessionId, $selectedStoredSessionId } from '@/store/session'
 
 import { DfmWorkbench } from './dfm-workbench'
+
+vi.mock('@/store/notifications', () => ({ notifyError: vi.fn() }))
 
 vi.mock('./dfm-viewer-pane', () => ({
   DfmViewerPane: ({ target }: { target: DfmViewerTarget }) => (
@@ -24,12 +27,14 @@ vi.mock('../chat/right-rail/preview-pane', () => ({
 }))
 
 beforeEach(() => {
+  vi.clearAllMocks()
   clearSessionPreviewRegistry()
   $selectedStoredSessionId.set('stored-1')
   $activeSessionId.set('runtime-1')
 })
 
 afterEach(() => {
+  vi.unstubAllGlobals()
   cleanup()
   clearSessionPreviewRegistry()
   $selectedStoredSessionId.set(null)
@@ -53,6 +58,25 @@ function registerReport(sessionId = 'stored-1', runId = 'run-1') {
 }
 
 describe('DFM workbench', () => {
+  it.each(['saved', 'cancelled', 'failed'] as const)('saves the open report through its current-document bridge: %s', async outcome => {
+    const error = new Error('current document could not be saved')
+    const savePreviewFile = outcome === 'failed' ? vi.fn().mockRejectedValue(error) : vi.fn().mockResolvedValue(outcome === 'saved')
+    vi.stubGlobal('hermesDesktop', { savePreviewFile })
+    registerReport()
+    render(<DfmWorkbench analysisView={<div>Conversation</div>} target={{ manifestPath: 'viewer.json', projectId: 'dfm-1', runId: 'run-1', status: 'completed' }} />)
+    const model = screen.getByTestId('model-surface')
+    fireEvent.click(screen.getByRole('button', { name: '查看报告' }))
+    const report = screen.getByTestId('html-report')
+    await act(async () => { fireEvent.click(screen.getByRole('button', { name: '另存报告' })) })
+    expect(savePreviewFile).toHaveBeenCalledExactlyOnceWith('D:/project/run-1/report.html')
+    expect(screen.getByTestId('html-report')).toBe(report)
+    expect(screen.getByTestId('model-surface')).toBe(model)
+    expect(model.closest('[hidden]')).not.toBeNull()
+    expect(screen.getByRole('button', { name: '另存报告' }).getAttribute('disabled')).toBeNull()
+    if (outcome === 'failed') expect(notifyError).toHaveBeenCalledWith(error, '无法另存报告')
+    else expect(notifyError).not.toHaveBeenCalled()
+  })
+
   it('registers reports without stealing focus and preserves the mounted model across report switches', () => {
     const target: DfmViewerTarget = {
       manifestPath: 'viewer.json',

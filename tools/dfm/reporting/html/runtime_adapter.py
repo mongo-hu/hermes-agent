@@ -15,6 +15,7 @@ from ...contracts import (
     validate_result_manifest_mesh_binding,
 )
 from ...errors import DFMError
+from ...report_catalog import require_report_support
 from ...runtime.result_documents import SMALL_RESULT_KINDS, read_result_document
 
 
@@ -171,6 +172,7 @@ def materialize_html_runtime(
     may have any number of fields; a PDF drawing is optional.
     """
 
+    require_report_support(plan, supported_formats=())
     by_kind: dict[str, list[ArtifactRecord]] = {}
     for artifact in artifacts:
         by_kind.setdefault(artifact.kind, []).append(artifact)

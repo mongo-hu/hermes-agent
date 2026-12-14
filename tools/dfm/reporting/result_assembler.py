@@ -11,6 +11,7 @@ from typing import Any
 
 from ..contracts import ArtifactRecord, PlanRecord
 from ..errors import DFMError
+from ..evidence.field_engine import _coverage_summary
 from ..issue_types import classify_issue_type, summarize_issue_types
 from ..geometry.gap_regions import attach_gap_regions, group_gap_issues
 from ..runtime.result_documents import SMALL_RESULT_KINDS, read_result_document
@@ -52,16 +53,11 @@ def materialize_result_reports(
     )
     evidence_coverage = evidence_payload.get("coverage")
     if not isinstance(evidence_coverage, dict):
-        evidence_coverage = {
-            "required_patch_count": 0,
-            "covered_patch_count": 0,
-            "coverage_ratio": 1.0,
-            "covered_patch_ids": [],
-            "uncovered_patch_ids": [],
-            "required_sample_count": 0,
-            "covered_sample_count": 0,
-            "uncovered_sample_refs": [],
-        }
+        # Older v2 runs omitted image records while retaining failed geometry.
+        # No image coverage was proved; retain the real outstanding requirements.
+        evidence_coverage = _coverage_summary(
+            evidence_geometry_payload.get("failed_patches", []), set()
+        )
     objective_rows = (
         [
             {
@@ -150,7 +146,7 @@ def materialize_result_reports(
             if geometry_refs
             else "unlocated"
         )
-        quality = linked[0].get("quality", {}) if linked else {}
+        quality = (linked[0].get("quality") or {}) if linked else {}
         feature_refs = sorted(
             {str(ref) for item in linked for ref in item.get("feature_refs", [])}
             | {str(ref) for ref in evaluation.get("feature_refs", [])}

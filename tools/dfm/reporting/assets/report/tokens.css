@@ -1,0 +1,106 @@
+/* DFM 报告样式变量
+   由 设计/生成脚本/样式变量.py 从《报告呈现规格.html》抽出，数值与规格逐一相同。不要手改，规格变了重新生成。
+   用法：报告的每个 16:9 页面块加 class="rp"；--u 是 1280 × 720 设计网格的单位（页面宽 1280 时 1u = 1px），
+   尺寸都写成 calc(N * var(--u))。黑色主题在 <html data-theme="dark"> 下生效。
+   字体必须内嵌（见规格 1.2）：@font-face 的 font-family 用这里的名字 "Noto Sans SC"、"Barlow"、"Outfit"。 */
+
+/* ---------- 颜色、字体、动效（白色主题，默认） ---------- */
+:root{
+  --ink:#17202a;--ink2:#55606c;--ink3:#8b95a1;--rule:#cfd6de;--hair:#e6eaef;--tint:#f4f6f8;--tint2:#edf1f5;
+  --accent:#1f4e8c;--accent-t:#e9eff7;--accent-m:#c5d4e8;
+  --exact:#d1242f;--pre:#e0ad2e;
+  --sans:"Noto Sans SC","Microsoft YaHei UI","Microsoft YaHei","PingFang SC",system-ui,sans-serif;
+  --num:"Barlow","Noto Sans SC","Bahnschrift","DIN Alternate","Segoe UI",Arial,sans-serif;
+  /* 动效：曲线按角色用，时长分四档；各处只引用这些变量 */
+  --ease-out:cubic-bezier(0,0,.58,1);          /* 出现、悬停和按下 */
+  --ease-out-strong:cubic-bezier(.22,1,.36,1); /* 小部件落定、跟随指针 */
+  --ease-in:cubic-bezier(.42,0,1,1);           /* 消失，只用于消失 */
+  --ease-in-out:cubic-bezier(.42,0,.58,1);     /* 留在原处、只改位置或大小 */
+  --duration-xs:120ms;  /* 悬停、按下、小元素消失 */
+  --duration-sm:160ms;  /* 状态变化、小元素出现、跟随指针 */
+  --duration-md:250ms;  /* 原地改长度、交替替换、按钮和提示出现 */
+  --duration-lg:500ms;  /* 整组移动、开场 */
+  /* 卡片环专用：视角切换和翻面是唯一超过 0.5 秒的例外 */
+  --ease-ring-view:cubic-bezier(.65,0,.35,1);  /* 卡片环视角切换 */
+  --ease-ring-flip:cubic-bezier(.3,0,.6,1);    /* 卡片环翻面 */
+  --duration-ring-view:1100ms;  /* 视角切换 */
+  --duration-ring-flip:1800ms;  /* 翻面，从正面向外错开 */
+  --duration-ring-step:320ms;   /* 滚轮、方向键每次一张 */
+  --duration-ring-focus:760ms;  /* 点侧面的卡转到正面 */
+  --duration-ring-snap-min:420ms;--duration-ring-snap-max:1100ms;  /* 拖动松手后吸附，按距离取值 */
+  --duration-ring-idle:140ms;   /* 触控板停下多久后吸附 */
+  --duration-ring-bump-out:130ms;--duration-ring-bump-back:380ms;  /* 到头外顶、弹回 */
+  --duration-ring-press:140ms;--duration-ring-release:320ms;  /* 按下缩到 0.95、弹回 */
+  --ring-stagger:55ms;          /* 排开、收回时逐张错开 */
+}
+
+/* ---------- 黑色主题 ---------- */
+html[data-theme="dark"]{color-scheme:dark;
+  --ink:#eef1ef;--ink2:#a3aaa6;--ink3:#7d847f;--rule:rgba(255,255,255,.14);--hair:rgba(255,255,255,.08);--tint:rgba(255,255,255,.04);--tint2:rgba(255,255,255,.07);
+  --accent:#68e78e;--accent-t:rgba(104,231,142,.13);--accent-m:rgba(104,231,142,.32);
+  --exact:#ff5c63;--pre:#f2c14e;
+  --sans:"Outfit","Noto Sans SC","Microsoft YaHei UI","Microsoft YaHei","PingFang SC",system-ui,sans-serif;
+  --num:"Outfit","Noto Sans SC","Avenir Next","Segoe UI",Arial,sans-serif;
+  --page:#0f1110;--on-ink:#0f1110;--glow:rgba(104,231,142,.22)}
+
+/* ---------- 设计网格、圆角、字号、间距（只在报告页面块内用） ---------- */
+.rp{
+  --u:calc(100cqw / 1280);
+  --r-page:calc(8*var(--u));--r-card:calc(16*var(--u));--r-pop:calc(12*var(--u));--r-ctl:calc(8*var(--u));--r-inner:calc(4*var(--u));--r-pill:999px;
+  --fs-11:calc(11*var(--u));
+  --fs-12:calc(12*var(--u));
+  --fs-125:calc(12.5*var(--u));
+  --fs-13:calc(13*var(--u));
+  --fs-14:calc(14*var(--u));
+  --fs-15:calc(15*var(--u));
+  --fs-16:calc(16*var(--u));
+  --fs-18:calc(18*var(--u));
+  --fs-20:calc(20*var(--u));
+  --fs-22:calc(22*var(--u));
+  --fs-title:calc(26*var(--u));   /* 页面标题 */
+  --fs-kpi:calc(34*var(--u));     /* 关键数字 */
+  --fs-cover:calc(48*var(--u));      /* 封面零件名 */
+  /* 间距一律取 4 的倍数 */
+  --sp-1:calc(4*var(--u));--sp-2:calc(8*var(--u));--sp-3:calc(12*var(--u));--sp-4:calc(16*var(--u));
+  --sp-5:calc(20*var(--u));--sp-6:calc(24*var(--u));--sp-8:calc(32*var(--u));
+  /* 页边距：上 32，左右 56，下 24 */
+  --page-pad:calc(32*var(--u)) calc(56*var(--u)) calc(24*var(--u));
+}
+
+/* ---------- 判定状态、判定图、位置高亮 ---------- */
+:root{
+  --status-fail:#3f5d84;  /* 有未通过：检查格实心 */
+  --status-ref:#cbd5e2;  /* 同属两类的引用格 */
+  --status-pass:#e3e8ee;  /* 已通过 */
+  --status-pending:#3f5d84;  /* 有未完成：描边 */
+  --status-unsupported:#c1c8d0;  /* 平台暂不支持：虚线 */
+  --chart-track:#e6eaef;  /* 刻度条轨道 */
+  --chart-band:#c5d4e8;  /* 合格区（问题卡刻度条） */
+  --chart-band-soft:#e3ebf5;  /* 合格区（判定分布、档位条当前档） */
+  --chart-limit:#8fa6c6;  /* 要求界限线 */
+  --chart-axis:#d3d9e0;  /* 判定分布横轴 */
+  --chart-dot-pass:#a9b3bf;  /* 通过的判定点 */
+  --chart-mark:#17202a;  /* 实测线、未通过的点 */
+  --chart-tick:#55606c;  /* 刻度文字 */
+  --chart-tick-soft:#8b95a1;  /* 次要刻度文字 */
+  --chart-tier-off:#f2f4f6;  /* 档位条其他档 */
+  --loc-exact-fill:#d1242f;--loc-exact-opacity:.55;--loc-exact-line:#b01d27;   /* 准确位置（红） */
+  --loc-range-fill:#e0ad2e;--loc-range-opacity:.62;--loc-range-line:#b98a14;   /* 所在范围（黄） */
+}
+html[data-theme="dark"]{
+  --status-fail:#eef1ef;
+  --status-ref:#39403c;
+  --status-pass:#252a27;
+  --status-pending:#eef1ef;
+  --status-unsupported:rgba(255,255,255,.22);
+  --chart-track:rgba(255,255,255,.1);
+  --chart-band:#2d5a3b;
+  --chart-band-soft:#1d3324;
+  --chart-limit:rgba(104,231,142,.7);
+  --chart-axis:rgba(255,255,255,.14);
+  --chart-dot-pass:#59615d;
+  --chart-mark:#eef1ef;
+  --chart-tick:#a3aaa6;
+  --chart-tick-soft:#7d847f;
+  --chart-tier-off:rgba(255,255,255,.05);
+}
