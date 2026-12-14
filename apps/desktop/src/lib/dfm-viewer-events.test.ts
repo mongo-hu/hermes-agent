@@ -362,6 +362,47 @@ describe('DFM analysis failures', () => {
     }
   })
 
+  it('clears a stale failure on the same preview after a successful start without a manifest', () => {
+    const previous = { ...preview, runId: 'preview_1', failure: error }
+    const args = { action: 'start', project_id: 'dfm_1' }
+    const result = { ok: true, project_id: 'dfm_1', run: { run_id: 'run_1', status: 'queued', error: null } }
+    const event = { name: 'dfm_analysis', args, result }
+
+    expect(dfmViewerTargetFromToolComplete(event, previous)).toEqual({ ...preview, runId: 'preview_1' })
+    expect(previous.failure).toEqual(error)
+    expect(dfmViewerTargetFromToolComplete(event, preview)).toBeNull()
+    expect(dfmViewerTargetFromToolComplete({ ...event, args: { ...args, action: 'status' } }, previous)).toBeNull()
+    expect(dfmViewerTargetFromToolComplete({ ...event, args: { ...args, project_id: 'other' } }, previous)).toBeNull()
+    for (const status of ['blocked', 'cancelled']) {
+      const run = { ...result.run, status }
+      expect(dfmViewerTargetFromToolComplete({ ...event, result: { ...result, run } }, previous)).toBeNull()
+    }
+    const run = { ...result.run, status: 'failed', error }
+    expect(dfmViewerTargetFromToolComplete({ ...event, result: { ...result, run } }, previous)?.failure).toEqual(error)
+  })
+
+  it('replays status failure followed by a ready plan without replacing the discovery model', () => {
+    const plan = { plan_id: 'p', status: 'ready' }
+    const result = { ok: true, project_id: 'dfm_1', plan }
+    const discovery = { ...preview, status: 'discovery' as const, revision: 7 }
+    const failed = { ...discovery, failure: error }
+    expect(dfmViewerTargetFromToolComplete({
+      name: 'dfm_analysis', args: { action: 'plan' }, result: { ...result, plan: { ...plan, status: 'waiting_input' } }
+    }, failed)).toBeNull()
+    expect(dfmViewerTargetFromSessionMessages([
+      { role: 'tool', tool_name: 'dfm_analysis', content: {
+        phase: 'discovery', project_id: 'dfm_1', revision: 7, viewer_manifest: preview.manifestPath
+      } },
+      { role: 'assistant', content: null, tool_calls: [
+        { id: 'before', function: { name: 'dfm_analysis', arguments: '{"project_id":"dfm_1","action":"status"}' } },
+        { id: 'after', function: { name: 'dfm_analysis', arguments: '{"project_id":"dfm_1","action":"plan"}' } }
+      ] },
+      { role: 'tool', tool_call_id: 'before', tool_name: 'dfm_analysis',
+        content: { ok: false, error: { code: 'run_not_found', message: 'No run.' } } },
+      { role: 'tool', tool_call_id: 'after', tool_name: 'dfm_analysis', content: JSON.stringify(result) }
+    ])).toEqual(discovery)
+  })
+
   it('clears the failure when a later discovery succeeds', () => {
     const target = dfmViewerTargetFromToolComplete(
       {

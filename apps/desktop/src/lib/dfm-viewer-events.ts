@@ -39,6 +39,13 @@ export function dfmViewerTargetFromToolComplete(
   payload?: GatewayEventPayload,
   previous?: DfmViewerTarget | null
 ): DfmViewerTarget | null {
+  return dfmViewerUpdateFromToolComplete(payload, previous)?.target ?? null
+}
+
+export function dfmViewerUpdateFromToolComplete(
+  payload?: GatewayEventPayload,
+  previous?: DfmViewerTarget | null
+): { target: DfmViewerTarget; updateOnly?: boolean } | null {
   if (payload?.name !== 'dfm_project' && payload?.name !== 'dfm_analysis' && payload?.name !== 'clarify') {
     return null
   }
@@ -55,7 +62,7 @@ export function dfmViewerTargetFromToolComplete(
   // A failed request has no new manifest. Keep the model visible, with the
   // failure attached only to the project that issued the request.
   if (payload.name === 'dfm_analysis' && failed && previous && projectId && projectId === previous.projectId) {
-    return {
+    const target = {
       ...previous,
       failure: {
         code: stringField(error.code, record(run.error).code) || 'analysis_failed',
@@ -64,6 +71,7 @@ export function dfmViewerTargetFromToolComplete(
           '分析未完成，请查看对话中的错误详情。'
       }
     }
+    return { target }
   }
 
   const viewerArtifact = Array.isArray(run.artifacts)
@@ -79,6 +87,24 @@ export function dfmViewerTargetFromToolComplete(
   )
 
   if (!manifestPath) {
+    // A ready plan or a started run supersedes the preview error before
+    // there is a new viewer. Never reopen a dismissed model for this.
+    if (
+      payload.name === 'dfm_analysis' && previous?.failure && previous.status !== 'completed' &&
+      result.ok === true && !result.error && !run.error && !payload.error &&
+      projectId && projectId === previous.projectId &&
+      [args.project_id, result.project_id, run.project_id].every(id => !id || id === projectId)
+    ) {
+      const plan = record(result.plan)
+      const ready = args.action === 'plan' && plan.status === 'ready' && stringField(plan.plan_id)
+      const started = args.action === 'start' && stringField(run.run_id) &&
+        ['queued', 'running', 'reporting', 'succeeded'].includes(stringField(run.status))
+      if (ready || started) {
+        const target = { ...previous }
+        delete target.failure
+        return { target, updateOnly: true }
+      }
+    }
     return null
   }
 
@@ -99,13 +125,14 @@ export function dfmViewerTargetFromToolComplete(
 
   const revision = numberField(discoveryReview.revision, result.revision)
 
-  return {
+  const target: DfmViewerTarget = {
     manifestPath,
     projectId: stringField(payload.project_id, result.project_id, discoveryReview.project_id) || undefined,
     ...(revision !== undefined ? { revision } : {}),
     runId: stringField(payload.run_id, result.run_id, run.run_id, preview.run_id) || undefined,
     status: discovery ? 'discovery' : completed ? 'completed' : 'preview'
   }
+  return { target }
 }
 
 /**

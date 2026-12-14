@@ -13,7 +13,7 @@ import {
   dfmHtmlReportFromToolComplete,
   dfmHtmlReportPathFromToolComplete,
   dfmReportProgressFromToolEvent,
-  dfmViewerTargetFromToolComplete
+  dfmViewerUpdateFromToolComplete
 } from '@/lib/dfm-viewer-events'
 import { gatewayEventRequiresSessionId } from '@/lib/gateway-events'
 import { triggerHaptic } from '@/lib/haptics'
@@ -431,13 +431,13 @@ export function useGatewayEventHandler(deps: GatewayEventDeps) {
           notifyWorkspaceChanged()
         }
 
-        const dfmViewerTarget = dfmViewerTargetFromToolComplete(
+        const viewerUpdate = dfmViewerUpdateFromToolComplete(
           payload,
           sessionId ? readDfmViewerTarget(sessionId) : null
         )
 
-        if (sessionId && dfmViewerTarget) {
-          showDfmViewer(sessionId, dfmViewerTarget, { activate: isActiveEvent })
+        if (sessionId && viewerUpdate) {
+          showDfmViewer(sessionId, viewerUpdate.target, { activate: isActiveEvent, updateOnly: viewerUpdate.updateOnly })
         }
 
         if (sessionId) {

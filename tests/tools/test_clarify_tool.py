@@ -151,6 +151,33 @@ class TestDiscoveryQuestionHandoff:
         assert result["dfm_fact"] == result["dfm_facts"][-1]
         assert result["next_action"] == "plan"
 
+    @pytest.mark.parametrize("count", [330, 465])
+    def test_batch_followup_survives_tool_output_truncation(self, reviewed_dfm, count):
+        from tools.tool_result_storage import maybe_persist_tool_result
+
+        names = [f"appr_region_req#feature-rib-{index:020d}" for index in range(count)]
+        reviewed_dfm.pending[:] = [
+            {"clarification_id": f"clarification_{name}", "question": "外观区域？"} for name in names
+        ]
+        answers = [{"fact_name": name, "value": "非外观"} for name in names]
+
+        def desktop(question, choices, context=None):
+            assert [item["fact_name"] for item in context["items"]] == names
+            return json.dumps({"answers": answers}, ensure_ascii=False)
+
+        raw = clarify_tool("", callback=desktop, dfm_project_id="dfm_test", dfm_fact_name=names[0])
+        result = json.loads(raw)
+        assert json.loads(result["user_response"]) == {"answers": answers}
+        assert result["dfm_facts"] == reviewed_dfm.facts and len(result["dfm_facts"]) == count
+        assert result["dfm_fact"] == result["dfm_facts"][-1]
+        assert result["next_call"] == {
+            "tool": "dfm_analysis", "arguments": {"action": "plan", "project_id": "dfm_test"}
+        }
+        preview = maybe_persist_tool_result(raw, "clarify", "batch", threshold=1500)
+        assert "[Truncated:" in preview
+        assert preview.startswith('{"next_action": "plan", "next_call": ' + json.dumps(result["next_call"]))
+        assert result["instruction"] in preview
+
     @pytest.mark.parametrize("batch_available", [False, True])
     def test_metadata_batch_keeps_form_payload_and_legacy_service_fallback(
         self, reviewed_dfm, monkeypatch, batch_available

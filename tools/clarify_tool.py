@@ -515,7 +515,7 @@ def clarify_tool(
         else {}
     )
 
-    return json.dumps({
+    result = {
         "question": question,
         "choices_offered": choices,
         "user_response": str(user_response).strip(),
@@ -539,7 +539,13 @@ def clarify_tool(
             else {}
         ),
         **continuation,
-    }, ensure_ascii=False)
+    }
+    if dfm_batch_context is not None:
+        # Oversized results may be shown to the model as a prefix only.
+        # Preserve the complete answer echo and all continuation values.
+        first = ("next_action", "next_call", "continuation_required", "instruction")
+        result = {**{key: result[key] for key in first if key in result}, **result}
+    return json.dumps(result, ensure_ascii=False)
 
 
 def check_clarify_requirements() -> bool:

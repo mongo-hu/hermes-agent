@@ -92,11 +92,20 @@ export function readDfmViewerTarget(sessionId: string): DfmViewerTarget | null {
 export function showDfmViewer(
   sessionId: string,
   target: DfmViewerTarget,
-  { activate = true }: { activate?: boolean } = {}
+  { activate = true, updateOnly = false }: { activate?: boolean; updateOnly?: boolean } = {}
 ) {
   const id = canonicalSessionId(sessionId)
 
   if (!id) {
+    return
+  }
+
+  if (updateOnly) {
+    // Keep the original key and its dismissal when a runtime session just
+    // acquired a stored alias. Never select a tab for a cleared error.
+    const targets = $dfmViewerTargets.get()
+    const key = targets[id] ? id : sessionId
+    if (targets[key]) $dfmViewerTargets.set({ ...targets, [key]: target })
     return
   }
 

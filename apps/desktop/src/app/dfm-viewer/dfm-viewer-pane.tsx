@@ -369,8 +369,9 @@ export function DfmClarificationPanel({
       } catch (cause) {
         if (mounted.current && currentRequest.current.requestId === request.requestId) {
           const message = cause instanceof Error ? cause.message : String(cause)
-          setError(message)
-          setNeedsRefresh(/DFM review changed|Refresh the DFM form|dfm_review_stale/i.test(message))
+          const stale = /DFM review changed|Refresh the DFM form|dfm_review_stale/i.test(message)
+          setError(stale ? '特征审核已更新，本次未提交。请重新读取待答问题，核对保留的填写后再提交。' : message)
+          setNeedsRefresh(stale)
           setSubmitting(false)
         }
       }
