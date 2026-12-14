@@ -65,7 +65,7 @@
     "partial",
     "failed"
   ],
-  "dependency_fingerprint": "6fc516f78303f8917376e63ce4f1b9b3e64021a6846c8e0e59ca8b29fea7da3b",
+  "dependency_fingerprint": "bf0e48e8768278d955959314583489f0a11d563c5b97e99caca9569df1e6db2c",
   "engine_version": "occt-dfm-geometry-3.4.2",
   "feature_kinds": [
     "blend",
@@ -639,6 +639,33 @@
       ],
       "feature_kind": "hollow_boss",
       "geometric_id": "G_HOLLOW_BOSS_FILLET_TOP_R",
+      "requires_complete_inventory": [],
+      "requires_relationships": [],
+      "result_schema": {
+        "type": "number"
+      },
+      "scope_modes": [
+        "feature"
+      ],
+      "support_status": "supported",
+      "verification_status": "experimental"
+    },
+    {
+      "canonical_unit": "mm",
+      "context_schema": {
+        "additionalProperties": false,
+        "type": "object"
+      },
+      "dimension": "length",
+      "direction_modes": [
+        "none"
+      ],
+      "evidence_kinds": [
+        "geometry_refs",
+        "field_refs"
+      ],
+      "feature_kind": "hollow_boss",
+      "geometric_id": "G_HOLLOW_BOSS_HOLE_BOTTOM_FILLET_R",
       "requires_complete_inventory": [],
       "requires_relationships": [],
       "result_schema": {

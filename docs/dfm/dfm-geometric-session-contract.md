@@ -1049,6 +1049,8 @@ Desktop 沿用 `POST /api/dfm/projects/{project_id}/discovery/review/direction`�
 
 ## 识别覆盖阻塞与 Worker 升级（2026-12-14）
 
+远端接口兼容：保留 `G_HOLLOW_BOSS_HOLE_BOTTOM_FILLET_R`，空 context 仍直接测量孔底内圆角；同时保留 `G_HOLLOW_BOSS_FILLET_BOTTOM_R` 加 `fillet_location=hole_bottom` 的入口。两个入口复用同一原生测量及证据，通孔仍按真实语义返回不适用。随包 Worker 包含 56 项 G，兼容基线固定为远端提交 `3cf6fe26e` 的 43 项公开 G，并保留本地新增能力。接口兼容测试检查旧 ID、单位、作用域和原有 context 属性；不能用新增指标数量抵消删除旧接口。
+
 `incomplete_inventory` 表示算法覆盖不足，不是尚未回答的用户问题。增量计划仍保留可续接的持久化状态；运行与工具摘要将其呈现为 `needs_attention`，附带 `wait_details.blocking_reasons`，不建议继续轮询。真正存在的待答输入仍单独保留。补全覆盖后，可追加替代片段并恢复执行，原片段不改写。
 
 计划重建时，Worker 的 `capability_version` 变化必须使旧片段失效，优先于按属性、方向或特征范围进行的局部复用。不得将旧构建的片段交给新构建执行。
