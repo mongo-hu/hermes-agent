@@ -79,7 +79,10 @@ def catalog_feature_kind(properties: Mapping[str, Any]) -> str:
     # The current catalog defines HOLE as circular holes and SLOT as non-round
     # holes/slots. These are recognition classes, independent of drilling usage.
     # Generic boss still must not be narrowed to a solid boss.
-    return {"wall": "main_wall", "hole": "round_hole", "slot": "irregular_hole"}.get(kind, kind)
+    # Published ordinary pillars and Worker solid bosses describe the same
+    # solid-column inventory (including prismatic pins), unlike generic boss.
+    return {"wall": "main_wall", "hole": "round_hole", "slot": "irregular_hole",
+            "pillar": "solid_boss"}.get(kind, kind)
 
 
 def _legacy_schema4_properties(payload: Mapping[str, Any]) -> bool:

@@ -2,6 +2,7 @@
 
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -1054,6 +1055,26 @@ def test_native_feature_removal_supersedes_tasks_in_an_existing_plan(model):
     assert all(item.feature_id != wall["feature_id"] for fragment in new_plan.active_plan_fragments() for item in fragment.items)
     assert affected <= {fragment.supersedes for fragment in new_plan.plan_fragments if fragment.status == "stale"}
     assert new_plan.plan_fragments[:len(old_plan.plan_fragments)] == old_plan.plan_fragments
+
+
+def test_worker_upgrade_replaces_fragments_despite_annotation_only_invalidation(model):
+    service, project_id, _wall, _refs = model
+    original = PlanRecord.from_dict(service.analysis("plan", project_id=project_id)["plan"])
+    assert original.plan_fragments
+    old_version = "previous-worker-build"
+    previous = replace(original, invalidated_by="annotation:appearance", plan_fragments=[
+        replace(item, capability_version=old_version,
+                dependency_fingerprint=hashlib.sha256((old_version + item.fragment_id).encode()).hexdigest())
+        for item in original.plan_fragments
+    ])
+    service._store(project_id).update(lambda current: replace(current, plans=[
+        previous if plan.plan_id == previous.plan_id else plan for plan in current.plans
+    ]))
+    rebuilt = PlanRecord.from_dict(service.analysis(
+        "plan", project_id=project_id, base_plan_id=previous.plan_id
+    )["plan"])
+    assert rebuilt.plan_fragments[:len(previous.plan_fragments)] == previous.plan_fragments
+    assert all(item.capability_version != old_version for item in rebuilt.active_plan_fragments())
 
 
 def test_native_removal_uses_the_same_current_groups_as_the_review_projection(model):

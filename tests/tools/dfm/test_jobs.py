@@ -847,3 +847,30 @@ def test_waiting_replacement_refreshes_findings_and_viewer_without_more_geometry
     finding = ManifestStore(project_dir).load().findings[0]
     assert finding.status == "stale"
     assert finding.stale_reason == "plan_replaced"
+
+
+def test_incomplete_inventory_parks_for_attention_and_can_resume(job_env):
+    manager, project_id, analyzer, plan = _waiting_fragment_setup(job_env)
+    pending = replace(plan.plan_fragments[1], blocking_reasons=[{
+        "code": "incomplete_inventory", "feature_kind": "isolated", "status": "partial"}])
+    # A persisted pre-fix fragment may still carry waiting_input.
+    plan = replace(plan, plan_fragments=[plan.plan_fragments[0], pending])
+    run = manager.start(project_id, "fragment", plan=plan)
+    assert analyzer.first_started.wait(2)
+    analyzer.release_first.set()
+    parked = _wait_stage(manager, project_id, run.run_id, "needs_attention")
+    assert parked.completed_fragment_refs == ["ready"]
+    assert not manager._has_ready_work(parked)
+    from tools.dfm.runtime.plan_wait import plan_wait_details
+    details = plan_wait_details(plan)
+    assert details["requires_user_response"] is False
+    assert details["retry_by_waiting"] is False
+    assert details["blocked_fragment_count"] == 1
+    assert details["blocking_reasons"][0]["feature_kind"] == "isolated"
+    resolved = replace(pending, fragment_id="resolved", supersedes="pending", status="ready",
+                       dependency_fingerprint="c" * 64, blocking_reasons=[])
+    manager.append_plan(project_id, run.run_id, replace(plan, plan_id="p2", parent_plan_id="p1",
+                        plan_fragments=[*plan.plan_fragments, resolved]))
+    finished = _wait_status(manager, project_id, run.run_id, RunStatus.SUCCEEDED)
+    assert finished.completed_fragment_refs == ["ready", "resolved"]
+    assert len(analyzer.executed) == 2

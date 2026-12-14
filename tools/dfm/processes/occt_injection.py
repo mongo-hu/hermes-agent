@@ -6,6 +6,7 @@ from typing import Any, Mapping
 
 from ..analyzers.base import AnalyzerContext
 from ..errors import DFMError
+from ..geometry.capability_scope import geometric_feature_kinds
 from ..runtime.process import SESSION_CONTRACT
 from .base import ProcessPlan
 from .injection import InjectionProcessAdapter
@@ -70,7 +71,10 @@ def geometry_binding_index(scope: Mapping[str, Any]) -> dict[str, dict[str, Any]
                 "A supported Geometric ID has an invalid public declaration.",
                 {"geometric_id": geometric_id},
             )
+        geometric_feature_kinds(raw)
         result[geometric_id] = {
+            **({"applicable_feature_kinds": list(raw["applicable_feature_kinds"])}
+               if "applicable_feature_kinds" in raw else {}),
             "schema_bundle_version": str(scope.get("schema_bundle_version") or ""),
             "feature_kind": feature_kind,
             "scope_modes": [str(value) for value in scope_modes],

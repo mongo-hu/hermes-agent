@@ -59,6 +59,7 @@ from .feature_exclusions import (
 )
 from .ontology import BackgroundOntologySync, LocalOntologyStore, OntologySynchronizer
 from .ontology.catalog_contract import catalog_feature_kind
+from .runtime.plan_wait import plan_wait_details
 from .project.inputs import InputRegistrar
 from .project.manifest import ManifestStore
 from .project.geometry_edits import GeometryEdit, geometry_identity
@@ -5641,7 +5642,7 @@ class DFMService:
                                 for item in blocking_reasons
                             )
                             else "needs_attention"
-                            if any(item["code"] in {"missing_reference_relationship", "ambiguous_reference_relationship", "invalid_reference_relationship"}
+                            if any(item["code"] in {"incomplete_inventory", "missing_reference_relationship", "ambiguous_reference_relationship", "invalid_reference_relationship"}
                                    for item in blocking_reasons)
                             else "waiting_input"
                             if blocking_reasons
@@ -5790,6 +5791,8 @@ class DFMService:
                         }
 
                     def fragment_was_affected(fragment, replacement):
+                        if fragment.capability_version != replacement.capability_version:
+                            return True
                         reason = str(parent_plan.invalidated_by or "")
                         if reason.startswith("annotation:"):
                             kinds = set(reason.removeprefix("annotation:").split(","))
@@ -5818,16 +5821,20 @@ class DFMService:
                         return True
 
                     appended_fragments: list[PlanFragmentRecord] = []
+                    matched_parent_ids: set[str] = set()
                     for fragment in plan_fragments:
                         new_keys = fragment_keys(fragment)
                         superseded = next(
                             (
                                 item
                                 for item in active_parent_fragments
-                                if fragment_keys(item).intersection(new_keys)
+                                if item.fragment_id not in matched_parent_ids
+                                and fragment_keys(item).intersection(new_keys)
                             ),
                             None,
                         )
+                        if superseded is not None:
+                            matched_parent_ids.add(superseded.fragment_id)
                         if superseded is not None and (
                             superseded.dependency_fingerprint
                             == fragment.dependency_fingerprint
@@ -5983,6 +5990,11 @@ class DFMService:
                     "next_action": "clarify" if plan.pending_inputs else "confirm_discovery",
                     "clarifications": plan.pending_inputs,
                 })
+            if plan.status == "waiting_input":
+                waiting = plan_wait_details(plan)
+                if waiting["stage"] == "needs_attention":
+                    response.update({"status": "needs_attention", "requires_user_response": waiting["requires_user_response"],
+                                     "next_action": "review_context", "wait_details": waiting})
             return response
         if action == "start":
             plan_id = str(params.get("plan_id") or "").strip()
@@ -6014,13 +6026,17 @@ class DFMService:
                     },
                 )
             if plan.status == "waiting_input":
+                waiting = plan_wait_details(plan)
                 raise DFMError(
                     "plan_not_ready",
                     "The selected plan has no runnable Geometric fragment.",
                     {
                         "plan_id": plan.plan_id,
                         "status": plan.status,
-                        "next_action": "clarify" if plan.pending_inputs else "confirm_discovery",
+                        "next_action": "clarify" if plan.pending_inputs else (
+                            "review_context" if waiting["stage"] == "needs_attention" else "confirm_discovery"
+                        ),
+                        "wait_details": waiting,
                         "pending_inputs": plan.pending_inputs,
                     },
                 )
@@ -6096,6 +6112,13 @@ class DFMService:
 
     def _run_dict(self, project_id: str, run: RunRecord) -> dict[str, Any]:
         payload = run.to_dict()
+        if run.status is RunStatus.RUNNING and run.plan_snapshot and run.stage in {
+            "waiting_input", "waiting_review", "needs_attention"
+        }:
+            # Also explain old parked runs without rewriting their immutable plan.
+            waiting = plan_wait_details(PlanRecord.from_dict(run.plan_snapshot))
+            payload["stage"] = waiting["stage"]
+            payload["wait_details"] = waiting
         project_dir = self.workspace.project_dir(project_id)
         payload["artifacts"] = [
             {

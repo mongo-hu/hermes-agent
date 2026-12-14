@@ -282,7 +282,14 @@ def _plan_tool_summary(result: dict) -> dict:
     # Retain service control state independently of the compact plan data.
     # waiting_input is resumable, not a terminal "stop" result.
     pending = plan.get("pending_inputs", [])
-    if plan["status"] == "waiting_input":
+    if result.get("status") == "needs_attention" and not pending:
+        summary.update({
+            "status": "needs_attention", "requires_user_response": False,
+            "next_action": "review_context", "next_call": None,
+            "continuation_required": False,
+            "wait_details": result.get("wait_details", {}),
+        })
+    elif plan["status"] == "waiting_input":
         summary.update({
             "status": result.get("status", "clarification_required" if pending else "discovery_review_required"),
             "phase": "analysis", "requires_user_response": True,
@@ -308,6 +315,8 @@ def _run_tool_summary(result: dict, action: str) -> dict:
         next_action = "complete" if action == "result" else "result"
     elif status in {"failed", "blocked", "cancelled"}:
         next_action = "complete"
+    elif run.get("stage") == "needs_attention":
+        next_action = "review_context"
     elif run.get("analyzer_key") in {"occt_cpp", "step"}:
         next_action = "report_context"
     else:
@@ -319,7 +328,7 @@ def _run_tool_summary(result: dict, action: str) -> dict:
             key: run[key]
             for key in (
                 "run_id", "plan_id", "analyzer_key", "status", "stage",
-                "progress_percent", "error",
+                "progress_percent", "error", "wait_details",
             )
             if key in run
         } | {

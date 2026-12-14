@@ -15,6 +15,7 @@ from tools.dfm.analyzers.base import AnalyzerContext, CancellationToken
 from tools.dfm.analyzers.occt import OcctAnalyzer
 from tools.dfm.contracts import FeatureRecord, InputRecord
 from tools.dfm.evaluation import EvaluationEngine
+from tools.dfm.geometry.capability_scope import geometric_feature_kinds
 from tools.dfm.evidence import FieldEvidenceEngine
 from tools.dfm.feature_recognition.occt_cpp import OCCTCppFeatureRecognitionProvider
 from tools.dfm.ontology import LocalOntologyStore
@@ -122,7 +123,13 @@ def test_native_hole_core_rules_and_report_are_paired_cached_and_grouped(tmp_pat
         store = LocalOntologyStore(tmp_path / "catalog.sqlite3")
         store.install_package(core_publication(family))
         store.configure_geometric_bindings({g["geometric_id"]: g for g in capability["geometrics"]})
-        assert {spec["feature_kind"] for spec in store.geometric_scope_specs("injection")} == {native_kind}
+        capabilities = {g["geometric_id"]: g for g in capability["geometrics"]}
+        scopes = store.geometric_scope_specs("injection")
+        assert scopes
+        for spec in scopes:
+            assert set(spec["feature_kinds"]) == {native_kind}
+            allowed = geometric_feature_kinds(capabilities[spec["geometric_id"]])
+            assert allowed is not None and native_kind in allowed
         plan = catalog_plan(store.compile("injection", {"material": "ABS"}, []))
         context = {} if kind == "round" else {"forming_scope_id": "MAIN", "draw_direction": [0,0,1],
                    "coordinate_system": "model", "direction_source": "user_confirmed"}

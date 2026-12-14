@@ -98,6 +98,39 @@ Worker 的 `quality.core_region` 映射为展示 `physical_region_id`，`core_se
 
 曲面、斜底或预算不足时，Worker 保留已验证局部数值，并另返回 `_coverage` 实例的三个 unsupported 行。Hermes 保留这些未完成判定，不能仅因其余局部通过就把整个特征写成合格。自动三元组校验同时检查核心区域、测量线与方向一致，槽宽值须与真实测量线长度对应。
 
+### 一般孔指标按加强筋通用链路接入（2026-12-11）
+
+本节区分消费端适配、调试 Worker 和正式随仓运行包；不能把调试模型出值视为正式规则已发布。
+
+沿用加强筋的处理方式：Worker 注册 G 并计算几何；Hermes 从实时 capabilities 建立绑定，按审核后的规则编制计划，保存完整结果与证据，再执行规则和生成报告。不在 Python 重写孔几何算法，不添加 Worker 私有算子映射，不修改本地只读规则副本。
+
+| 调试 Worker 的 G | 测量对象／接入要求 |
+| --- | --- |
+| `G_HOLE_BOTTOM_THK` | 排除孔底过渡圆角后的底厚；与正式孔芯薄钢三元组使用同一 ID，合并实现必须保留三元组实例和证据契约 |
+| `G_HOLE_DRAFT` | 孔壁有符号拔模角；孔轴及可用倒扣退出方向由 Worker 解析，消费端遵循实时 `direction_modes`，不强制注入主方向 |
+| `G_HOLE_WALL_REF_THK` | 孔邻近主体壁参考厚度；复用参考 G 的计划及结果链路，不在展示抽样中重新统计 |
+| `G_HOLE_SPACING_MIN` | 当前调试实现为孔轴横截面的材料净距；正式发布前核对审核后的工程定义，不能仅按名称认定等同于整件投影外轮廓距离 |
+| `G_HOLE_TO_HOLE_MIN` | 当前快照中独立孔之间的最小净距；完整清单依赖服从 capability，不额外继承筋交汇指标的清单条件 |
+| `G_HOLE_DIA` | 孔最小直径／净宽；不自动别名为正式薄钢 `G_HOLE_DIA_MIN` 或 `G_SLOT_WID_MIN`，三者口径及实例配对分别验收 |
+
+上述通用孔 G 声明 `feature_kind="*"`、`applicable_feature_kinds=["round_hole","irregular_hole"]`。`geometry_binding_index()` 保留并校验列表；`LocalOntologyStore.geometric_scope_specs()` 和操作数编译都核对发布 Check 的全部适用类别。未声明列表的旧通配能力继续兼容；显式空列表、重复、非字符串和与固定类别冲突的列表报协议声明错误，不能丢弃后扩大适用范围。
+
+`geometry/capability_scope.py` 共用这一解释。`automatic_results.py` 允许显式包含圆孔类别的共享底厚能力，但仍要求完整孔芯三元组、相同测量实例、真实见证线、有限值、单位及通孔零底厚证据。一般孔的单条底厚结果不能冒充自动薄钢结果；普通 G 仍使用原逐项结果保存和规则路径。
+
+Desktop 沿用原审核及报告入口。调试网页此前添加的孔壁／孔底／参考面按钮和六项指标卡片已按用户要求撤销，不向正式 Desktop 新增这些控件。实际状态、近似性、覆盖范围和证据原样归档，不以固定零值补齐失败结果。
+
+本次消费端验证：`test_process_adapters.py`、`test_catalog_alignment.py` 共 155 项通过；`test_automatic_geometric_results.py` 27 项通过。新增 `test_hole_metrics_e2e.py` 经真实 Hermes stdio 客户端访问调试 Worker，圆盲孔、圆通孔 2 项通过，覆盖无需外部方向、底厚／孔径解析值、数值证据和重复计算。测试统一使用 `scripts/run_tests.sh`，真实 Worker 由 `DFM_GEOMETRY_E2E_EXECUTABLE` 显式选择。旧 Worker 未声明一般孔指标时该新增联调跳过，跳过不代表已实现。使用现有随仓 Worker 重跑正式圆孔／槽的盲孔和通孔规则、缓存及报告链路，`test_hole_core_e2e.py -k native_hole_core_rules_and_report` 4 项通过；本轮合计 188 项通过。
+
+**运行包已迁入（2026-12-11）。** 合并源码提交 `4347900` 的完整 59 文件运行包已同步至 `dfm-geometry-exe/windows-x64`，EXE、DLL、Schema 和许可证逐文件 SHA-256 一致；实时 capabilities 与随包快照一致。Worker 仍为 `3.4.2`、bundle `2.13.0`，当前构建指纹为 `7ea2f3228e142b9488ac104f1a3472dd341371a0e1d98926bb4f0fd56d30e296`，EXE SHA-256 为 `ccd75625fe1b275a8ca561629fffb9936d5fdcc8baa1b5ee54dd14e1c84359d9`。此前缺少的 `G_HOLE_DIA_MIN`、`G_HOLE_HEIGHT`、`G_SLOT_WID_MIN`、`G_SLOT_HEIGHT`、`G_SLOT_BOTTOM_THK` 均已保留，当前共声明 55 项受支持 G。
+
+共享 `G_HOLE_BOTTOM_THK` 仅注册一次：圆孔省略 `measurement_mode` 或指定 `hole_core` 时保留正式孔芯三元组、实例 ID 与 `core_region/core_section` 证据；`measurement_mode=material_bottom` 执行一般孔材料底厚算法。异形孔默认仍为一般孔底厚，正式槽芯使用 `G_SLOT_BOTTOM_THK`。两种模式按上下文隔离缓存。发布一般孔材料底厚规则时，应通过已有操作数 `measurement_context` 明确选择 `material_bottom`，不能改变正式孔芯规则的默认值，也不修改本地只读规则包。
+
+远端合并还将旧凸台孔底圆角 ID `G_HOLLOW_BOSS_HOLE_BOTTOM_FILLET_R` 统一为 `G_HOLLOW_BOSS_FILLET_BOTTOM_R` 加 `fillet_location=hole_bottom`；现有消费端优先直传已声明的上下文，保留旧 Worker 的专用 ID 兼容分支。功能口径保留，不将旧 ID 缺失误计为孔芯能力丢失。
+
+本次完整候选包验收：Hermes 194 项通过（能力适配、规则范围、自动结果配对、一般孔和孔芯真实 STEP／规则／报告）；Worker 会话契约 22 项通过。迁入后又从随仓路径复测一般孔与孔芯 12 项通过，这 12 项包含在上述 194 项中，不重复累计。原生合并验证 36 个孔测试、1387 条断言的记录见 Worker 仓库；本轮未重复进行任意模型精度认证。
+
+旧包已完整备份至 `C:/Users/admin/Documents/Codex/2026-12-07/thread-01a239ed-aefb-7530-a114-299b83359892-2/work/worker-before-migration-20261211`。本次更新随仓包及接入测试，没有强制停止或重启用户后台、清除项目、迁移人工修订或修改既有报告；正在运行的后台须正常重启后重新加载消费端代码。旧构建快照遵循现有同构建恢复约束，含人工修订的项目不能直接删除恢复记录。
+
 ### 2.1 文档和接口如何维护
 
 两仓库的文档按职责分别编写，不要求全文相同：
@@ -1013,6 +1046,16 @@ Desktop 沿用 `POST /api/dfm/projects/{project_id}/discovery/review/direction`�
 - 保存失败重试、历史审核组依赖失效、无关任务保留、恢复日志不被失败替换等回归通过。桌面测试截图统一使用 CSS 像素，服务器退出等待覆盖实际连接关闭时限，不修改产品显示或 HTTP 超时配置。
 
 本机日志保存在 Worker 仓库 `out/hermes-plan2-review`，最终后端日志为 `python-tests-final.log`，桌面复测为 `desktop-e2e-recheck.log`。真实拓扑上的 fixture 规则和人工成型候选仅验证软件链路，不表示自动识别能力或工程精度已完成认证。
+
+## 识别覆盖阻塞与 Worker 升级（2026-12-14）
+
+`incomplete_inventory` 表示算法覆盖不足，不是尚未回答的用户问题。增量计划仍保留可续接的持久化状态；运行与工具摘要将其呈现为 `needs_attention`，附带 `wait_details.blocking_reasons`，不建议继续轮询。真正存在的待答输入仍单独保留。补全覆盖后，可追加替代片段并恢复执行，原片段不改写。
+
+计划重建时，Worker 的 `capability_version` 变化必须使旧片段失效，优先于按属性、方向或特征范围进行的局部复用。不得将旧构建的片段交给新构建执行。
+
+同一特征、G 与成型域可能存在多个上下文片段；重建时每个父片段只能被匹配一次，避免多个新片段反复替代同一旧片段、遗漏其他旧构建片段。
+
+本次 Worker 修复采用 STEP 边与面的已声明 B-Rep 容差校验 pcurve/三维边对应关系，继续验证探测点位于裁剪面内部；没有强制设置完整覆盖，也没有增加模型编号特判。同构建恢复校验继续严格执行。旧构建项目只有在独立重放、逐步比较确认特征和人工修订保持一致、完整备份后，才可执行有证据的维护迁移；持久化快照使用逻辑 ID，不使用临时会话句柄。
 
 ## 倒扣区域置信度（2026-11-16）
 

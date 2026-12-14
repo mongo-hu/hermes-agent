@@ -35,6 +35,7 @@ from ..contracts import (
     _expression_operand_aliases,
 )
 from ..errors import DFMError
+from ..geometry.capability_scope import geometric_feature_kinds
 from .catalog_contract import (
     catalog_feature_kind,
     catalog_json_field,
@@ -896,7 +897,8 @@ class LocalOntologyStore:
                 continue
             feature_kind = str(capability["feature_kind"])
             declared_feature_kinds = features_by_check.get(check_id, set())
-            if feature_kind != "*" and feature_kind not in declared_feature_kinds:
+            applicable_kinds = geometric_feature_kinds(capability)
+            if applicable_kinds is not None and not declared_feature_kinds.issubset(applicable_kinds):
                 raise DFMError(
                     "ontology_geometric_scope_mismatch",
                     "A published Check and Worker G capability disagree on feature kind.",
@@ -2248,7 +2250,8 @@ class LocalOntologyStore:
                     **({"measurement_context": fixed_context} if fixed_context else {}),
                 }
             feature_kind = str(capability_binding["feature_kind"])
-            if feature_kind != "*" and feature_kind not in published_feature_kinds:
+            applicable_kinds = geometric_feature_kinds(capability_binding)
+            if applicable_kinds is not None and not set(published_feature_kinds).issubset(applicable_kinds):
                 cls._invalid(
                     "A published Check and Worker G capability disagree on feature kind.",
                     {

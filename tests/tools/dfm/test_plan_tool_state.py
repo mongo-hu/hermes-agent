@@ -2,6 +2,26 @@
 import pytest
 
 from tools.dfm_tool import _plan_tool_summary
+from tools.dfm_tool import _run_tool_summary
+
+
+def test_inventory_failure_is_not_compacted_into_input_or_polling():
+    details = {"retry_by_waiting": False, "blocking_reasons": [{"code": "incomplete_inventory"}]}
+    result = _plan_tool_summary({
+        "project_id": "p", "status": "needs_attention", "wait_details": details,
+        "plan": {"plan_id": "plan", "status": "waiting_input", "rule_bindings": []},
+        "capability": {"status": "available"},
+    })
+    assert result["requires_user_response"] is False
+    assert result["continuation_required"] is False
+    assert result["wait_details"] == details
+    result = _run_tool_summary({"project_id": "p", "run": {
+        "status": "running", "stage": "needs_attention", "analyzer_key": "occt_cpp",
+        "wait_details": details,
+    }}, "status")
+    assert result["next_action"] == "review_context"
+    assert "wait_seconds" not in result
+    assert result["run"]["wait_details"] == details
 
 
 @pytest.mark.parametrize("status,pending,next_action", [

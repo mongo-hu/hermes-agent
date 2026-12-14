@@ -65,7 +65,7 @@
     "partial",
     "failed"
   ],
-  "dependency_fingerprint": "88da75817359daca18bc77436f0e5f4e6e7c062222a3ab433dd1cb8b9dd4ff71",
+  "dependency_fingerprint": "6fc516f78303f8917376e63ce4f1b9b3e64021a6846c8e0e59ca8b29fea7da3b",
   "engine_version": "occt-dfm-geometry-3.4.2",
   "feature_kinds": [
     "blend",
@@ -90,6 +90,51 @@
   ],
   "geometrics": [
     {
+      "applicable_feature_kinds": [
+        "round_hole",
+        "irregular_hole"
+      ],
+      "canonical_unit": "mm",
+      "context_schema": {
+        "additionalProperties": false,
+        "properties": {
+          "measurement_mode": {
+            "enum": [
+              "hole_core",
+              "material_bottom"
+            ],
+            "type": "string"
+          }
+        },
+        "type": "object"
+      },
+      "dimension": "length",
+      "direction_modes": [
+        "none"
+      ],
+      "evidence_kinds": [
+        "geometry_refs",
+        "field_refs"
+      ],
+      "feature_kind": "*",
+      "geometric_id": "G_HOLE_BOTTOM_THK",
+      "requires_complete_inventory": [],
+      "requires_relationships": [],
+      "result_schema": {
+        "minimum": 0.0,
+        "type": "number"
+      },
+      "scope_modes": [
+        "feature"
+      ],
+      "support_status": "supported",
+      "verification_status": "experimental"
+    },
+    {
+      "applicable_feature_kinds": [
+        "round_hole",
+        "irregular_hole"
+      ],
       "canonical_unit": "mm",
       "context_schema": {
         "additionalProperties": false,
@@ -100,10 +145,11 @@
         "none"
       ],
       "evidence_kinds": [
-        "geometry_refs"
+        "geometry_refs",
+        "field_refs"
       ],
-      "feature_kind": "round_hole",
-      "geometric_id": "G_HOLE_BOTTOM_THK",
+      "feature_kind": "*",
+      "geometric_id": "G_HOLE_DIA",
       "requires_complete_inventory": [],
       "requires_relationships": [],
       "result_schema": {
@@ -144,6 +190,37 @@
       "verification_status": "experimental"
     },
     {
+      "applicable_feature_kinds": [
+        "round_hole",
+        "irregular_hole"
+      ],
+      "canonical_unit": "degree",
+      "context_schema": {
+        "additionalProperties": false,
+        "type": "object"
+      },
+      "dimension": "angle",
+      "direction_modes": [
+        "none"
+      ],
+      "evidence_kinds": [
+        "geometry_refs",
+        "field_refs"
+      ],
+      "feature_kind": "*",
+      "geometric_id": "G_HOLE_DRAFT",
+      "requires_complete_inventory": [],
+      "requires_relationships": [],
+      "result_schema": {
+        "type": "number"
+      },
+      "scope_modes": [
+        "feature"
+      ],
+      "support_status": "supported",
+      "verification_status": "experimental"
+    },
+    {
       "canonical_unit": "mm",
       "context_schema": {
         "additionalProperties": false,
@@ -158,6 +235,102 @@
       ],
       "feature_kind": "round_hole",
       "geometric_id": "G_HOLE_HEIGHT",
+      "requires_complete_inventory": [],
+      "requires_relationships": [],
+      "result_schema": {
+        "minimum": 0.0,
+        "type": "number"
+      },
+      "scope_modes": [
+        "feature"
+      ],
+      "support_status": "supported",
+      "verification_status": "experimental"
+    },
+    {
+      "applicable_feature_kinds": [
+        "round_hole",
+        "irregular_hole"
+      ],
+      "canonical_unit": "mm",
+      "context_schema": {
+        "additionalProperties": false,
+        "type": "object"
+      },
+      "dimension": "length",
+      "direction_modes": [
+        "none"
+      ],
+      "evidence_kinds": [
+        "geometry_refs",
+        "field_refs"
+      ],
+      "feature_kind": "*",
+      "geometric_id": "G_HOLE_SPACING_MIN",
+      "requires_complete_inventory": [],
+      "requires_relationships": [],
+      "result_schema": {
+        "minimum": 0.0,
+        "type": "number"
+      },
+      "scope_modes": [
+        "feature"
+      ],
+      "support_status": "supported",
+      "verification_status": "experimental"
+    },
+    {
+      "applicable_feature_kinds": [
+        "round_hole",
+        "irregular_hole"
+      ],
+      "canonical_unit": "mm",
+      "context_schema": {
+        "additionalProperties": false,
+        "type": "object"
+      },
+      "dimension": "length",
+      "direction_modes": [
+        "none"
+      ],
+      "evidence_kinds": [
+        "geometry_refs",
+        "field_refs"
+      ],
+      "feature_kind": "*",
+      "geometric_id": "G_HOLE_TO_HOLE_MIN",
+      "requires_complete_inventory": [],
+      "requires_relationships": [],
+      "result_schema": {
+        "minimum": 0.0,
+        "type": "number"
+      },
+      "scope_modes": [
+        "feature"
+      ],
+      "support_status": "supported",
+      "verification_status": "experimental"
+    },
+    {
+      "applicable_feature_kinds": [
+        "round_hole",
+        "irregular_hole"
+      ],
+      "canonical_unit": "mm",
+      "context_schema": {
+        "additionalProperties": false,
+        "type": "object"
+      },
+      "dimension": "length",
+      "direction_modes": [
+        "none"
+      ],
+      "evidence_kinds": [
+        "geometry_refs",
+        "field_refs"
+      ],
+      "feature_kind": "*",
+      "geometric_id": "G_HOLE_WALL_REF_THK",
       "requires_complete_inventory": [],
       "requires_relationships": [],
       "result_schema": {
@@ -243,6 +416,34 @@
       "requires_complete_inventory": [],
       "requires_relationships": [],
       "result_schema": {
+        "type": "number"
+      },
+      "scope_modes": [
+        "feature"
+      ],
+      "support_status": "supported",
+      "verification_status": "experimental"
+    },
+    {
+      "canonical_unit": "degree",
+      "context_schema": {
+        "additionalProperties": false,
+        "type": "object"
+      },
+      "dimension": "angle",
+      "direction_modes": [
+        "none"
+      ],
+      "evidence_kinds": [
+        "geometry_refs"
+      ],
+      "feature_kind": "hollow_boss",
+      "geometric_id": "G_HOLLOW_BOSS_CORNER_ANGLE",
+      "requires_complete_inventory": [],
+      "requires_relationships": [],
+      "result_schema": {
+        "maximum": 180.0,
+        "minimum": 0.0,
         "type": "number"
       },
       "scope_modes": [
@@ -464,33 +665,6 @@
         "field_refs"
       ],
       "feature_kind": "hollow_boss",
-      "geometric_id": "G_HOLLOW_BOSS_HOLE_BOTTOM_FILLET_R",
-      "requires_complete_inventory": [],
-      "requires_relationships": [],
-      "result_schema": {
-        "type": "number"
-      },
-      "scope_modes": [
-        "feature"
-      ],
-      "support_status": "supported",
-      "verification_status": "experimental"
-    },
-    {
-      "canonical_unit": "mm",
-      "context_schema": {
-        "additionalProperties": false,
-        "type": "object"
-      },
-      "dimension": "length",
-      "direction_modes": [
-        "none"
-      ],
-      "evidence_kinds": [
-        "geometry_refs",
-        "field_refs"
-      ],
-      "feature_kind": "hollow_boss",
       "geometric_id": "G_HOLLOW_BOSS_HOLE_DEPTH",
       "requires_complete_inventory": [],
       "requires_relationships": [],
@@ -645,6 +819,223 @@
       ],
       "feature_kind": "hollow_boss",
       "geometric_id": "G_HOLLOW_BOSS_WALL_THK_MAX",
+      "requires_complete_inventory": [],
+      "requires_relationships": [],
+      "result_schema": {
+        "type": "number"
+      },
+      "scope_modes": [
+        "feature"
+      ],
+      "support_status": "supported",
+      "verification_status": "experimental"
+    },
+    {
+      "canonical_unit": "mm",
+      "context_schema": {
+        "additionalProperties": false,
+        "type": "object"
+      },
+      "dimension": "length",
+      "direction_modes": [
+        "none"
+      ],
+      "evidence_kinds": [
+        "geometry_refs",
+        "field_refs"
+      ],
+      "feature_kind": "solid_boss",
+      "geometric_id": "G_PILLAR_BALL_DIA_MAX",
+      "requires_complete_inventory": [],
+      "requires_relationships": [],
+      "result_schema": {
+        "type": "number"
+      },
+      "scope_modes": [
+        "feature"
+      ],
+      "support_status": "supported",
+      "verification_status": "experimental"
+    },
+    {
+      "canonical_unit": "degree",
+      "context_schema": {
+        "additionalProperties": false,
+        "type": "object"
+      },
+      "dimension": "angle",
+      "direction_modes": [
+        "none"
+      ],
+      "evidence_kinds": [
+        "geometry_refs"
+      ],
+      "feature_kind": "solid_boss",
+      "geometric_id": "G_PILLAR_CORNER_ANGLE",
+      "requires_complete_inventory": [],
+      "requires_relationships": [],
+      "result_schema": {
+        "maximum": 180.0,
+        "minimum": 0.0,
+        "type": "number"
+      },
+      "scope_modes": [
+        "feature"
+      ],
+      "support_status": "supported",
+      "verification_status": "experimental"
+    },
+    {
+      "canonical_unit": "degree",
+      "context_schema": {
+        "additionalProperties": false,
+        "properties": {
+          "coordinate_system": {
+            "const": "model"
+          },
+          "direction_source": {
+            "const": "user_confirmed"
+          },
+          "draw_direction": {
+            "items": {
+              "type": "number"
+            },
+            "maxItems": 3,
+            "minItems": 3,
+            "type": "array"
+          },
+          "forming_scope_id": {
+            "minLength": 1,
+            "type": "string"
+          }
+        },
+        "required": [
+          "forming_scope_id",
+          "draw_direction",
+          "coordinate_system",
+          "direction_source"
+        ],
+        "type": "object"
+      },
+      "dimension": "angle",
+      "direction_modes": [
+        "main",
+        "local"
+      ],
+      "evidence_kinds": [
+        "geometry_refs",
+        "field_refs"
+      ],
+      "feature_kind": "solid_boss",
+      "geometric_id": "G_PILLAR_DRAFT",
+      "requires_complete_inventory": [],
+      "requires_relationships": [],
+      "result_schema": {
+        "type": "number"
+      },
+      "scope_modes": [
+        "feature"
+      ],
+      "support_status": "supported",
+      "verification_status": "experimental"
+    },
+    {
+      "canonical_unit": "mm",
+      "context_schema": {
+        "additionalProperties": false,
+        "type": "object"
+      },
+      "dimension": "length",
+      "direction_modes": [
+        "none"
+      ],
+      "evidence_kinds": [
+        "geometry_refs",
+        "field_refs"
+      ],
+      "feature_kind": "solid_boss",
+      "geometric_id": "G_PILLAR_HEIGHT",
+      "requires_complete_inventory": [],
+      "requires_relationships": [],
+      "result_schema": {
+        "type": "number"
+      },
+      "scope_modes": [
+        "feature"
+      ],
+      "support_status": "supported",
+      "verification_status": "experimental"
+    },
+    {
+      "canonical_unit": "mm",
+      "context_schema": {
+        "additionalProperties": false,
+        "type": "object"
+      },
+      "dimension": "length",
+      "direction_modes": [
+        "none"
+      ],
+      "evidence_kinds": [
+        "geometry_refs",
+        "field_refs"
+      ],
+      "feature_kind": "solid_boss",
+      "geometric_id": "G_PILLAR_ROOT_FILLET_R",
+      "requires_complete_inventory": [],
+      "requires_relationships": [],
+      "result_schema": {
+        "type": "number"
+      },
+      "scope_modes": [
+        "feature"
+      ],
+      "support_status": "supported",
+      "verification_status": "experimental"
+    },
+    {
+      "canonical_unit": "mm",
+      "context_schema": {
+        "additionalProperties": false,
+        "type": "object"
+      },
+      "dimension": "length",
+      "direction_modes": [
+        "none"
+      ],
+      "evidence_kinds": [
+        "geometry_refs",
+        "field_refs"
+      ],
+      "feature_kind": "solid_boss",
+      "geometric_id": "G_PILLAR_ROOT_THK",
+      "requires_complete_inventory": [],
+      "requires_relationships": [],
+      "result_schema": {
+        "type": "number"
+      },
+      "scope_modes": [
+        "feature"
+      ],
+      "support_status": "supported",
+      "verification_status": "experimental"
+    },
+    {
+      "canonical_unit": "mm",
+      "context_schema": {
+        "additionalProperties": false,
+        "type": "object"
+      },
+      "dimension": "length",
+      "direction_modes": [
+        "none"
+      ],
+      "evidence_kinds": [
+        "geometry_refs",
+        "field_refs"
+      ],
+      "feature_kind": "solid_boss",
+      "geometric_id": "G_PILLAR_WALL_REF_THK",
       "requires_complete_inventory": [],
       "requires_relationships": [],
       "result_schema": {

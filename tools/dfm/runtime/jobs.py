@@ -49,6 +49,7 @@ from ..reporting.result_assembler import materialize_result_reports
 from ..viewer import materialize_viewer_manifest
 from .objective_cache import ObjectiveOperationCache
 from .geometric_batches import next_geometric_batch
+from .plan_wait import plan_wait_details
 from .result_documents import read_result_document
 
 
@@ -210,7 +211,7 @@ class JobManager:
         plan = PlanRecord.from_dict(run.plan_snapshot)
         ready = any(item.fragment_id not in run.completed_fragment_refs
                     for item in plan.active_plan_fragments(statuses={"ready"}))
-        resolved_wait = run.stage in {"waiting_review", "waiting_input"} and not (
+        resolved_wait = run.stage in {"waiting_review", "waiting_input", "needs_attention"} and not (
             plan.pending_inputs or plan.active_plan_fragments(statuses={"pending_review", "waiting_input", "needs_attention"})
         )
         return ready or resolved_wait
@@ -608,9 +609,7 @@ class JobManager:
                                 published_plan_id = latest_plan.plan_id
                                 self._publish_batch(project_id, run_id, list(checked_by_path.values()),
                                                     completed_fragment_refs, retired_findings)
-                            waiting_stage = "waiting_review" if any(
-                                item.status == "pending_review" for item in waiting
-                            ) else "waiting_input"
+                            waiting_stage = plan_wait_details(latest_plan)["stage"]
                             parked = self._replace_run(
                                 project_id, run_id,
                                 lambda item: replace(item, stage=waiting_stage, updated_at=_utc_now(), heartbeat_at=_utc_now()),

@@ -353,3 +353,31 @@ def test_occt_inventory_dependencies_name_the_required_feature_kinds():
     scope["geometrics"][0]["requires_complete_inventory"] = True
     with pytest.raises(DFMError):
         geometry_binding_index(scope)
+
+
+def test_hole_scope_keeps_restricted_kinds_and_worker_owned_direction():
+    scope = _occt_geometric_scope()
+    raw = scope["geometrics"][0]
+    raw.update(geometric_id="G_HOLE_DRAFT", feature_kind="*",
+               applicable_feature_kinds=["round_hole", "irregular_hole"])
+    binding = geometry_binding_index(scope)["G_HOLE_DRAFT"]
+    assert binding["applicable_feature_kinds"] == ["round_hole", "irregular_hole"]
+    assert binding["direction_modes"] == ["none"]
+    raw["applicable_feature_kinds"].append("rib")
+    assert "rib" not in binding["applicable_feature_kinds"]
+
+
+@pytest.mark.parametrize("kinds", [None, [], True, "round_hole", ["*"], [""], [1],
+                                  ["round_hole", "round_hole"]])
+def test_invalid_restricted_wildcard_cannot_become_unrestricted(kinds):
+    scope = _occt_geometric_scope()
+    scope["geometrics"][0].update(feature_kind="*", applicable_feature_kinds=kinds)
+    with pytest.raises(DFMError, match="invalid public declaration"):
+        geometry_binding_index(scope)
+
+
+def test_concrete_kind_rejects_conflicting_applicability():
+    scope = _occt_geometric_scope()
+    scope["geometrics"][0]["applicable_feature_kinds"] = ["round_hole"]
+    with pytest.raises(DFMError, match="invalid public declaration"):
+        geometry_binding_index(scope)

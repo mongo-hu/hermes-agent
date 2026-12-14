@@ -133,3 +133,31 @@ def test_slot_local_instances_keep_their_own_width_depth_bottom_and_shared_physi
     wrong = deepcopy(data)
     wrong[0]["value"] = 1.1
     with pytest.raises(DFMError): validate(wrong)
+
+
+def test_shared_hole_bottom_capability_still_requires_a_complete_core_tuple():
+    data = rows()
+    data.append(deepcopy(data[0]))
+    for row, identity, value in zip(data, ["G_HOLE_DIA_MIN", "G_HOLE_HEIGHT", "G_HOLE_BOTTOM_THK"], [1.2, 4, 2]):
+        row.update(geometric_id=identity, value=value)
+        core_quality(row, "round_hole", 1.2)
+    bindings = {row["geometric_id"]: {"support_status": "supported", "feature_kind": "round_hole",
+                "dimension": "length", "canonical_unit": "mm"} for row in data}
+    bottom = bindings["G_HOLE_BOTTOM_THK"]
+    bottom.update(feature_kind="*", applicable_feature_kinds=["round_hole", "irregular_hole"])
+    def check(candidate):
+        return validate_automatic_results(candidate, snapshot_id="snapshot1", input_sha256="a"*64,
+                                          geometric_bindings=bindings)
+    assert check(data) == data
+    with pytest.raises(DFMError):
+        check([data[2]])  # A general bottom measurement is not a thin-steel triple.
+    without_witness = deepcopy(data)
+    without_witness[2]["quality"].pop("core_section")
+    with pytest.raises(DFMError):
+        check(without_witness)
+    bottom["applicable_feature_kinds"] = ["irregular_hole"]
+    with pytest.raises(DFMError):
+        check(data)
+    bottom.pop("applicable_feature_kinds")
+    with pytest.raises(DFMError):
+        check(data)
