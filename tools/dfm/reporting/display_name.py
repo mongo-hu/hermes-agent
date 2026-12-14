@@ -22,6 +22,7 @@ import unicodedata
 
 from ..errors import DFMError
 from .bounded_process import run_bounded as _run_worker
+from .report_text_audit import scan_visible_text
 
 
 LAYOUT_VERSION = "dfm.report-cover/v1"
@@ -63,9 +64,11 @@ def _normalise_name(raw: Any) -> str:
            and char not in "\t\r\n" for char in raw):
         raise _error("report_display_name_invalid", "报告显示名含不可显示的控制字符，请调整后重新创建分析。")
     name = " ".join(raw.split())
-    if (re.search(r"\.(?:step|stp|stpz|x_t|x_b|iges|igs|stl|obj)$", name, re.I)
-            or re.match(r"^(?:[a-zA-Z]:[\\/]|\\\\|file://|/)", name)):
-        raise _error("report_display_name_invalid", "报告显示名应为零件名称，不包含模型文件名或完整路径。")
+    forbidden = (re.match(r"^(?:[a-zA-Z]:[\\/]|\\\\|file://|/)", name)
+                 or re.search(r"\.(?:step|stp|stpz|x_t|x_b|iges|igs|stl|obj)$", name, re.I))
+    if forbidden:
+        raise _error("report_display_name_invalid",
+                     f"报告显示名包含路径或文件名标记“{forbidden.group()}”，请只写零件名称。")
     # An input resource bound, distinct from the approved conservative layout
     # limits used only when the browser cannot measure a name.
     if len(name.encode("utf-8")) > 32768:
@@ -236,6 +239,13 @@ def validate_report_display_name(
     width of the public format; it is not an allocated report identity.
     """
     name = _normalise_name(raw_name)
+    # Only the new, user-supplied title is subject to this preflight. Frozen
+    # plans and the renderer's public label exemptions keep their own contracts.
+    findings = scan_visible_text(name)
+    if findings:
+        fragment = findings[0]["match"]
+        raise _error("report_display_name_invalid",
+                     f"报告显示名中不能包含“{fragment}”，请只写零件名称。")
     fields = _fields(cover_fields)
     # Layout and parsed-manifest caches must not turn a later resource deletion
     # or corruption into an accepted environment fallback, even for one name.

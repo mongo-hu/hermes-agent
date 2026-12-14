@@ -45,6 +45,12 @@ def test_name_cleanup_preserves_engineering_punctuation():
     assert display_name._normalise_name(None) == "零件分析"
 
 
+def test_fixed_cover_labels_are_not_audited_as_part_of_the_name():
+    fields = {"ruleset": "规则集 V1.2", "report_number": "DFM-V2.3"}
+    measured = display_name.validate_report_display_name("壳体", cover_fields=fields)
+    assert all(measured["cover_fields"][key] == value for key, value in fields.items())
+
+
 def test_system_font_substitution_is_measured_and_recorded(real_layout):
     value = display_name.validate_report_display_name("部件\U0001f9ea", cover_fields={"process": "注塑\U0001f9ea"})
     assert value["preflight"]["method"] == "chromium", json.dumps(value["preflight"], ensure_ascii=True)

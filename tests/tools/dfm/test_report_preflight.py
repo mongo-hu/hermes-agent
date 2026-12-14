@@ -83,6 +83,33 @@ def test_rejected_display_name_creates_no_analysis_plan_or_run(ready_report_proj
     assert not after.capabilities.get("review_save_failure")
 
 
+@pytest.mark.parametrize("name,fragment", [
+    ("14.stp DFM Analysis", "14.stp"),
+    ("壳体 CHECK_WALL", "CHECK_WALL"),
+    ("壳体 V1.2", "V1.2"),
+])
+def test_visible_text_violation_rejected_before_saving_plan(ready_report_project, name, fragment):
+    dfm, project_id, store = ready_report_project
+    before = store.load()
+    with pytest.raises(DFMError) as caught:
+        dfm.analysis("plan", project_id=project_id, analyzer_key="occt_cpp", report_display_name=name)
+    assert caught.value.code == "report_display_name_invalid"
+    assert fragment in caught.value.message and "请只写零件名称" in caught.value.message
+    after = store.load()
+    assert after.plans == before.plans
+    assert after.runs == before.runs
+
+
+@pytest.mark.parametrize("name", [
+    "圆角支柱V15联调件", "通孔支柱V15联调件", "零件分析", "复杂结构8-2全量报告",
+    "薄钢高槽测试夹具", "薄钢低槽测试夹具",
+])
+def test_sample_display_names_can_be_saved(ready_report_project, name):
+    dfm, project_id, store = ready_report_project
+    dfm.analysis("plan", project_id=project_id, analyzer_key="occt_cpp", report_display_name=name)
+    assert store.load().plans[-1].report_metadata["display_name"]["text"] == name
+
+
 def test_validated_name_and_catalog_are_saved_in_plan_without_changing_source(ready_report_project, monkeypatch):
     dfm, project_id, store = ready_report_project
     calls = []
@@ -128,7 +155,7 @@ def test_disabled_v2_keeps_legacy_plan_shape_without_font_dependency(ready_repor
     dfm.config = replace(dfm.config, report_enabled=False)
     monkeypatch.setattr("tools.dfm.service.validate_report_display_name",
                         lambda *_a, **_k: pytest.fail("Legacy plans must not measure a v2 cover"))
-    result = dfm.analysis("plan", project_id=project_id, analyzer_key="occt_cpp", report_display_name="ignored for old format")
+    result = dfm.analysis("plan", project_id=project_id, analyzer_key="occt_cpp", report_display_name="14.stp DFM Analysis")
     assert "plan" in result, result
     saved = store.load().plans[-1]
     assert saved.report_metadata is None
