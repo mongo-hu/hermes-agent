@@ -8,7 +8,7 @@ from threading import Event
 
 import pytest
 
-from tools.dfm.contracts import ProjectManifest
+from tools.dfm.contracts import PlanRecord, ProjectManifest, RunRecord, RunStatus
 from tools.dfm.errors import DFMError, ManifestCommitError
 from tools.dfm.project import manifest as module
 from tools.dfm.project.manifest import ManifestStore
@@ -43,6 +43,49 @@ def test_reads_and_save_arguments_cannot_mutate_the_committed_state(tmp_path):
     read = store.load()
     read.capabilities["test"]["value"].append(3)
     assert store.load().capabilities == {"test": {"value": [1]}}
+
+
+def test_detached_revisions_preserve_unknown_data_and_internal_aliases(tmp_path):
+    store = ManifestStore(tmp_path)
+    values = {"future": [{"list": [None, True, 17, 0.125, "测试"]}]}
+    plan = PlanRecord("p", "step", ["a"], "ready", "now", report_metadata=values)
+    run = RunRecord("r", "a", "1", RunStatus.RUNNING, "now", "now",
+                    plan_snapshot={"report_metadata": values})
+    store.save(replace(project(), plans=[plan], runs=[run]))
+    values["future"].clear()
+
+    first = store.load()
+    metadata = first.plans[0].report_metadata
+    assert metadata is first.runs[0].plan_snapshot["report_metadata"]
+    assert first.runs[0].status is RunStatus.RUNNING
+    metadata["future"].clear()
+    committed = store.update(lambda current: replace(
+        current, runs=[replace(current.runs[0], heartbeat_at="later")]))
+    committed.runs[0].plan_snapshot["report_metadata"]["future"].clear()
+    for cached in (True, False):
+        if not cached:
+            with module._LOCKS_GUARD:
+                module._STATES.pop(store.path, None)
+        read = store.load()
+        assert read.revision == 1 and read.runs[0].heartbeat_at == "later"
+        for current in (read.plans[0].report_metadata, read.runs[0].plan_snapshot["report_metadata"]):
+            assert current["future"][0]["list"] == [None, True, 17, 0.125, "测试"]
+        read.runs[0].plan_snapshot["report_metadata"]["future"].clear()
+        assert store.load().runs[0].plan_snapshot["report_metadata"]["future"]
+
+
+def test_failed_transform_keeps_nested_mutations_private(tmp_path):
+    store = ManifestStore(tmp_path)
+    store.save(replace(project(), capabilities={"future": {"extra": (["a"],)}}))
+
+    def fail(current):
+        current.capabilities["future"]["extra"][0].append("discard")
+        raise ValueError("aborted")
+
+    with pytest.raises(ValueError, match="aborted"):
+        store.update(fail)
+    assert store.load().capabilities["future"]["extra"] == (["a"],)
+    assert store.load().revision == 0
 
 
 def test_atomic_external_write_invalidates_memory_and_enforces_revision(tmp_path):

@@ -10,7 +10,7 @@ import time
 from collections import OrderedDict
 from contextlib import contextmanager
 from copy import deepcopy
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, is_dataclass, replace
 from pathlib import Path
 from typing import Callable, Iterator
 from uuid import uuid4
@@ -34,6 +34,41 @@ class _CommittedState:
     manifest: ProjectManifest
     journal_end: int
     checkpoint_revision: int
+
+    def __deepcopy__(self, memo):
+        return replace(self, manifest=_copy_record(self.manifest, memo))
+
+
+_SCALARS = frozenset((str, int, float, bool, type(None)))
+
+
+def _copy_record(value, memo):
+    """Detach cached DFM records without dispatching deepcopy for every JSON scalar."""
+    identity = id(value)
+    if identity in memo:
+        return memo[identity]
+    kind = type(value)
+    # Only exact builtins take the fast path. Preserve aliases, types and
+    # extension values (including fields unknown to this version of Hermes).
+    if kind is dict:
+        result = memo[identity] = {}
+        for key, item in value.items():
+            if type(key) not in _SCALARS:
+                key = deepcopy(key, memo)
+            result[key] = item if type(item) in _SCALARS else _copy_record(item, memo)
+        return result
+    if kind is list:
+        result = memo[identity] = []
+        for item in value:
+            result.append(item if type(item) in _SCALARS else _copy_record(item, memo))
+        return result
+    if kind.__module__ == ProjectManifest.__module__ and is_dataclass(kind) and not hasattr(kind, "__slots__"):
+        # Frozen records still contain mutable collections. Copy their
+        # instance state without invoking constructors or wire projections.
+        result = memo[identity] = object.__new__(kind)
+        object.__setattr__(result, "__dict__", _copy_record(vars(value), memo))
+        return result
+    return deepcopy(value, memo)
 
 
 _FileSignature = tuple[int, int, int, int]
