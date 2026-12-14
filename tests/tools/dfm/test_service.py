@@ -28,6 +28,7 @@ from tools.dfm.contracts import (
     GeometricFindingRecord,
     GeometricRequest,
     GeometricRuleBinding,
+    GeometricRuleOperand,
     FormingScopeRecord,
     GeometryRef,
     ObservationRecord,
@@ -1215,6 +1216,46 @@ def test_analysis_batch_unions_plan_operations_and_preserves_single_fact_semanti
     one = dfm._apply_confirmed_facts(before, facts[:1])
     assert one.plans[0].affected_operation_ids == ["operation-material"]
     assert one.plans[0].invalidated_by == "fact:material"
+
+
+def test_plan_reads_relationships_only_for_extra_operands_and_keeps_ambiguity(service):
+    dfm, _ = service
+    dfm.occt_geometry_capability = {"contract_version": "dfm.geometry/v2", "geometrics": [
+        {"geometric_id": gid, "feature_kind": kind, "support_status": "supported",
+         "scope_modes": ["feature"], "direction_modes": ["local"], "requires_complete_inventory": [],
+         "requires_relationships": [], "context_schema": {"required": []}}
+        for gid, kind in (("G_RIB", "rib"), ("G_WALL", "main_wall"))
+    ]}
+    reads = []
+
+    class Relationships(list):
+        def __iter__(self):
+            reads.append(True)
+            return super().__iter__()
+
+    links = Relationships([{"nested": [{"target": "second"}, {"target": "outside"}]}])
+    features = [FeatureRecord("rib", "rib", [], 1.0, relationships=links)]
+    features.extend(FeatureRecord(key, "main_wall", [], 1.0) for key in ("first", "second", "outside"))
+    manifest = SimpleNamespace(features=features, capabilities={})
+    snapshot = SimpleNamespace(worker_snapshot_id="w", feature_refs=["rib", "first", "second"], forming_scopes=[])
+    primary = GeometricRuleBinding("b", "G_RIB", "rule", ">=", "identity")
+    plan = ProcessPlan(
+        process="injection", adapter_version="test", scope_id="test", scope_version="test",
+        rules={}, operations=[], accepted_inputs={"step"}, rule_bindings=[primary],
+        binding_selectors={"b": {"actual": {"feature_kind": "rib"}, "base": {"feature_kind": "main_wall"}}},
+    )
+    single = dfm._bind_geometric_scope(plan, manifest, snapshot)
+    assert single.rule_bindings[0].feature_refs == ["rib"]
+    assert not reads
+    pair = replace(primary, additional_operands=[GeometricRuleOperand("base", "G_WALL")])
+    plan = replace(plan, rule_bindings=[pair])
+    bound = dfm._bind_geometric_scope(plan, manifest, snapshot)
+    assert bound.rule_bindings[0].additional_operands[0].feature_refs == ["second"]
+    links.append({"target": "first"})
+    with pytest.raises(DFMError) as exc:
+        dfm._bind_geometric_scope(plan, manifest, snapshot)
+    assert exc.value.code == "analysis_operand_ambiguous"
+    assert exc.value.details["feature_ids"] == ["first", "second"]
 
 
 def test_geometric_binding_keeps_one_local_scope_waiting_while_another_is_ready(

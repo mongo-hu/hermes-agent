@@ -3824,11 +3824,15 @@ class DFMService:
                         or (feature_kind == "*" and item.kind in selector.get("feature_kinds", [])))
                 ]
 
+            # The same snapshot is consulted for every bound operand. Only
+            # membership uses this index; candidate traversal stays ordered.
+            snapshot_ids = frozenset(snapshot.feature_refs)
+
             def relationship_refs(feature):
                 refs: set[str] = set()
 
                 def collect(value):
-                    if isinstance(value, str) and value in snapshot.feature_refs:
+                    if isinstance(value, str) and value in snapshot_ids:
                         refs.add(value)
                     elif isinstance(value, dict):
                         for nested in value.values():
@@ -3856,7 +3860,7 @@ class DFMService:
                 for primary in primary_candidates:
                     selected_additional = []
                     complete = True
-                    related = relationship_refs(primary)
+                    related = relationship_refs(primary) if binding.additional_operands else ()
                     for operand in binding.additional_operands:
                         operand_candidates = candidates(
                             selector_map.get(operand.alias, {})
