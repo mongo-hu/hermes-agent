@@ -68,6 +68,7 @@ export interface ReviewContext {
   revision: number
   edit_timeout_ms?: number
   snapshot_id?: string
+  review_rebased?: boolean
   features: ReviewFeature[]
   forming_scopes: ReviewScope[]
   review_groups: ReviewGroup[]
@@ -103,6 +104,29 @@ export interface ReviewNavigation {
   category: ReviewCategory
   objectId: string
   sequence: number
+}
+
+export interface ReviewConfirmationReceipt {
+  project_id: string
+  revision: number
+  snapshot_id: string
+  worker_snapshot_id: string
+  review_rebased?: boolean
+  review_update: { confirmed_review_group_ids: string[]; pending_count: number }
+}
+
+/** A default acceptance updates review state only; retain every geometry array. */
+export function applyConfirmationReceipt(context: ReviewContext, receipt: ReviewConfirmationReceipt): ReviewContext | null {
+  if (receipt.project_id !== context.project_id || receipt.snapshot_id !== context.snapshot_id || receipt.revision < context.revision) {return null}
+  const accepted = new Set(receipt.review_update.confirmed_review_group_ids)
+  const review_groups = context.review_groups.map(group => accepted.has(group.review_group_id)
+    ? { ...group, status: 'confirmed' as const } : group)
+  const features = new Set(review_groups.filter(group => group.kind === 'ordinary_structure' && group.status === 'confirmed').flatMap(group => group.target_refs))
+  const scopes = new Set(review_groups.filter(group => ['forming_scope', 'product_forming'].includes(group.kind) && group.status === 'confirmed').flatMap(group => group.target_refs))
+  return { ...context, revision: receipt.revision, review_rebased: receipt.review_rebased, review_groups,
+    features: context.features.map(feature => features.has(feature.feature_id) ? { ...feature, status: 'confirmed' } : feature),
+    forming_scopes: context.forming_scopes.map(scope => scopes.has(scope.forming_scope_id)
+      ? { ...scope, status: 'confirmed', direction_source: 'user_confirmed' } : scope) }
 }
 
 export function reviewCategory(group: ReviewGroup): ReviewCategory {

@@ -620,7 +620,7 @@ def test_more_than_256_native_g_results_and_check_evaluations_survive_all_batche
         for context in contexts:
             assert {row["quality"]["face_index"] for row in results if row["context"] == context} == selected_faces
         assert len({row["result_id"] for row in results}) == len(results)
-        assert len([row for row in artifacts if row.kind == "geometric_batch"]) == 1
+        assert len([row for row in artifacts if row.kind == "geometric_batch"]) > 1
         evaluated = EvaluationEngine().materialize(project_dir, run_id, plan, [result_artifact])
         clear_result_document_cache()
         evaluations = read_result_document(project_dir / evaluated.relative_path, "evaluations")["evaluations"]

@@ -18,6 +18,7 @@ from uuid import uuid4
 
 from ...errors import DFMError
 from .template import load_single_jsonl
+from .editor_layout import LAYOUT_PAGE_BATCH_SIZE
 from ...geometry.gap_regions import group_gap_issues
 
 RUNTIME_DIR = Path(__file__).with_name('editor_runtime')
@@ -82,14 +83,14 @@ def wrap_editor_report(source: Path, llm_path: Path, runtime_path: Path, output:
                 [sys.executable, str(Path(__file__).with_name('editor_layout.py')),
                  str(source), str(extractor), str(layout_path)],
                 cwd=scratch, capture_output=True, text=True, encoding='utf-8',
-                errors='replace', timeout=120,
+                errors='replace', timeout=120 + 30 * max(1, math.ceil(raw.count(b'class="slide ') / LAYOUT_PAGE_BATCH_SIZE)),
                 creationflags=subprocess.CREATE_NO_WINDOW if sys.platform == 'win32' else 0,
             )
         except subprocess.TimeoutExpired as exc:
             raise DFMError('report_generation_failed', 'DFM editor layout extraction timed out.') from exc
         if completed.returncode:
             raise DFMError('report_generation_failed',
-                           'DFM editor layout extraction failed. Install the DFM Playwright dependency and Chromium browser.',
+                           'DFM editor layout extraction failed. Check the browser error in details.',
                            {'error': completed.stderr[-4000:]})
         layout = json.loads(layout_path.read_text(encoding='utf-8'))
     validate_layout(layout)

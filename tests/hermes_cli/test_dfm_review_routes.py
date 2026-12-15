@@ -42,6 +42,20 @@ def api(monkeypatch):
     return client, service
 
 
+def test_compact_confirmation_returns_receipt_without_loading_full_review_context(api):
+    client, service = api
+    receipt = {"ok": True, "project_id": "dfm_test", "revision": 8, "snapshot_id": "snapshot",
+               "review_update": {"confirmed_review_group_ids": ["group"], "pending_count": 0}}
+    service.analysis.side_effect = None
+    service.analysis.return_value = receipt
+    response = client.post("/api/dfm/projects/dfm_test/discovery/review/confirm", json={
+        "review_group_ids": ["group"], "expected_revision": 7, "expected_snapshot_id": "snapshot", "compact": True})
+    assert response.status_code == 200
+    assert response.json() == receipt
+    service.analysis.assert_called_once_with("confirm_discovery", project_id="dfm_test", review_group_ids=["group"],
+        expected_revision=7, expected_snapshot_id="snapshot", compact=True)
+
+
 def test_review_context_is_read_only_and_confirmation_keeps_revision_and_group_ids(api):
     client, service = api
     assert client.get("/api/dfm/projects/dfm_test/discovery/review").status_code == 200
@@ -56,6 +70,33 @@ def test_review_context_is_read_only_and_confirmation_keeps_revision_and_group_i
         "review_group_ids": ["group1"],
         "expected_revision": 7,
     }
+
+
+def test_confirmation_preserves_rebased_notice_when_loading_fresh_response(api):
+    client, service = api
+    state = service.analysis("review_context", project_id="dfm_test")
+    service.analysis.side_effect = lambda action, **params: (
+        {**state, "review_rebased": True} if action == "confirm_discovery" else state)
+    response = client.post("/api/dfm/projects/dfm_test/discovery/review/confirm",
+        json={"review_group_ids": ["unchanged-group"], "expected_revision": 6, "expected_snapshot_id": "old-review"})
+    assert response.status_code == 200, response.text
+    assert response.json()["review_rebased"] is True
+
+
+def test_large_review_responses_bypass_event_loop_dictionary_encoding(api, monkeypatch):
+    import fastapi.routing
+    original = fastapi.routing.jsonable_encoder
+    def reject_review_on_loop(value, *args, **kwargs):
+        if isinstance(value, dict) and value.get("project_id") == "dfm_test":
+            raise AssertionError("DFM responses must be encoded in the route worker thread")
+        return original(value, *args, **kwargs)
+    monkeypatch.setattr(fastapi.routing, "jsonable_encoder", reject_review_on_loop)
+    client, _ = api
+    result = client.get("/api/dfm/projects/dfm_test/discovery/review")
+    assert result.status_code == 200 and result.json()["project_id"] == "dfm_test"
+    result = client.post("/api/dfm/projects/dfm_test/discovery/review/confirm",
+                         json={"review_group_ids": ["group1"], "expected_revision": 7})
+    assert result.status_code == 200 and result.json()["revision"] == 7
 
 
 def test_direction_uses_current_server_geometry_and_user_supplied_vector(api):

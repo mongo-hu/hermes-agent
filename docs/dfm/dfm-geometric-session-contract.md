@@ -8,6 +8,15 @@
 
 [开发导航](README.md)
 
+### 大模型批次消费与进度（2026-12-16）
+
+- 一个计划冻结各 Worker 快照完整的 `snapshot_review_approvals` 台账，各批次传递同一份确认信息。片段仍只记录自身依赖，用于局部失效；不能把单片段的局部确认集合当作整个模型的确认状态。
+- 只有快照、上下文及冻结确认台账一致的任务可以合批。批内完成百分比映射到该批在总计划中的范围，避免首批完成就显示整个计算已到 70%。
+- 规则评估在单次冻结输入内索引指标、上下文、计划片段和测量实例；跨评估不复用查询索引。特征归属、来源片段、缺失值、外观规则与聚合条件仍按原规则校验。
+- Worker 的阶段、内部 `phase` 和心跳保留在后端日志。薄钢扫描额外记录已处理面片对数及当前两面编号；全局扫描超时必须作为计算失败消费，不能因 HTML 可生成就视为完整验收。
+- Worker 的薄钢扫描按快照复用成功或超时状态，避免后续批次重复启动同一次已超时扫描；取消后允许重试，未完成值不能伪装成成功结果。算法筛选与缓存细节由 Worker 仓库的 `docs/gap-width-analysis-design.md` 维护。
+- Worker 内部最多并行求解 8 个薄钢面片对，主线程统一发布进度并按固定顺序合并。2026-12-16 起，`geometrics.compute` 和 `fields.prepare` 采用可取消、无固定时间截止的执行策略；Hermes 同样不对这两类 Job 使用 `job_timeout_seconds` 自动取消。用户取消仍生效，状态查询、续租和进度持续运行。指标等待中的暂时性状态查询/续租超时会重试，不重新提交计算；Worker 崩溃、断开及真实计算失败仍正常报告。其他几何任务继续使用原等待预算。
+
 ## 1. Hermes 的职责与改造范围
 
 Hermes 负责决定“检查什么、需要算什么、结果是否符合要求”；OCCT Worker 负责识别结构和计算客观几何量。
@@ -225,7 +234,23 @@ RPC 即“远程过程调用”：Hermes 把方法名和参数交给另一个进
 
 ### 4.3 修订、方向确认与任务失效
 
-用户接受或修改候选方案，仍通过 forming_scopes.revise 提交新快照。inferred 方向转为 user_confirmed、candidate 转为 confirmed 属于计算语义变化，不能只在 Hermes 改确认标记。未改变 Worker 对象的纯审核元数据可保留原 Worker 快照。
+接受默认结果只更新 Hermes 的审核记录，不调用 Worker 修订、不创建几何快照、不重建 Viewer。结构、属性和完整出模方案可以在同一次确认中提交；缺少成型面、机构或有效方向的方案仍拒绝确认。原快照保留识别来源和候选状态，Desktop、计划编译依据审核记录投影“已确认”状态。
+
+计算时，计划片段固定其依赖的 `review_approvals`，随 `geometrics.compute` 传入 `forming_scope_ids` 和 `annotation_ids`。这些 ID 只表示采纳当前不可变快照已有的方案，不携带选面、方向或规则。Worker 验证对象身份及完整性后建立私有计算视图，保留原快照 ID 和几何对象，复用该视图执行后续批次；未带审核记录的请求仍按原规则阻塞。能力字段 `review_approvals: true` 表示支持此路径。实际修改选面、方向、机构或属性值，继续使用原修订接口、恢复日志和依赖失效机制。
+
+计划另存 `snapshot_review_approvals[snapshot_id]`，固定该快照全部已采纳的完整方案。所有批次统一使用这份记录，包括普通拔模、首次 `model_scan` 和最后一批 `finalize_phase`，让 Worker 复用同一计算视图。例如孔径只依赖 MAIN，但模型出模归属还需要已采纳的 25 个局部退出机构，不能只传 MAIN。片段自己的 `review_approvals` 继续记录局部依赖，用于失效判断；同一快照的片段不因依赖范围不同而拆成许多小作业。执行中不读取项目后来新增的确认，避免改变冻结计划的含义。
+
+指标计算的总进度按已完成计划片段占本次就绪片段的比例映射到 0～70%。单个 G、成型域或批次内部的 100% 只更新当前阶段，不表示整次分析已完成 70%；批次完成后才累计总进度，后续规则判定与报告阶段继续推进。
+
+编辑状态与审核状态分开。Desktop 用当前草稿与打开时的内容比较，显示“未修改／已修改”；前端发送实际变化字段，Hermes 再校验差异，忽略选面顺序并归一化方向。未变化的编辑直接结束；首次接受候选必须保存审核记录，但无需修改 Worker 原对象。实际结构修订保留 `diagnostics.revision_source=user_confirmed`，供特征卡片显示“人工修改”，不能用它替代审核状态。
+
+Desktop 确认请求使用 `compact: true`，响应 `review_update` 只返回已确认组 ID 和待确认数量。前端更新状态并复用原有几何数组；快照确已变化时才读取完整审核上下文。服务端以现有 journal 的字段补丁提交组状态、确认时间及特征状态，不序列化整组几何；恢复时保留原选面、顺序及历史。必要的检查点压缩仍可能写出完整项目文件。
+
+批量确认与几何编辑分别校验。确认请求必须明确列出 `review_group_ids`；若排队期间快照已更新，Hermes 仅在原快照可追溯、模型和拓扑一致、所选组内容未变化且没有重新创建时，接续到当前快照。另一请求已经接受同一成型方案、只改变确认状态和方向来源时，该项视为已完成，不重复提交 Worker。选面、方向、属性值等审核内容改变，或组经历修改后恢复原值，仍返回 `geometry_edit_conflict`，要求刷新后重新确认；几何编辑不走此接续逻辑。
+
+同一快照和同一组列表的并发确认共享正在执行的请求，不因进度写入导致的项目修订号变化重复执行。安全接续成功时，确认响应和审核上下文携带 `review_rebased: true`，Desktop 提示“所选内容未改变，已同步到当前审核版本并完成确认”。该字段仅用于 Hermes 与 Desktop，Worker 契约保持不变。
+
+补充信息经规范化后若与同作用范围下最新已确认用户输入相同，且没有待处理的同项观察／澄清，不新增事实、不使计划失效。真正变化的输入继续按依赖更新计划。默认确认、相同输入保存和真实修订的部署与验收说明见[部署文档](dfm-deployment-environment.md#无变化保存与计算批次开销2026-12-15)。
 
 Feature、属性、范围和参考配对的修订先由 Worker 校验；正向记录、关系和 face_membership_index 一致后一起发布。Hermes 随后提交同版几何投影、审核记录和依赖失效，再应答已保存。
 
@@ -281,7 +306,7 @@ Check实例同时绑定Feature、Check、适用成型context与规则版本，�
 
 | 状态层 | 状态/含义 |
 | --- | --- |
-| Hermes 分组/任务 | `waiting_input/pending_review/ready/running/completed/needs_attention/stale/cancelled` |
+| Hermes 分组/任务 | `waiting_input/pending_review/ready/running/completed/needs_attention/unavailable/stale/cancelled` |
 | Worker 识别覆盖 | `complete/partial/failed`，另保留具体目标、有效范围和未处理范围 |
 | Worker 逐 G 结果 | `ok/unsupported/not_applicable/missing_context/ambiguous_scope/failed` |
 
@@ -596,6 +621,12 @@ Worker 缓存淘汰只意味着可能重算。Hermes 必须保留本次所有已
 ### 10.7 等待不等于完成
 
 执行器每完成一批就提交原始制品引用、已执行片段 ID 和可确定的规则结论，立即发布问题及初步定位。还有待审核或缺输入片段时，Run 保持 running，stage 为 waiting_review 或 waiting_input；执行线程退出等待，不轮询、不占用计算槽，也不生成最终报告。缺少规则适用事实的检查以 pending_inputs 保留到计划，不能丢成“不适用”。
+
+2026-12-14：明确区分缺少业务输入与算法识别覆盖不足。若 G 声明的 `requires_complete_inventory` 不满足，其片段冻结为 `unavailable`，保留完整 Feature/G/context、规则引用和 `incomplete_inventory` 原因；`coverage_gaps` 同时记录受影响的 `rule_binding_refs`、`check_ids`、`feature_refs`。这些片段不提交 Worker、不占等待队列，评估为 indeterminate，不能消费其他快照或缓存中的数值而变成通过。独立 ready 指标完成后可生成风险报告，覆盖状态保留 partial，并列出未评估项。若全部适用指标均不可计算，返回 `unsupported_checks / recognition_coverage_incomplete`，不启动空任务。重新识别补齐覆盖后，以新片段替代原 unavailable 片段，历史状态不改写。真正缺少方向、业务条件或人工审核的片段仍等待用户；有效采样值的可用性规则不变。
+
+运行状态使用 `ManifestStore.update_run` 提交单个 Run 的恢复增量；执行过程只读取当前输入、特征与审核保存屏障，最终报告读取完整项目。规则匹配缓存仅在一次评估调用内有效，不保存跨轮次判定缓存。新的测量或确认修改触发下一次评估时必须重新匹配。恢复日志、修订校验、失败保存屏障及 unavailable 语义均保留。实现与分项性能记录见[部署环境说明](dfm-deployment-environment.md#大项目的状态读写与规则评估2026-12-14)。
+
+报告中的 `triangle_ranges`、共享标量资源和图片预览属于 Hermes 的网页展示数据，不增加 Worker 会话字段，也不改写原始几何制品。范围索引还原全部三角形，标量显示保留原最小有限样本值；全量采样明细留在原始文件，以 SHA-256 对应溯源。批量渲染、内存界限和预览策略见部署环境说明的“批量证据图与离线网页”。
 
 pending_inputs 保留 clarification_id、fact_name、check_id、feature_id 及问题内容；completed_fragment_refs 放在 Run 执行记录，不能通过修改旧 Plan 片段来记录完成。自动推进只操作当前 JobManager 拥有的 Run，不接管其它 Hermes 进程的任务。
 
@@ -1011,6 +1042,7 @@ Desktop 沿用 `POST /api/dfm/projects/{project_id}/discovery/review/direction`�
 - 外观 G 的 `quality.appearance_class` 为 `appearance/non_appearance`，两类选面集合使用不同的稳定实例 ID；只有明确的 `measurement_not_applicable: appearance_scope_empty` 才跳过该空类别。非空选面无法测量仍不可判定。过渡 G 的同一实例只有支持面分类一致时才返回类别，混合或缺少支持面以 `appearance_classification_reason` 说明原因；Hermes 不猜测优先类别。带门槛的分类优先读取门槛 G 的同实例结果，不能因下游长度缺失阻止已知 false 门槛跳过。
 - 特征覆盖的身份是 `(feature_kind, forming_scope_id, context)`。不同成型域不能被当成重复覆盖，域 ID 必须从 Worker 保留到发现快照。
 - RPC 读取线程仅解析、分发应答，并为每个正在等待的 job 保存一个最新状态槽；不调用业务回调、不写项目清单。等待 job 的业务线程消费状态，进度最多每 0.5 秒交付一次，静止时每 5 秒保活，终态始终交付。取消、错误、产物和完成结果不作为可丢弃进度处理。
+- 计算请求按 Feature/context 分组后以软预算分批，复用同一模型快照和基础场；普通 G 先于外部薄钢 G，最后一批才声明 `finalize_phase=true`。实时进度保存为小型 `progress.json`，不推进业务 revision；结果和生命周期仍提交项目恢复日志。预算与部署见[部署文档](dfm-deployment-environment.md#大模型计算的预算与进度2026-12-10)。
 - 非法后端配置在加载边界拒绝。doctor 的能力盘点与“配置的后端是否就绪”分开；默认配置的探测结果不能证明非法配置可用。桌面保留失败项目的模型并显示失败原因，重新打开会话仍从工具记录恢复此状态。
 
 8-8.stp 隔离实测使用原附件和当前安装 Worker：发现 485 个特征、9 个成型域，保留 8 条独立成型覆盖；已就绪的 4 个分片返回 88 条测量结果，88 个结果 ID 唯一。几何请求约 15.4 秒返回，业务进度日志 16 条；修复前同一模型产生 1254 条进度日志并约 9 分钟后在结果身份校验处失败。

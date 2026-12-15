@@ -126,6 +126,134 @@ def metadata(service, project_id):
     )
 
 
+def test_default_acceptance_updates_all_categories_without_worker_or_geometry_revisions(model, monkeypatch):
+    service, project_id, _wall, _refs = model
+    context = service.analysis("review_context", project_id=project_id)
+    before = service._store(project_id).load()
+    ids = [group["review_group_id"] for group in context["review_groups"]
+           if group["status"] == "pending_review" and group["kind"] != "forming_scope"]
+    assert {group["kind"] for group in context["review_groups"] if group["review_group_id"] in ids} >= {"ordinary_structure", "surface_attribute"}
+    def no_worker(*args, **kwargs):
+        pytest.fail("Accepting unchanged recognition output must not call the Worker")
+    monkeypatch.setattr(service.geometry_sessions, "call", no_worker)
+    monkeypatch.setattr(service, "_prepare_geometry_edit", no_worker)
+    monkeypatch.setattr("tools.dfm.service.materialize_discovery_viewer_manifest", no_worker)
+    accepted = service.analysis("confirm_discovery", project_id=project_id, review_group_ids=ids,
+        expected_revision=context["revision"], expected_snapshot_id=context["snapshot_id"], compact=True)
+    after = service._store(project_id).load()
+    assert accepted["snapshot_id"] == context["snapshot_id"]
+    assert set(ids) <= set(accepted["review_update"]["confirmed_review_group_ids"])
+    assert len(after.discovery_snapshots) == len(before.discovery_snapshots)
+    assert after.geometry_edits == before.geometry_edits
+    assert "features" not in accepted and "annotations" not in accepted and "forming_scopes" not in accepted
+    assert after.findings == before.findings
+
+
+def test_analyzer_calculates_accepted_defaults_without_revising_the_snapshot(model):
+    from tools.dfm.analyzers.base import AnalyzerContext, CancellationToken
+    from tools.dfm.review_approvals import worker_review_approvals
+    from tools.dfm.runtime.process import geometry_capability_identity
+    from tools.dfm.runtime.result_documents import read_result_document
+
+    service, project_id, wall, _refs = model
+    context = service.analysis("review_context", project_id=project_id)
+    side = next(scope for scope in context["forming_scopes"] if scope["forming_scope_id"] == "SIDE_TEST")
+    service.analysis("stage_forming_direction", project_id=project_id,
+        forming_scope={**side, "draw_direction": [0, 0, 1], "mechanism_kind": "slider"},
+        expected_revision=context["revision"], expected_snapshot_id=context["snapshot_id"])
+    context = service.analysis("review_context", project_id=project_id)
+    service.analysis("confirm_discovery", project_id=project_id,
+        review_group_ids=[group["review_group_id"] for group in context["review_groups"] if group["status"] == "pending_review"],
+        expected_revision=context["revision"], expected_snapshot_id=context["snapshot_id"], compact=True)
+    manifest = service._store(project_id).load()
+    snapshot = service._latest_discovery_snapshot(manifest)
+    capability = service.geometry_sessions.acquire(project_id).session.capability
+    approvals = worker_review_approvals(snapshot, manifest.review_groups)
+    assert "SIDE_TEST" in approvals["forming_scope_ids"]
+    fragment = PlanFragmentRecord("accepted-default", snapshot.worker_snapshot_id, snapshot.snapshot_id,
+        geometry_capability_identity(capability), "f" * 64, [], [],
+        [GeometricRequest(wall["feature_id"], ["G_WALL_OUT_DRAFT"], {})], review_approvals=approvals)
+    plan = PlanRecord("default", "step", ["occt_cpp"], "ready", "now", plan_fragments=[fragment])
+    run_id = "run_default_acceptance"
+    service.registry.get("occt_cpp").run(AnalyzerContext(project_id, service.workspace.project_dir(project_id),
+        "step", manifest.inputs, run_id=run_id, plan=plan), CancellationToken())
+    result = read_result_document(service.workspace.project_dir(project_id) / "runs" / run_id / "artifacts" / "geometric_results.json", "geometric_results")
+    assert result["results"][0]["status"] == "ok"
+    original = service.geometry_sessions.call(project_id, "snapshots.get", {"snapshot_id": snapshot.worker_snapshot_id})
+    assert next(scope for scope in original["forming_scopes"] if scope["forming_scope_id"] == "SIDE_TEST")["status"] == "candidate"
+    assert original["annotations"] == snapshot.annotations
+    assert service._latest_discovery_snapshot(service._store(project_id).load()).snapshot_id == context["snapshot_id"]
+
+
+def test_queued_default_acceptance_preserves_snapshot_and_group_ids(model, monkeypatch):
+    service, project_id, _wall, refs = model
+    context = service.analysis("review_context", project_id=project_id)
+    before = service._store(project_id).load()
+    snapshot = service._latest_discovery_snapshot(before)
+    side = next(row for row in context["forming_scopes"] if row["forming_scope_id"] == "SIDE_TEST")
+    candidate = {key: side[key] for key in ("forming_scope_id", "kind", "mode", "geometry_refs",
+        "undercut_geometry_refs", "candidate_solutions", "coordinate_system")}
+    candidate.update(draw_direction=[1, 0, 0], mechanism_kind="slider", direction_source="inferred", status="candidate")
+    edit, result = service._prepare_geometry_edit(project_id, before, before.inputs[0].sha256,
+        before.revision, "forming_scopes.revise", {"snapshot_id": snapshot.worker_snapshot_id, "scopes": [candidate]})
+    service._persist_forming_snapshot(project_id, before.inputs[0].sha256, result,
+        reviewed_scope_ids={"SIDE_TEST"}, confirmed=False, edit=edit, edited_scope_ids={"SIDE_TEST"})
+    service._adopt_committed_geometry(project_id, before.inputs[0].sha256)
+    context = service.analysis("review_context", project_id=project_id)
+    service.analysis("revise_annotations", project_id=project_id,
+        annotations=[{"annotation_id": "queued-attribute", "kind": "appearance", "value": "appearance", "geometry_refs": refs[:1]}],
+        expected_revision=context["revision"], expected_snapshot_id=context["snapshot_id"])
+    reviewed = service.analysis("review_context", project_id=project_id)
+    scope_group = next(row for row in reviewed["review_groups"] if row["kind"] == "forming_scope" and row["target_refs"] == ["SIDE_TEST"])
+    attribute_group = next(row for row in reviewed["review_groups"] if row["kind"] == "surface_attribute" and row["target_refs"] == ["queued-attribute"])
+    service.analysis("confirm_discovery", project_id=project_id, review_group_ids=[scope_group["review_group_id"]],
+        expected_revision=reviewed["revision"], expected_snapshot_id=reviewed["snapshot_id"])
+    current = service.analysis("review_context", project_id=project_id)
+    assert current["snapshot_id"] == reviewed["snapshot_id"]
+    accepted = next(row for row in current["review_groups"] if row["kind"] == "forming_scope"
+                    and row["target_refs"] == ["SIDE_TEST"] and row["status"] == "confirmed")
+    assert accepted["review_group_id"] == scope_group["review_group_id"]
+
+    def no_worker(*args, **kwargs):
+        pytest.fail("The concurrent request already committed this proposal")
+
+    monkeypatch.setattr(service, "_prepare_geometry_edit", no_worker)
+    params = {"project_id": project_id, "review_group_ids": [scope_group["review_group_id"], attribute_group["review_group_id"]],
+        "expected_revision": reviewed["revision"], "expected_snapshot_id": reviewed["snapshot_id"]}
+    result = service.analysis("confirm_discovery", **params)
+    assert not result.get("review_rebased")
+    current = service.analysis("review_context", project_id=project_id)
+    assert next(row for row in current["review_groups"] if row["review_group_id"] == attribute_group["review_group_id"])["status"] == "confirmed"
+    revision = current["revision"]
+    repeated = service.analysis("confirm_discovery", **params)
+    assert repeated["unchanged"] is True
+    assert not repeated.get("review_rebased")
+    assert service._store(project_id).load().revision == revision
+
+
+@pytest.mark.parametrize("restore_original", [False, True])
+def test_old_snapshot_cannot_approve_a_changed_or_recreated_attribute_group(model, restore_original):
+    service, project_id, _wall, refs = model
+    context = service.analysis("review_context", project_id=project_id)
+    service.analysis("revise_annotations", project_id=project_id,
+        annotations=[{"annotation_id": "changed-attribute", "kind": "appearance", "value": "appearance", "geometry_refs": refs[:1]}],
+        expected_revision=context["revision"], expected_snapshot_id=context["snapshot_id"])
+    reviewed = service.analysis("review_context", project_id=project_id)
+    group = next(row for row in reviewed["review_groups"] if row["kind"] == "surface_attribute" and row["target_refs"] == ["changed-attribute"])
+    for value in (["non_appearance", "appearance"] if restore_original else ["non_appearance"]):
+        current = service.analysis("review_context", project_id=project_id)
+        service.analysis("revise_annotations", project_id=project_id,
+            annotations=[{"annotation_id": "changed-attribute", "value": value}],
+            expected_revision=current["revision"], expected_snapshot_id=current["snapshot_id"])
+    before = service._store(project_id).load()
+    with pytest.raises(DFMError) as failure:
+        service.analysis("confirm_discovery", project_id=project_id, review_group_ids=[group["review_group_id"]],
+            expected_revision=reviewed["revision"], expected_snapshot_id=reviewed["snapshot_id"])
+    assert failure.value.code == "geometry_edit_conflict"
+    assert service._store(project_id).load().revision == before.revision
+    assert not before.capabilities.get("review_save_failure")
+
+
 def test_user_main_direction_is_committed_once_without_an_extra_structure_review(model):
     service, project_id, _wall, _refs = model
     before = service._store(project_id).load()
@@ -151,7 +279,7 @@ def test_unchanged_range_save_preserves_direction_and_reviews_without_worker_wor
         expected_revision=context["revision"], expected_snapshot_id=context["snapshot_id"])
     before = service._store(project_id).load()
     context = service.analysis("review_context", project_id=project_id)
-    assert context["edit_timeout_ms"] == (service.config.geometry_timeout_seconds + 60) * 1000
+    assert context["edit_timeout_ms"] == (service.config.geometry_job_timeout_seconds + 60) * 1000
 
     def no_worker(*args, **kwargs):
         pytest.fail("Unchanged geometry must not invoke Worker or invalidate reviews")
@@ -182,6 +310,75 @@ def test_a_candidate_with_another_direction_is_not_implicitly_confirmed(model):
     assert main["status"] == "candidate"
     assert any(group["kind"] == "product_forming" and group["status"] == "pending_review"
                for group in context["review_groups"])
+
+
+def test_default_forming_confirmation_never_revises_worker_and_reconfirm_is_noop(model, monkeypatch):
+    service, project_id, _wall, _refs = model
+    context = service.analysis("review_context", project_id=project_id)
+    scope = next(row for row in context["forming_scopes"] if row["forming_scope_id"] == "SIDE_TEST")
+    service.analysis("stage_forming_direction", project_id=project_id,
+        forming_scope={**scope, "draw_direction": [1, 0, 0], "mechanism_kind": "slider"},
+        expected_revision=context["revision"], expected_snapshot_id=context["snapshot_id"])
+    context = service.analysis("review_context", project_id=project_id)
+    scope = next(row for row in context["forming_scopes"] if row["forming_scope_id"] == "SIDE_TEST")
+    original = service._prepare_geometry_edit
+    submitted = []
+
+    def track(*args, **kwargs):
+        if args[4] == "forming_scopes.revise":
+            submitted.extend(args[5]["scopes"])
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(service, "_prepare_geometry_edit", track)
+    proposal = {key: scope[key] for key in ("forming_scope_id", "draw_direction", "geometry_refs",
+                                          "undercut_geometry_refs", "mechanism_kind")}
+    service.analysis("revise_forming_scopes", project_id=project_id, forming_scopes=[proposal],
+        expected_revision=context["revision"], expected_snapshot_id=context["snapshot_id"])
+    assert submitted == []
+    before = service._store(project_id).load()
+    context = service.analysis("review_context", project_id=project_id)
+    scopes = [{key: row[key] for key in ("forming_scope_id", "draw_direction", "geometry_refs",
+                "undercut_geometry_refs", "mechanism_kind")} for row in context["forming_scopes"]
+              if row["forming_scope_id"] in {"MAIN", "SIDE_TEST"}]
+
+    def no_worker(*args, **kwargs):
+        pytest.fail("Reconfirming unchanged approved proposals must preserve results")
+
+    monkeypatch.setattr(service, "_prepare_geometry_edit", no_worker)
+    result = service.analysis("revise_forming_scopes", project_id=project_id, forming_scopes=scopes,
+        expected_revision=context["revision"], expected_snapshot_id=context["snapshot_id"])
+    assert result["unchanged"] is True
+    assert service._store(project_id).load() == before
+
+
+def test_equal_annotation_edit_preserves_snapshot_and_rejects_unknown_fields(model, monkeypatch):
+    service, project_id, _wall, refs = model
+    context = service.analysis("review_context", project_id=project_id)
+    service.analysis("revise_annotations", project_id=project_id, annotations=[{
+        "annotation_id": "user-appearance", "kind": "appearance", "value": "appearance", "geometry_refs": refs}],
+        expected_revision=context["revision"], expected_snapshot_id=context["snapshot_id"])
+    before = service._store(project_id).load()
+    context = service.analysis("review_context", project_id=project_id)
+
+    def no_worker(*args, **kwargs):
+        pytest.fail("Unchanged surface attributes must not create another Worker snapshot")
+
+    monkeypatch.setattr(service, "_prepare_geometry_edit", no_worker)
+    patch = {"annotation_id": "user-appearance", "kind": "appearance", "value": "appearance",
+             "geometry_refs": list(reversed(refs))}
+    result = service.analysis("revise_annotations", project_id=project_id, annotations=[patch],
+        expected_revision=context["revision"], expected_snapshot_id=context["snapshot_id"])
+    assert result["unchanged"] is True
+    assert service._store(project_id).load() == before
+    accepted = service.analysis("revise_annotations", project_id=project_id,
+        annotations=[{"annotation_id": "user-appearance"}],
+        expected_revision=context["revision"], expected_snapshot_id=context["snapshot_id"])
+    assert accepted["unchanged"] is True
+    assert service._store(project_id).load() == before
+    with pytest.raises(DFMError) as failure:
+        service.analysis("revise_annotations", project_id=project_id, annotations=[{**patch, "modified": False}],
+            expected_revision=context["revision"], expected_snapshot_id=context["snapshot_id"])
+    assert failure.value.code == "annotation_revision_invalid"
 
 
 def test_main_direction_edit_preserves_features_retires_old_ranges_and_reuses_model(model):
@@ -254,6 +451,7 @@ def test_review_snapshot_rebases_confirmation_without_losing_new_artifacts(
     )
     store = service._store(project_id)
     update = store.update
+    confirm = store.confirm_review_groups
     monkeypatch.setattr(service, "_store", lambda _project_id: store)
     added = ArtifactRecord(
         "artifact_progress",
@@ -267,9 +465,9 @@ def test_review_snapshot_rebases_confirmation_without_losing_new_artifacts(
     update(lambda current: replace(current, name="unrelated progress before request"))
     injected = False
 
-    def while_committing(transform, expected_revision=None):
+    def while_committing(*args, **kwargs):
         nonlocal injected
-        if not injected and transform.__name__ == "apply":
+        if not injected:
             injected = True
             update(
                 lambda current: replace(
@@ -281,9 +479,9 @@ def test_review_snapshot_rebases_confirmation_without_losing_new_artifacts(
                     },
                 )
             )
-        return update(transform, expected_revision=expected_revision)
+        return confirm(*args, **kwargs)
 
-    monkeypatch.setattr(store, "update", while_committing)
+    monkeypatch.setattr(store, "confirm_review_groups", while_committing)
     service.analysis(
         "confirm_discovery",
         project_id=project_id,
@@ -320,6 +518,7 @@ def test_feature_face_removal_updates_worker_parts_and_requires_new_confirmation
     assert saved["geometry_refs"] == selected
     current = service.analysis("review_context", project_id=project_id)
     edited = next(row for row in current["features"] if row["feature_id"] == wall["feature_id"])
+    assert edited["properties"]["diagnostics"]["revision_source"] == "user_confirmed"
     assert all(ref in selected for part in edited["properties"]["parts"].values() for ref in part)
     groups = [row for row in current["review_groups"] if row["kind"] == "ordinary_structure"
               and wall["feature_id"] in row["target_refs"]]
@@ -728,7 +927,10 @@ def test_concurrent_native_scope_commit_wins_without_being_overwritten_by_a_late
         try:
             assert prepared.wait(5)
             revision = service._store(project_id).load().revision
-            winner = service.analysis(
+            # The public entrypoint serializes edits in this service. Exercise
+            # the durable CAS boundary as an independent process would: its
+            # commit is not protected by this process's request-coalescing lock.
+            winner = service._analysis_checked(
                 "update_forming_scope_geometry",
                 project_id=project_id,
                 forming_scope_id="SIDE_TEST",

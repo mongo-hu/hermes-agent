@@ -29,6 +29,9 @@ export function DfmFeatureCard({
 }: DfmFeatureCardProps) {
   const presentation = featurePresentation(feature)
   const title = `${presentation.label} #${featureNumber}`
+  const diagnostics = feature.diagnostics ?? feature.properties?.diagnostics ?? feature.parameters?.diagnostics
+  const manuallyEdited = Boolean(diagnostics && typeof diagnostics === 'object' &&
+    'revision_source' in diagnostics && diagnostics.revision_source === 'user_confirmed')
   return (
     <div
       className={'min-w-0 w-full rounded-lg border p-2 text-left ' + (confirmed ? '' : 'mt-2 ') + (selected
@@ -60,6 +63,7 @@ export function DfmFeatureCard({
           识别置信度 <span className="text-slate-200">{presentation.confidence.label}</span>
         </span>
         <span>关联面 {presentation.faceRefs.length} 个</span>
+        {manuallyEdited && <span className="text-amber-200">人工修改</span>}
       </div>
       {notice && <div className="mt-1 break-words text-[10px] text-amber-200">{notice}</div>}
       {(onLocate || onEdit || (onConfirm && !confirmed) || actions) && (

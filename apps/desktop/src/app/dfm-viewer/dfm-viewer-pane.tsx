@@ -24,7 +24,7 @@ import { DfmObjectMenu, type ObjectMenuItem } from './dfm-object-menu'
 import type { ReviewNavigation } from './dfm-review'
 import { type AnnotationKind, confirmedFeatureIds, type ReviewAnnotation, type ReviewContext, type ReviewGroup, type ReviewScope } from './dfm-review'
 import { parseDirectionVector, reviewBuckets, reviewEditTimeout, reviewGeometry, scopeDisplayGeometry } from './dfm-review'
-import { captureReviewEdit, isReviewConflict, type ReviewEditBase, reviewEditUnchanged } from './dfm-review-edits'
+import { canFinishDirectionLocally, captureReviewEdit, formingScopeModified, geometryRefsEqual, isReviewConflict, type ReviewEditBase, reviewEditUnchanged } from './dfm-review-edits'
 import { DfmReviewPanel, type DfmReviewPanelActions, type DfmScopePreparation, removableObjectReviewGroup } from './dfm-review-panel'
 import { resolveReviewDisplayRefs, type TopologyEdge } from './dfm-viewer-geometry'
 import {
@@ -1476,6 +1476,10 @@ export function DfmViewerPane({ embedded = false, showPopout = embedded, target,
     }
   }, [savingFeature, preparingReview, editingGeometry, prepareReviewForEdit, highlightReview, axisOrigins, projectId])
 
+  const directionBaseline = directionDraft && latestReviewContext?.forming_scopes.find(scope => scope.forming_scope_id === directionDraft.scope.forming_scope_id)
+  const directionModified = !directionDraft || !directionBaseline || formingScopeModified(
+    directionBaseline, directionDraft.scope, directionDraft.text, directionDraft.mechanismKind)
+
   const saveDirectionEdit = async (action: 'stage' | 'confirm' = 'stage') => {
     if (!directionDraft || !projectId || savingFeature || editConflict) {return}
     const vector = parseDirectionVector(directionDraft.text)
@@ -1488,6 +1492,19 @@ export function DfmViewerPane({ embedded = false, showPopout = embedded, target,
       return
     }
 
+    if (canFinishDirectionLocally(directionBaseline ?? directionDraft.scope, directionModified, action)) {
+      // Axis origin belongs to this view; it does not change the calculation direction.
+      setAxisOrigins(previous => directionDraft.origin ? { ...previous, [directionDraft.scope.forming_scope_id]: directionDraft.origin } :
+        Object.fromEntries(Object.entries(previous).filter(([id]) => id !== directionDraft.scope.forming_scope_id)))
+      setDirectionDraft(null)
+      setEditingScopeId(null)
+      setDraftFaceIndices(null)
+      editBase.current = null
+      setReviewNotice('方案内容未改变，保留原确认和计算结果。')
+
+      return
+    }
+
     setSavingFeature(true)
     setDirectionError('')
 
@@ -1496,8 +1513,9 @@ export function DfmViewerPane({ embedded = false, showPopout = embedded, target,
         path: `/api/dfm/projects/${encodeURIComponent(projectId)}/discovery/review/direction`, method: 'POST',
         timeoutMs,
         body: { action, forming_scope_id: directionDraft.scope.forming_scope_id, draw_direction: vector,
-          mechanism_kind: directionDraft.mechanismKind, geometry_refs: directionDraft.scope.geometry_refs,
-          undercut_geometry_refs: directionDraft.scope.undercut_geometry_refs,
+          ...(directionBaseline?.mechanism_kind === directionDraft.mechanismKind ? {} : { mechanism_kind: directionDraft.mechanismKind }),
+          ...(geometryRefsEqual(directionBaseline?.geometry_refs, directionDraft.scope.geometry_refs) ? {} : { geometry_refs: directionDraft.scope.geometry_refs }),
+          ...(geometryRefsEqual(directionBaseline?.undercut_geometry_refs, directionDraft.scope.undercut_geometry_refs) ? {} : { undercut_geometry_refs: directionDraft.scope.undercut_geometry_refs }),
           ...pins }
       }))
 
@@ -1538,6 +1556,7 @@ export function DfmViewerPane({ embedded = false, showPopout = embedded, target,
     : activeDirectionScope?.mode === 'local' ? activeDirectionScope : null
 
   const directionEditor = directionDraft && <DfmDirectionEditor busy={savingFeature} draft={directionDraft}
+    modified={directionModified}
     error={directionError} faceRole={editingScopeId ? editingScopeRole : null}
     onCancel={() => {
       setDirectionDraft(null); setEditingScopeId(null); setDraftFaceIndices(null)
@@ -1573,6 +1592,16 @@ export function DfmViewerPane({ embedded = false, showPopout = embedded, target,
       if (geometryRefs.some(ref => !ref?.input_sha256 || !ref.topology_snapshot_id || !ref.entity_id))
         {throw new Error('选择中包含无法验证拓扑身份的面，请刷新后重试。')}
 
+      const originalAnnotation = latestReviewContext?.annotations.find(row => row.annotation_id === editingAnnotation?.annotation_id)
+      const originalRefs = editingAnnotation ? originalAnnotation?.geometry_refs : editingFeatureBaseline?.geometry_refs
+      if (originalRefs && geometryRefsEqual(originalRefs, geometryRefs as GeometryReference[]) &&
+        (!editingAnnotation || (originalAnnotation?.kind === editingAnnotation.kind && originalAnnotation.value === editingAnnotation.value))) {
+        cancelFeatureEdit()
+        setReviewNotice('内容未改变，保留原确认和计算结果。')
+
+        return
+      }
+
       const result = await withCurrentReview((pins, timeoutMs) => window.hermesDesktop.api<{ revision: number; geometry_refs?: GeometryReference[]; unchanged?: boolean; viewer_manifest?: string | null }>({
         path: `/api/dfm/projects/${encodeURIComponent(projectId)}/discovery/${editingAnnotation ? 'annotations' : `features/${encodeURIComponent(editingFeatureId!)}`}`,
         method: 'PATCH',
@@ -1583,9 +1612,8 @@ export function DfmViewerPane({ embedded = false, showPopout = embedded, target,
               annotations: [
                 {
                   annotation_id: editingAnnotation.annotation_id,
-                  kind: editingAnnotation.kind,
-                  value: editingAnnotation.value,
-                  geometry_refs: geometryRefs
+                  ...(originalAnnotation?.value === editingAnnotation.value ? {} : { value: editingAnnotation.value }),
+                  ...(geometryRefsEqual(originalAnnotation?.geometry_refs, geometryRefs as GeometryReference[]) ? {} : { geometry_refs: geometryRefs })
                 }
               ]
             }
@@ -1648,6 +1676,9 @@ export function DfmViewerPane({ embedded = false, showPopout = embedded, target,
     editConflict,
     draftFaceIndices,
     editingFeatureId,
+    editingFeatureBaseline,
+    latestReviewContext,
+    cancelFeatureEdit,
     editingAnnotation,
     projectRevision,
     projectId,
@@ -1703,6 +1734,10 @@ export function DfmViewerPane({ embedded = false, showPopout = embedded, target,
   )
 
   const editedFeature = editingFeatureBaseline
+  const annotationBaseline = latestReviewContext?.annotations.find(row => row.annotation_id === editingAnnotation?.annotation_id)
+  const annotationModified = !annotationBaseline || editingAnnotation?.value !== annotationBaseline.value ||
+    draftFaceIndices?.size !== annotationBaseline.geometry_refs.length ||
+    annotationBaseline.geometry_refs.some(ref => !draftFaceIndices?.has(ref.index))
   const originalEditedFaces = resolveGeometryRefFaceIndices(editedFeature?.geometry_refs)
 
   const featureResults = ((manifest?.features?.length ?? 0) === 0 ? (
@@ -2118,6 +2153,7 @@ export function DfmViewerPane({ embedded = false, showPopout = embedded, target,
                 busy={savingFeature}
                 faceCount={draftFaceIndices?.size ?? 0}
                 identity={editingAnnotation.annotation_id}
+                modified={annotationModified}
                 onCancel={cancelFeatureEdit}
                 onSave={() => void saveFeatureEdit()}
                 onValue={value => setEditingAnnotation(current => (current ? { ...current, value } : null))}

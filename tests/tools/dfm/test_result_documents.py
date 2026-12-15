@@ -102,7 +102,10 @@ def test_atomic_replacement_with_same_size_and_mtime_is_not_reused(tmp_path):
     documents.write_result_document(path, "geometric_results", table(2))
     stamp = path.stat()
     replacement = tmp_path / "replacement.json"
-    replacement.write_bytes(path.read_bytes().replace(b'"value": 2', b'"value": 3'))
+    original = path.read_bytes()
+    changed = original.replace(b'"value":2', b'"value":3')
+    assert changed != original and len(changed) == len(original)
+    replacement.write_bytes(changed)
     os.utime(replacement, ns=(stamp.st_atime_ns, stamp.st_mtime_ns))
     os.replace(replacement, path)
     assert documents.read_result_document(path, "geometric_results") == table(3)
@@ -114,7 +117,10 @@ def test_forced_sealing_rejects_tampering_even_when_signature_looks_unchanged(
     path = tmp_path / "geometric_results.json"
     _size, digest = documents.write_result_document(path, "geometric_results", table(2))
     signature = documents._signature(path.stat())
-    path.write_bytes(path.read_bytes().replace(b'"value": 2', b'"value": 3'))
+    original = path.read_bytes()
+    changed = original.replace(b'"value":2', b'"value":3')
+    assert changed != original and len(changed) == len(original)
+    path.write_bytes(changed)
     monkeypatch.setattr(documents, "_signature", lambda _stat: signature)
     with pytest.raises(ValueError):
         documents.read_result_document(
@@ -159,9 +165,8 @@ def test_same_filename_in_distinct_projects_does_not_share_data(tmp_path):
 def test_aggregate_budget_evicts_by_encoded_size_not_only_entry_count(
     tmp_path, monkeypatch
 ):
-    sample_size = len(
-        json.dumps(table(2), ensure_ascii=False, indent=2).encode("utf-8")
-    )
+    sample_size, _digest = documents.write_result_document(tmp_path / "probe.json", "geometric_results", table(2))
+    documents.clear_result_document_cache()
     monkeypatch.setattr(documents, "_MAX_ENCODED_BYTES", sample_size * 2)
     for index in range(3):
         documents.write_result_document(

@@ -1,4 +1,5 @@
 import base64
+from copy import deepcopy
 import gzip
 import json
 from dataclasses import replace
@@ -177,6 +178,42 @@ def _html_contract_fixture(root: Path, run_id: str = "run_fixture") -> tuple[Pat
     runtime_path.write_text(json.dumps(runtime, ensure_ascii=False) + "\n", encoding="utf-8")
     llm_path.write_text(json.dumps(llm, ensure_ascii=False) + "\n", encoding="utf-8")
     return llm_path, runtime_path
+
+
+@pytest.mark.parametrize('span', [1500.0, 0.015])
+def test_report_camera_renders_large_and_small_models_without_clipping(tmp_path, span):
+    from playwright.sync_api import sync_playwright
+
+    llm, runtime = _html_contract_fixture(tmp_path)
+    vertices = [[x * span, y * span, z * span]
+                for x, y, z in [(0, 0, 0), (1, 0, 0), (1, .2, 0), (0, .2, 0),
+                                (0, 0, .02), (1, 0, .02), (1, .2, .02), (0, .2, .02)]]
+    scene = {'primitives': [{'primitive_id': 'plate', 'vertices': vertices,
+             'triangles': [[0, 2, 1], [0, 3, 2], [4, 5, 6], [4, 6, 7],
+                           [0, 1, 5], [0, 5, 4], [1, 2, 6], [1, 6, 5],
+                           [2, 3, 7], [2, 7, 6], [3, 0, 4], [3, 4, 7]]}]}
+    (tmp_path / 'render_scene.json').write_text(json.dumps(scene), encoding='utf-8')
+    output = tmp_path / 'standalone.html'
+    generate_html(llm, runtime, output)
+    with sync_playwright() as p:
+        browser = p.chromium.launch(headless=True, args=['--use-gl=angle', '--use-angle=swiftshader', '--enable-unsafe-swiftshader'])
+        try:
+            page = browser.new_page(viewport={'width': 1440, 'height': 1000}, reduced_motion='reduce')
+            page.goto(output.as_uri(), wait_until='load')
+            assert page.evaluate('globalCamera.far > globalCamera.position.length() + modelMaxDim')
+            assert page.evaluate('globalCamera.near > 0 && globalCamera.near < globalCamera.position.length() - modelMaxDim')
+            visible_pixels = page.evaluate('''() => {
+                globalRenderer.render(globalScene, globalCamera);
+                const gl = globalRenderer.getContext();
+                const data = new Uint8Array(gl.drawingBufferWidth * gl.drawingBufferHeight * 4);
+                gl.readPixels(0, 0, gl.drawingBufferWidth, gl.drawingBufferHeight, gl.RGBA, gl.UNSIGNED_BYTE, data);
+                let count = 0;
+                for (let i = 3; i < data.length; i += 4) if (data[i]) count++;
+                return count;
+            }''')
+            assert visible_pixels > 1000
+        finally:
+            browser.close()
 
 
 def test_runtime_adapter_maps_existing_dfm_artifacts_without_recomputation(tmp_path):
@@ -415,7 +452,11 @@ def test_html_uses_all_occt_scalar_fields_without_fixed_metric_requirements(tmp_
     generate_html(llm_path, runtime_path, html_path)
     html = html_path.read_text(encoding="utf-8")
     assert "injection.geometry.screw_boss.wall" in html
-    assert "const fieldMaps = Object.fromEntries" in html
+    fields = json.loads(re.search(r'const scalarFields = (.*);', html).group(1))
+    resources = json.loads(re.search(r'const scalarResources = (.*);', html).group(1))
+    assert {field['metric_id'] for field in fields} == {item['metric_id'] for item in catalog}
+    assert sorted(value for resource in resources.values() for group in resource['triangle_values']
+                  for _triangle, value in group['values']) == [1.0, 2.0, 3.0]
     assert "0.2–0.5" in html
 
 
@@ -503,6 +544,39 @@ def test_html_renders_without_any_occt_scalar_field(tmp_path):
     html = output.read_text(encoding="utf-8")
     assert "const scalarFields = [];" in html
     assert "evaluation-draft" in html
+
+
+def test_large_report_keeps_every_issue_and_original_png_while_embedding_previews_once(tmp_path):
+    from PIL import Image
+    fixture = tmp_path / 'fixture'
+    llm_path, runtime_path = _html_contract_fixture(fixture)
+    runtime = json.loads(runtime_path.read_text(encoding='utf-8'))
+    llm = json.loads(llm_path.read_text(encoding='utf-8'))
+    original_issue, original_copy = runtime['report']['issues'][0], llm['issues'][0]
+    runtime['report']['issues'], llm['issues'] = [], []
+    image = Image.new('RGB', (1440, 810), 'white')
+    image.save(fixture / 'original.png')
+    png = (fixture / 'original.png').read_bytes()
+    for index in range(201):
+        identity, name = f'evaluation-{index}', f'evidence-{index}.png'
+        (fixture / name).write_bytes(png)
+        issue = deepcopy(original_issue)
+        issue.update(id=identity, images=[name], image=name)
+        runtime['report']['issues'].append(issue)
+        llm['issues'].append({**original_copy, 'issue_id': identity})
+    runtime['report']['stats'].update(measurement_count=201, evaluation_count=201, failed_count=201)
+    runtime['model_metrics'][0]['value'] = 201
+    llm['conclusion']['summary'] = '检出 201 项未通过项。'
+    runtime_path.write_text(json.dumps(runtime), encoding='utf-8')
+    llm_path.write_text(json.dumps(llm), encoding='utf-8')
+    output = tmp_path / 'large.html'
+    generate_html(llm_path, runtime_path, output)
+    html = output.read_text(encoding='utf-8')
+    assert html.count('class="slide finding-slide"') == 201
+    assert 'data:image/webp;base64,' in html
+    gallery = json.loads(re.search(r'const galleryData = (.*);', html).group(1))
+    assert len(gallery) == 201 and gallery['evaluation-0'] == [{'elementId': 'evidence-evaluation-0-0'}]
+    assert (fixture / 'evidence-0.png').read_bytes() == png
 
 
 def test_bundled_html_wrapper_renders_a_self_contained_contract(tmp_path):
@@ -626,8 +700,12 @@ def test_html_summary_embeds_failed_patch_locations_and_cell_based_scalar_fields
     html = output.read_text(encoding="utf-8")
     assert 'data-mode="issues"' in html
     assert 'data-issue-nav="evaluation-draft"' in html
-    assert '"triangle_refs": [{"primitive_id": "face-9", "triangle_id": 1' in html
-    assert 'const fieldMaps = Object.fromEntries(scalarFields.map(field => [field.id, fieldValuesByTriangle(field)]));' in html
+    ui = json.loads(re.search(r'const ISSUE_UI_MAP = (.*);', html).group(1))
+    groups = ui['evaluation-draft']['triangle_ranges']
+    assert {(group['primitive_id'], index) for group in groups
+            for low, high in group['ranges'] for index in range(low, high+1)} == {('face-9', 1)}
+    resources = json.loads(re.search(r'const scalarResources = (.*);', html).group(1))
+    assert [group['values'] for resource in resources.values() for group in resource['triangle_values']] == [[[1, .5]]]
     assert 'const failed = failedTriangleKeys(mode);' in html
     assert 'sample_id.match(/face-' not in html
     assert "mode === 'thickness' ? 1.2 : 1.0" not in html

@@ -4,6 +4,102 @@ from tools.dfm.contracts import GeometricRequest, PlanFragmentRecord, PlanRecord
 from tools.dfm.runtime.geometric_batches import next_geometric_batch
 
 
+def test_snapshot_approvals_survive_plan_storage_without_expanding_fragment_dependencies():
+    from tools.dfm.review_approvals import plan_snapshot_approvals
+
+    own = replace(fragment("own", "G_WIDTH"), review_approvals={"forming_scope_ids": ["MAIN"]})
+    frozen = replace(plan(own), snapshot_review_approvals={"s1": {
+        "forming_scope_ids": ["MAIN", "SIDE"], "annotation_ids": ["APPEARANCE"],
+    }})
+    wire = frozen.to_dict()
+    restored = PlanRecord.from_dict(wire)
+    wire["snapshot_review_approvals"]["s1"]["forming_scope_ids"].clear()
+    assert plan_snapshot_approvals(restored, "s1") == {
+        "forming_scope_ids": ["MAIN", "SIDE"], "annotation_ids": ["APPEARANCE"],
+    }
+    assert restored.plan_fragments[0].review_approvals == {"forming_scope_ids": ["MAIN"]}
+
+
+def test_saved_plan_without_snapshot_ledger_only_reuses_its_own_frozen_approvals():
+    from tools.dfm.review_approvals import plan_snapshot_approvals
+
+    main = replace(fragment("main", "G_A"), review_approvals={"forming_scope_ids": ["MAIN"]})
+    side = replace(fragment("side", "G_B"), review_approvals={"forming_scope_ids": ["SIDE"]})
+    other = replace(fragment("other", "G_C", snapshot="s2"),
+                    review_approvals={"forming_scope_ids": ["UNRELATED"]})
+    assert plan_snapshot_approvals(plan(main, side, other), "s1") == {
+        "forming_scope_ids": ["MAIN", "SIDE"],
+    }
+
+
+def test_local_worker_completion_does_not_complete_the_whole_analysis(tmp_path):
+    from types import SimpleNamespace
+    from tools.dfm.analyzers.base import AnalyzerContext, CancellationToken
+    from tools.dfm.analyzers.occt import OcctAnalyzer
+
+    events, requests = [], []
+    def call(project_id, method, params):
+        requests.append(params)
+        return {"job_id": "job"}
+    def wait_job(*args, **kwargs):
+        for stage, percent in [("geometrics.compute.group_done", 100), ("thin_steel.finalize", 100), ("completed", 100)]:
+            kwargs["on_progress"]({"progress": {"stage": stage, "percent": percent}})
+        return {"results": []}
+    analyzer = OcctAnalyzer(None, session_pool=SimpleNamespace(call=call, wait_job=wait_job))
+    context = AnalyzerContext("project", tmp_path, "step", [], event_sink=events.append)
+    approvals = {"forming_scope_ids": ["MAIN", "SIDE"]}
+    analyzer._compute_batch(context, CancellationToken(), "s1", [], include_scan=True,
+                            review_approvals=approvals, progress_range=(14, 21))
+    assert [event.percent for event in events] == [14, 14, 14, 21]
+    assert events[-1].stage == "geometrics.batch.completed"
+    assert requests[0]["review_approvals"] == approvals
+
+
+def test_batches_do_not_mix_different_approval_versions_of_the_same_snapshot():
+    one = replace(fragment("a", "G_A"), review_approvals={"forming_scope_ids": ["MAIN"]})
+    two = replace(fragment("b", "G_B"), review_approvals={"forming_scope_ids": ["MAIN", "SIDE"]})
+    batch = next_geometric_batch(plan(one, two), set(), max_requests=64)
+    assert batch.fragment_refs == {"a"}
+
+
+def test_snapshot_ledger_batches_different_dependencies_without_changing_them():
+    import pytest
+    from tools.dfm.errors import DFMError
+
+    one = replace(fragment("a", "G_A", feature="BOSS_A"), review_approvals={"forming_scope_ids": ["MAIN"]})
+    two = replace(fragment("b", "G_B", feature="BOSS_B"), review_approvals={"forming_scope_ids": ["SIDE"]})
+    frozen = replace(plan(one, two), snapshot_review_approvals={"s1": {"forming_scope_ids": ["MAIN", "SIDE"]}})
+    frozen.validate()
+    for preserve in (False, True):
+        batch = next_geometric_batch(frozen, set(), max_requests=64, preserve_feature_groups=preserve)
+        assert batch.fragment_refs == {"a", "b"}
+        assert [f.review_approvals for f in batch.fragments] == [one.review_approvals, two.review_approvals]
+    incomplete = replace(frozen, snapshot_review_approvals={"s1": {"forming_scope_ids": ["MAIN"]}})
+    with pytest.raises(DFMError) as failure:
+        incomplete.validate()
+    assert failure.value.code == "plan_review_approvals_invalid"
+
+
+def test_plan_resolves_operands_by_feature_and_exact_context_without_accepting_another_target():
+    import pytest
+    from tools.dfm.contracts import EffectiveRule, GeometricRuleBinding
+    from tools.dfm.errors import DFMError
+
+    context = {"draw_direction": [0, 0, 1], "options": {"mode": "local"}}
+    value = replace(plan(fragment("boss", "G_WIDTH", feature="BOSS", context=context),
+                         fragment("rib", "G_WIDTH", feature="RIB", context={})),
+                    rules={"width": EffectiveRule(1, "mm", "test")},
+                    rule_bindings=[GeometricRuleBinding("width", "G_WIDTH", "width", ">=", "identity",
+                                                       feature_refs=["BOSS"], context=context)])
+    value.validate()
+    for target, changed_context in [(["RIB"], context), (["MISSING"], context),
+                                    (["BOSS", "RIB"], context), (["BOSS"], {})]:
+        invalid = replace(value, rule_bindings=[replace(value.rule_bindings[0], feature_refs=target, context=changed_context)])
+        with pytest.raises(DFMError) as failure:
+            invalid.validate()
+        assert failure.value.code == "plan_rule_binding_invalid"
+
+
 def bounded_batch(*args, **kwargs):
     return next_geometric_batch(*args, max_requests=8, **kwargs)
 
@@ -97,6 +193,31 @@ def test_same_g_is_sent_once_but_keeps_every_consumer_fragment():
     } == {"a", "b"}
 
 
+def test_large_publication_cohort_still_uses_small_native_calls_and_finalizes_once():
+    fragments = [fragment(f'f{feature:03d}-{quantity}', f'G_{quantity}',
+        feature=f'RIB_{feature:03d}', bindings=())
+        for feature in range(60) for quantity in range(5)]
+    current = plan(*fragments)
+    completed = set()
+    native_keys = set()
+    finalize_count = 0
+    publications = []
+    while publication := next_geometric_batch(current, completed, max_requests=256, preserve_feature_groups=True):
+        before = set(completed)
+        while batch := next_geometric_batch(current, completed, selected=publication.fragment_refs,
+                                             max_requests=64, preserve_feature_groups=True):
+            keys = set(batch.owners())
+            assert len(keys) <= 64 and not keys.intersection(native_keys)
+            native_keys.update(keys)
+            finalize_count += batch.completes_snapshot_phase(current, completed)
+            completed.update(batch.fragment_refs)
+        assert completed - before == publication.fragment_refs
+        publications.append(len(publication.owners()))
+    assert publications == [255, 45]
+    assert completed == {fragment.fragment_id for fragment in fragments}
+    assert len(native_keys) == 300 and finalize_count == 1
+
+
 def test_contexts_and_snapshots_are_never_conflated():
     main = fragment("main", "G_DRAFT", context={"forming_scope_id": "MAIN"})
     side = fragment("side", "G_DRAFT", context={"forming_scope_id": "SIDE"})
@@ -146,3 +267,60 @@ def test_confirmation_submits_all_ready_consumers_before_worker_executes():
     batch = next_geometric_batch(plan(*fragments), set())
     assert batch.fragment_refs == {row.fragment_id for row in fragments}
     assert len(batch.items()) == 25
+
+
+def test_production_batches_keep_feature_context_consumers_together_and_cover_every_request():
+    fragments = [fragment(f"{i}-{g}", f"G_{g}", feature=f"RIB_{i}", bindings=())
+                 for i in range(100) for g in range(3)]
+    current = plan(*fragments)
+    completed = set()
+    counts = []
+    while batch := next_geometric_batch(current, completed):
+        requests = batch.items()
+        assert all(set(item["geometric_ids"]) == {"G_0", "G_1", "G_2"} for item in requests)
+        counts.append(sum(len(item["geometric_ids"]) for item in requests))
+        assert counts[-1] <= 64
+        assert not completed.intersection(batch.fragment_refs)
+        completed.update(batch.fragment_refs)
+    assert completed == {item.fragment_id for item in fragments}
+    assert sum(counts) == 300
+    assert len(counts) > 1
+
+
+def test_indivisible_feature_group_can_exceed_soft_budget_without_losing_consumers():
+    fragments = [fragment(str(i), f"G_{i}", bindings=()) for i in range(70)]
+    extra = fragment("extra", "G_OTHER", feature="OTHER", bindings=())
+    batch = next_geometric_batch(plan(*fragments, extra), set())
+    assert len(batch.items()) == 1
+    assert len(batch.items()[0]["geometric_ids"]) == 70
+    assert batch.fragment_refs == {item.fragment_id for item in fragments}
+
+
+def test_explicit_thin_steel_consumers_follow_ordinary_work_and_only_last_batch_finalizes():
+    scan = [fragment(f"scan-{i}", "G_RIB_SPACING_WID", feature=f"RIB_{i}") for i in range(70)]
+    ordinary = fragment("ordinary", "G_RIB_HEIGHT", feature="RIB_0")
+    current = plan(*scan, ordinary)
+    first = next_geometric_batch(current, set())
+    assert first.fragment_refs == {"ordinary"}
+    done = set(first.fragment_refs)
+    assert not first.completes_snapshot_phase(current, set())
+    finalizations = 0
+    while batch := next_geometric_batch(current, done):
+        finalizations += int(batch.completes_snapshot_phase(current, done))
+        done.update(batch.fragment_refs)
+    assert finalizations == 1
+    assert done == {item.fragment_id for item in current.plan_fragments}
+
+
+def test_mixed_fragment_defers_its_entire_shared_group_without_duplicate_requests():
+    shared = fragment("height", "G_RIB_HEIGHT", feature="RIB_A")
+    mixed = replace(fragment("coupled", "G_RIB_HEIGHT", feature="RIB_A"), items=[
+        GeometricRequest("RIB_A", ["G_RIB_HEIGHT", "G_RIB_SPACING_WID"])])
+    unrelated = fragment("independent", "G_RIB_HEIGHT", feature="RIB_B")
+    current = plan(shared, mixed, unrelated)
+    first = next_geometric_batch(current, set())
+    assert first.fragment_refs == {"independent"}
+    last = next_geometric_batch(current, first.fragment_refs)
+    assert last.fragment_refs == {"height", "coupled"}
+    assert last.items() == [{"feature_id": "RIB_A",
+                            "geometric_ids": ["G_RIB_HEIGHT", "G_RIB_SPACING_WID"], "context": {}}]

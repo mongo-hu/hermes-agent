@@ -10077,6 +10077,7 @@ class DFMReviewConfirmationRequest(BaseModel):
     review_group_ids: List[str]
     expected_revision: int
     expected_snapshot_id: Optional[str] = None
+    compact: bool = False
 
 
 class DFMReviewRemovalRequest(BaseModel):
@@ -10124,14 +10125,14 @@ def update_dfm_discovery_feature(
     from tools.dfm.service import get_dfm_service
 
     try:
-        return get_dfm_service().analysis(
+        return JSONResponse(get_dfm_service().analysis(
             "update_feature_geometry",
             project_id=project_id,
             feature_id=feature_id,
             geometry_refs=request.geometry_refs,
             expected_revision=request.expected_revision,
             **({"expected_snapshot_id": request.expected_snapshot_id} if request.expected_snapshot_id is not None else {}),
-        )
+        ))
     except Exception as exc:
         _raise_dfm_http_error(exc)
 
@@ -10140,7 +10141,10 @@ def update_dfm_discovery_feature(
 def get_dfm_discovery_review(project_id: str):
     from tools.dfm.service import get_dfm_service
     try:
-        return get_dfm_service().analysis("review_context", project_id=project_id)
+        # Encode large review payloads in this sync route's worker thread.
+        # Returning a dict makes FastAPI traverse it again on the event loop,
+        # blocking health probes and unrelated Desktop requests for seconds.
+        return JSONResponse(get_dfm_service().analysis("review_context", project_id=project_id))
     except Exception as exc:
         _raise_dfm_http_error(exc)
 
@@ -10149,10 +10153,10 @@ def get_dfm_discovery_review(project_id: str):
 def revise_dfm_annotations(project_id: str, request: DFMAnnotationRevisionRequest):
     from tools.dfm.service import get_dfm_service
     try:
-        return get_dfm_service().analysis("revise_annotations", project_id=project_id,
+        return JSONResponse(get_dfm_service().analysis("revise_annotations", project_id=project_id,
             annotations=request.annotations, retire_annotation_ids=request.retire_annotation_ids,
             expected_revision=request.expected_revision,
-            **({"expected_snapshot_id": request.expected_snapshot_id} if request.expected_snapshot_id is not None else {}))
+            **({"expected_snapshot_id": request.expected_snapshot_id} if request.expected_snapshot_id is not None else {})))
     except Exception as exc:
         _raise_dfm_http_error(exc)
 
@@ -10165,8 +10169,8 @@ def update_dfm_forming_scope_geometry(project_id: str, forming_scope_id: str, re
         result = service.analysis("update_forming_scope_geometry", project_id=project_id, forming_scope_id=forming_scope_id,
                          geometry_refs=request.geometry_refs, face_role=request.face_role, expected_revision=request.expected_revision,
                          **({"expected_snapshot_id": request.expected_snapshot_id} if request.expected_snapshot_id is not None else {}))
-        return {**service.analysis("review_context", project_id=project_id),
-                "viewer_manifest": result.get("viewer_manifest"), "unchanged": result.get("unchanged", False)}
+        return JSONResponse({**service.analysis("review_context", project_id=project_id),
+                "viewer_manifest": result.get("viewer_manifest"), "unchanged": result.get("unchanged", False)})
     except Exception as exc:
         _raise_dfm_http_error(exc)
 
@@ -10181,13 +10185,19 @@ def confirm_dfm_discovery_groups(project_id: str, request: DFMReviewConfirmation
         if not request.review_group_ids:
             raise DFMError("review_group_required", "Select at least one current review group.")
         service = get_dfm_service()
-        service.analysis("confirm_discovery", project_id=project_id,
+        result = service.analysis("confirm_discovery", project_id=project_id,
             review_group_ids=request.review_group_ids, expected_revision=request.expected_revision,
+            **({"compact": True} if request.compact else {}),
             **({"expected_snapshot_id": request.expected_snapshot_id} if request.expected_snapshot_id is not None else {}))
+        if request.compact:
+            _log.info("DFM review confirm project=%s stage=completed revision=%s elapsed=%.1fs", project_id, result.get("revision"), time.monotonic() - started)
+            return JSONResponse(result)
         _log.info("DFM review confirm project=%s stage=load_response elapsed=%.1fs", project_id, time.monotonic() - started)
         context = service.analysis("review_context", project_id=project_id)
+        if result.get("review_rebased"):
+            context = {**context, "review_rebased": True}
         _log.info("DFM review confirm project=%s stage=completed revision=%s elapsed=%.1fs", project_id, context.get("revision"), time.monotonic() - started)
-        return context
+        return JSONResponse(context)
     except Exception as exc:
         _log.warning("DFM review confirm project=%s stage=failed code=%s elapsed=%.1fs", project_id, getattr(exc, "code", type(exc).__name__), time.monotonic() - started, exc_info=True)
         _raise_dfm_http_error(exc)
@@ -10197,9 +10207,9 @@ def confirm_dfm_discovery_groups(project_id: str, request: DFMReviewConfirmation
 def remove_dfm_discovery_group(project_id: str, request: DFMReviewRemovalRequest):
     from tools.dfm.service import get_dfm_service
     try:
-        return get_dfm_service().analysis("remove_review_group", project_id=project_id,
+        return JSONResponse(get_dfm_service().analysis("remove_review_group", project_id=project_id,
             review_group_id=request.review_group_id, expected_revision=request.expected_revision,
-            expected_snapshot_id=request.expected_snapshot_id)
+            expected_snapshot_id=request.expected_snapshot_id))
     except Exception as exc:
         _raise_dfm_http_error(exc)
 
@@ -10230,7 +10240,7 @@ def confirm_dfm_scope_direction(project_id: str, request: DFMReviewDirectionRequ
         result = service.analysis("revise_forming_scopes" if ready else "stage_forming_direction", project_id=project_id,
             **({"forming_scopes": [payload]} if ready else {"forming_scope": payload}), expected_revision=request.expected_revision,
             **({"expected_snapshot_id": request.expected_snapshot_id} if request.expected_snapshot_id is not None else {}))
-        return {**service.analysis("review_context", project_id=project_id), "viewer_manifest": result.get("viewer_manifest"), "direction_status": result.get("status")}
+        return JSONResponse({**service.analysis("review_context", project_id=project_id), "viewer_manifest": result.get("viewer_manifest"), "direction_status": result.get("status")})
     except Exception as exc:
         _raise_dfm_http_error(exc)
 
@@ -10239,8 +10249,8 @@ def confirm_dfm_scope_direction(project_id: str, request: DFMReviewDirectionRequ
 def prepare_dfm_review_edit(project_id: str, request: DFMReviewPrepareRequest):
     from tools.dfm.service import get_dfm_service
     try:
-        return get_dfm_service().analysis("prepare_review", project_id=project_id,
-            expected_revision=request.expected_revision, expected_snapshot_id=request.expected_snapshot_id)
+        return JSONResponse(get_dfm_service().analysis("prepare_review", project_id=project_id,
+            expected_revision=request.expected_revision, expected_snapshot_id=request.expected_snapshot_id))
     except Exception as exc:
         _raise_dfm_http_error(exc)
 

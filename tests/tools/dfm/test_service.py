@@ -62,6 +62,19 @@ def confirm_step_facts(dfm, project_id):
         )
 
 
+def test_resaving_equivalent_confirmed_input_preserves_project_revision(service):
+    service, _temp = service
+    project_id = service.project("create", name="unchanged input")["project_id"]
+    first = service.project("confirm_fact", project_id=project_id, fact_name="pull_dir", fact_value=[0, 0, 1])
+    before = service._store(project_id).load()
+    result = service.project("confirm_fact", project_id=project_id, fact_name="pull_dir", fact_value=[0, 0, 8])
+    assert result["unchanged"] is True
+    assert result["fact"]["fact_id"] == first["fact"]["fact_id"]
+    assert service._store(project_id).load() == before
+    service.project("confirm_fact", project_id=project_id, fact_name="pull_dir", fact_value=[1, 0, 0])
+    assert service._store(project_id).load().revision > before.revision
+
+
 @pytest.fixture
 def service(tmp_path):
     token = set_hermes_home_override(tmp_path / "home")
@@ -1057,9 +1070,9 @@ def test_analysis_batch_commits_once_preserves_metadata_and_replays(analysis_ans
     dfm, store, before, answers = analysis_answer_batch
     counts = {"to_dict": 0, "encode": 0, "append": 0, "workflow": 0}
     to_dict, encode, append = ProjectManifest.to_dict, journal.encode, journal.append
-    def serialize(row):
+    def serialize(row, **kwargs):
         counts["to_dict"] += 1
-        return to_dict(row)
+        return to_dict(row, **kwargs)
     def encode_event(previous, current):
         counts["encode"] += 1
         return encode(previous, current)
@@ -1236,7 +1249,7 @@ def test_plan_reads_relationships_only_for_extra_operands_and_keeps_ambiguity(se
     links = Relationships([{"nested": [{"target": "second"}, {"target": "outside"}]}])
     features = [FeatureRecord("rib", "rib", [], 1.0, relationships=links)]
     features.extend(FeatureRecord(key, "main_wall", [], 1.0) for key in ("first", "second", "outside"))
-    manifest = SimpleNamespace(features=features, capabilities={})
+    manifest = SimpleNamespace(features=features, capabilities={}, review_groups=[])
     snapshot = SimpleNamespace(worker_snapshot_id="w", feature_refs=["rib", "first", "second"], forming_scopes=[])
     primary = GeometricRuleBinding("b", "G_RIB", "rule", ">=", "identity")
     plan = ProcessPlan(

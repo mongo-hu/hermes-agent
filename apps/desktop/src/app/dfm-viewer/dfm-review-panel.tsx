@@ -1,6 +1,7 @@
 import { type ReactNode, type Ref, useCallback, useEffect, useImperativeHandle, useMemo, useRef, useState } from 'react'
 
 import {
+  applyConfirmationReceipt,
   confirmableReviewGroupIds,
   directionUnlocked,
   featureNeedsPartReview,
@@ -12,6 +13,7 @@ import {
   reviewCategory,
   type ReviewCategory,
   type ReviewContext,
+  type ReviewConfirmationReceipt,
   reviewEditTimeout,
   type ReviewFeature,
   reviewGeometry,
@@ -331,12 +333,15 @@ export function DfmReviewPanel({
     setNotice('')
 
     try {
-      const next = await window.hermesDesktop.api<ReviewContext>({
+      const result = await window.hermesDesktop.api<ReviewContext | ReviewConfirmationReceipt>({
         path: `${base}/${path}`,
         method: 'POST',
         timeoutMs: reviewEditTimeout(context),
-        body: { ...body, expected_revision: context.revision, expected_snapshot_id: context.snapshot_id }
+        body: { ...body, expected_revision: context.revision, expected_snapshot_id: context.snapshot_id,
+          ...(path === 'confirm' ? { compact: true } : {}) }
       })
+
+      const next = 'review_update' in result ? applyConfirmationReceipt(context, result) ?? await window.hermesDesktop.api<ReviewContext>({ path: base }) : result
 
       if (currentProject.current !== projectId || next.project_id !== projectId) {
         return
@@ -352,7 +357,9 @@ export function DfmReviewPanel({
       const remaining = next.review_groups.filter(group => group.status === 'pending_review' &&
         (!localBatch || group.kind === 'forming_scope')).length
 
-      if (localBatch) {
+      if (next.review_rebased && path === 'confirm') {
+        setNotice(`所选内容未改变，已同步到当前审核版本并完成确认；剩余 ${remaining} 项待处理。`)
+      } else if (localBatch) {
         const ids = new Set(body.review_group_ids as string[])
         const accepted = next.review_groups.filter(group => ids.has(group.review_group_id) && group.status === 'confirmed').length
         setNotice(`已确认 ${accepted} 个方案；剩余 ${remaining} 个方案待处理。`)
@@ -397,8 +404,6 @@ export function DfmReviewPanel({
 
   const localConfirmableIds = context?.review_groups.filter(group => group.kind === 'forming_scope' &&
     confirmableIds.includes(group.review_group_id)).map(group => group.review_group_id) ?? []
-
-  const otherPending = context?.review_groups.some(group => group.status === 'pending_review' && group.kind !== 'forming_scope')
 
   const selectForming = (group: ReviewGroup, bucketId: string, force = false) => {
     if (!context) {
@@ -904,7 +909,7 @@ export function DfmReviewPanel({
       )}
       {pendingCount > 0 && (
         <div className="mt-2 grid gap-2">
-          {otherPending && <button className="w-full rounded bg-cyan-500/20 p-1.5 text-cyan-100 disabled:opacity-40"
+          {<button className="w-full rounded bg-cyan-500/20 p-1.5 text-cyan-100 disabled:opacity-40"
             disabled={busy || editing || !confirmableIds.length}
             onClick={() => void submit('confirm', { review_group_ids: confirmableIds })}
             type="button">

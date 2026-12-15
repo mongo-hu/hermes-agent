@@ -10,6 +10,7 @@ export interface FeaturePresentationInput {
   properties?: Record<string, unknown>
   parameters?: Record<string, unknown>
   subtype?: string
+  diagnostics?: unknown
 }
 
 export interface FeatureConfidence {

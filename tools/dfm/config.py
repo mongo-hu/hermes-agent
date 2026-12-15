@@ -62,6 +62,9 @@ class DFMConfig:
     ontology_pinned_snapshot_id: str = ""
     geometry_executable: str = ""
     geometry_timeout_seconds: int = 900
+    geometry_request_timeout_seconds: int = 120
+    geometry_job_timeout_seconds: int = 3600
+    geometry_batch_max_requests: int = 64
     geometry_session_lease_seconds: int = 900
     geometry_session_idle_timeout_seconds: int = 1800
     geometry_session_max_processes: int = 2
@@ -304,6 +307,22 @@ def load_dfm_config(config: Mapping[str, Any] | None = None) -> DFMConfig:
                 default=defaults.geometry_timeout_seconds,
             ),
             "dfm.geometry.timeout_seconds",
+        ),
+        geometry_request_timeout_seconds=_positive_int(
+            _nested(config, "dfm", "geometry", "request_timeout_seconds",
+                    default=defaults.geometry_request_timeout_seconds),
+            "dfm.geometry.request_timeout_seconds",
+        ),
+        geometry_job_timeout_seconds=_positive_int(
+            _nested(config, "dfm", "geometry", "job_timeout_seconds",
+                    default=_nested(config, "dfm", "geometry", "timeout_seconds",
+                                    default=defaults.geometry_job_timeout_seconds)),
+            "dfm.geometry.job_timeout_seconds",
+        ),
+        geometry_batch_max_requests=_positive_int(
+            _nested(config, "dfm", "geometry", "batch_max_requests",
+                    default=defaults.geometry_batch_max_requests),
+            "dfm.geometry.batch_max_requests",
         ),
         geometry_session_lease_seconds=_positive_int(
             _nested(

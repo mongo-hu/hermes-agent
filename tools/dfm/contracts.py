@@ -340,6 +340,7 @@ class PlanRecord:
     coverage_gaps: list[dict[str, Any]] = field(default_factory=list)
     pending_inputs: list[dict[str, Any]] = field(default_factory=list)
     report_metadata: dict[str, Any] | None = None
+    snapshot_review_approvals: dict[str, dict[str, list[str]]] = field(default_factory=dict)
 
     def active_plan_fragments(
         self, *, statuses: set[str] | None = None
@@ -384,6 +385,7 @@ class PlanRecord:
             "plan_fragments": [item.to_dict() for item in self.plan_fragments],
             "coverage_gaps": [dict(item) for item in self.coverage_gaps],
             "pending_inputs": [dict(item) for item in self.pending_inputs],
+            "snapshot_review_approvals": deepcopy(self.snapshot_review_approvals),
         }
         if not self.plan_fragments:
             values["operations"] = [
@@ -396,6 +398,15 @@ class PlanRecord:
         return values
 
     def validate(self) -> None:
+        if (not isinstance(self.snapshot_review_approvals, dict)
+            or any(not isinstance(snapshot_id, str) or not snapshot_id
+                or not isinstance(approvals, dict)
+                or set(approvals) - {"forming_scope_ids", "annotation_ids"}
+                or any(not isinstance(refs, list)
+                    or any(not isinstance(ref, str) or not ref for ref in refs)
+                    or len(refs) != len(set(refs)) for refs in approvals.values())
+                for snapshot_id, approvals in self.snapshot_review_approvals.items())):
+            raise DFMError("plan_review_approvals_invalid", "Snapshot review approvals require unique object identities.")
         if self.report_metadata is not None and not isinstance(self.report_metadata, dict):
             raise DFMError("plan_report_metadata_invalid", "Report metadata must be an object when present.")
         if self.phase not in {"discovery", "analysis"}:
@@ -454,6 +465,15 @@ class PlanRecord:
                     },
                 )
             seen_fragment_ids.add(fragment.fragment_id)
+        ledger_sets = {snapshot_id: {kind: set(refs) for kind, refs in approvals.items()}
+                       for snapshot_id, approvals in self.snapshot_review_approvals.items()}
+        for fragment in self.active_plan_fragments(statuses={"ready", "running", "completed"}):
+            ledger = ledger_sets.get(fragment.snapshot_id)
+            if ledger is not None and any(not set(refs) <= ledger.get(kind, set())
+                                          for kind, refs in fragment.review_approvals.items()):
+                raise DFMError("plan_review_approvals_invalid",
+                    "A fragment cannot use approvals absent from its frozen snapshot ledger.",
+                    {"fragment_id": fragment.fragment_id, "snapshot_id": fragment.snapshot_id})
         if (
             any(
                 isinstance(binding, GeometricRuleBinding)
@@ -478,6 +498,15 @@ class PlanRecord:
                     "A plan operation references an unresolved region.",
                     {"operation_id": operation.operation_id, "region_refs": missing},
                 )
+        # Index once: large plans bind many rules to the same Feature/G pair.
+        # Keep context equality exact, including non-hashable context values.
+        geometric_items = {}
+        geometric_targets = {}
+        for fragment in self.plan_fragments:
+            for item in fragment.items:
+                for geometric_id in item.geometric_ids:
+                    geometric_items.setdefault(geometric_id, []).append(item)
+                    geometric_targets.setdefault((geometric_id, item.feature_id), []).append(item)
         for binding in self.rule_bindings:
             binding.validate()
             if self.plan_fragments and not isinstance(binding, GeometricRuleBinding):
@@ -494,15 +523,11 @@ class PlanRecord:
                 )
             for operand in binding.measurement_operands():
                 if isinstance(operand, GeometricRuleOperand):
+                    targets = set(operand.feature_refs)
+                    candidates = (geometric_items.get(operand.geometric_id, ()) if not targets else
+                        geometric_targets.get((operand.geometric_id, next(iter(targets))), ()) if len(targets) == 1 else ())
                     if not any(
-                        operand.geometric_id in item.geometric_ids
-                        and (
-                            not operand.feature_refs
-                            or set(operand.feature_refs) == {item.feature_id}
-                        )
-                        and operand.context == item.context
-                        for fragment in self.plan_fragments
-                        for item in fragment.items
+                        operand.context == item.context for item in candidates
                     ):
                         raise DFMError(
                             "plan_rule_binding_invalid",
@@ -532,6 +557,8 @@ class PlanRecord:
     @classmethod
     def from_dict(cls, payload: dict[str, Any]) -> "PlanRecord":
         values = dict(payload)
+        if "snapshot_review_approvals" in values:
+            values["snapshot_review_approvals"] = deepcopy(values["snapshot_review_approvals"])
         if "report_metadata" in values:
             values["report_metadata"] = deepcopy(values["report_metadata"])
         values["rules"] = {
@@ -1414,6 +1441,7 @@ class PlanFragmentRecord:
     review_group_refs: list[str] = field(default_factory=list)
     blocking_reasons: list[dict[str, Any]] = field(default_factory=list)
     reference_dependencies: list[dict[str, Any]] = field(default_factory=list)
+    review_approvals: dict[str, list[str]] = field(default_factory=dict)
 
     def validate(self) -> None:
         if (
@@ -1430,6 +1458,7 @@ class PlanFragmentRecord:
                 "running",
                 "completed",
                 "needs_attention",
+                "unavailable",
                 "stale",
                 "cancelled",
             }
@@ -1453,6 +1482,10 @@ class PlanFragmentRecord:
                 )
         for item in self.items:
             item.validate()
+        if (set(self.review_approvals) - {"forming_scope_ids", "annotation_ids"}
+            or any(not isinstance(refs, list) or any(not isinstance(ref, str) or not ref for ref in refs)
+                   or len(refs) != len(set(refs)) for refs in self.review_approvals.values())):
+            raise DFMError("plan_fragment_invalid", "Review approvals must contain unique proposal IDs.")
         for dependency in self.reference_dependencies:
             if (not isinstance(dependency, dict)
                 or any(not isinstance(dependency.get(key), str) or not dependency[key] for key in (
@@ -3010,38 +3043,21 @@ class ProjectManifest:
     revision: int = 0
     idempotency_key: str | None = None
 
-    def to_dict(self) -> dict[str, Any]:
-        return {
-            "schema_version": self.schema_version,
-            "project_id": self.project_id,
-            "name": self.name,
-            "created_at": self.created_at,
-            "updated_at": self.updated_at,
-            "domain": self.domain,
-            "process": self.process,
-            "process_source": self.process_source,
-            "input_mode": self.input_mode,
-            "revision": self.revision,
-            "idempotency_key": self.idempotency_key,
-            "inputs": [item.to_dict() for item in self.inputs],
-            "facts": [item.to_dict() for item in self.facts],
-            "regions": [item.to_dict() for item in self.regions],
-            "clarifications": [item.to_dict() for item in self.clarifications],
-            "features": [item.to_dict() for item in self.features],
-            "observations": [item.to_dict() for item in self.observations],
-            "fusion_links": [item.to_dict() for item in self.fusion_links],
-            "discovery_snapshots": [
-                item.to_dict() for item in self.discovery_snapshots
-            ],
-            "forming_scopes": [item.to_dict() for item in self.forming_scopes],
-            "review_groups": [item.to_dict() for item in self.review_groups],
-            "geometry_edits": [dict(item) for item in self.geometry_edits],
-            "plans": [item.to_dict() for item in self.plans],
-            "runs": [run.to_dict() for run in self.runs],
-            "findings": [item.to_dict() for item in self.findings],
-            "artifacts": [item.to_dict() for item in self.artifacts],
-            "capabilities": self.capabilities,
-        }
+    def to_dict(self, *, fields: set[str] | None = None) -> dict[str, Any]:
+        """Serialize the full contract, or selected fields for a durable delta."""
+        scalars = ("schema_version", "project_id", "name", "created_at", "updated_at",
+                   "domain", "process", "process_source", "input_mode", "revision", "idempotency_key")
+        records = ("inputs", "facts", "regions", "clarifications", "features", "observations",
+                   "fusion_links", "discovery_snapshots", "forming_scopes", "review_groups",
+                   "geometry_edits", "plans", "runs", "findings", "artifacts")
+        result = {name: getattr(self, name) for name in scalars if fields is None or name in fields}
+        for name in records:
+            if fields is None or name in fields:
+                result[name] = [dict(item) if name == "geometry_edits" else item.to_dict()
+                                for item in getattr(self, name)]
+        if fields is None or "capabilities" in fields:
+            result["capabilities"] = self.capabilities
+        return result
 
     @classmethod
     def from_dict(cls, payload: dict[str, Any]) -> "ProjectManifest":

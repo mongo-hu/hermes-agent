@@ -2,10 +2,14 @@
 
 from __future__ import annotations
 
+from collections import OrderedDict
+from concurrent.futures import ThreadPoolExecutor
+from itertools import groupby
 from datetime import datetime, timezone
 from functools import partial
 import hashlib
 import json
+import logging
 import math
 from pathlib import Path
 from typing import Any, Callable
@@ -30,10 +34,90 @@ from .planner import (
     prepare_scene,
     project_scene,
     projection_cache_key,
+    _candidate_views,
 )
 
 
 EVIDENCE_SCHEMA_VERSION = 3
+_MAX_PROJECTED_VIEWS = 8
+_LOG = logging.getLogger(__name__)
+
+
+def _project_scene_cached(prepared, scene_ref, view, cache):
+    """Bound disposable whole-mesh projections while preserving every image."""
+    key = (scene_ref, projection_cache_key(view))
+    projected = cache.pop(key, None)
+    if projected is None:
+        projected = project_scene(prepared, view)
+    cache[key] = projected
+    while len(cache) > _MAX_PROJECTED_VIEWS:
+        cache.popitem(last=False)
+    return projected
+
+
+def _atlas_panel(projected, scale, offset_x, offset_y, panel_size, supersample):
+    """Crop exact mesh triangles from an integer-aligned neutral raster atlas."""
+    with projected.render_lock:
+        return _atlas_panel_locked(projected, scale, offset_x, offset_y, panel_size, supersample)
+
+
+def _atlas_panel_locked(projected, scale, offset_x, offset_y, panel_size, supersample):
+    from PIL import Image, ImageDraw
+    atlases = projected.mesh_atlases
+    key = (scale, supersample)
+    atlas = atlases.pop(key, None)
+    if atlas is None:
+        low_x, low_y, high_x, high_y = projected.xy_bounds
+        margin = 32 * supersample + 2
+        origin_x = math.floor(low_x * scale) - margin
+        origin_y = math.floor(-high_y * scale) - margin
+        size = (math.ceil(high_x * scale) - origin_x + margin + 1,
+                math.ceil(-low_y * scale) - origin_y + margin + 1)
+        model = Image.new('RGBA', size, (0, 0, 0, 0))
+        shadow = Image.new('L', size, 0)
+        draw, shadow_draw = ImageDraw.Draw(model), ImageDraw.Draw(shadow)
+        light = _unit_or_none([-0.28, -0.48, 0.83])
+        for row in projected.rows:
+            polygon = [(round(point[0] * scale) - origin_x,
+                        round(-point[1] * scale) - origin_y) for point in row.projected]
+            intensity = 0.91 + 0.11 * abs(_dot(row.normal, light))
+            shade = tuple(min(255, round(channel * intensity)) for channel in (199, 208, 220))
+            draw.polygon(polygon, fill=(*shade, 255))
+            shadow_draw.polygon([(x + 8 * supersample, y + 12 * supersample) for x, y in polygon], fill=92)
+        atlas = model, shadow, origin_x, origin_y
+    atlases[key] = atlas
+    while len(atlases) > 2:
+        atlases.popitem(last=False)
+    model, shadow, origin_x, origin_y = atlas
+    left, top = -offset_x - origin_x, -offset_y - origin_y
+    box = (left, top, left + panel_size[0], top + panel_size[1])
+    return model.crop(box), shadow.crop(box)
+
+
+def _render_image_plans(prepared, scene_ref, plans, patch_by_id, output_dir, first_index,
+                        renderer, cache, run_id):
+    """Render one camera group at a time with bounded parallel image buffers."""
+    next_index = first_index + 1
+    for _key, iterator in groupby(plans, key=lambda plan: projection_cache_key(plan.view)):
+        group = list(iterator)
+        projected = _project_scene_cached(prepared, scene_ref, group[0].view, cache)
+        # Initialize shared immutable lookups and the cache lock before threads.
+        _ = projected.xy_bounds, projected.rows_by_key, projected.render_lock
+        _ = projected.raster_layers, projected.mesh_atlases
+        def render_one(job):
+            index, plan = job
+            selected = [patch_by_id[patch_id] for patch_id in plan.patch_ids]
+            renderer(prepared, projected, selected, output_dir / f'evidence_{index:03d}.png', plan.view)
+            return index
+        with ThreadPoolExecutor(max_workers=2, thread_name_prefix='dfm-evidence') as pool:
+            for index in pool.map(render_one, enumerate(group, start=next_index)):
+                completed = index - first_index
+                if completed == 1 or completed % 25 == 0 or completed == len(plans):
+                    _LOG.info('DFM evidence rendered run=%s image=%d/%d', run_id, completed, len(plans))
+        # Sorted plans never return to this camera; retain no large raster atlas.
+        projected.raster_layers.clear()
+        projected.mesh_atlases.clear()
+        next_index += len(group)
 
 
 def _evidence_inputs(evaluation: dict[str, Any]) -> tuple[list[str], bool]:
@@ -61,7 +145,7 @@ def _utc_now() -> str:
 class FieldEvidenceEngine:
     """Render precise evidence from any backend's objective scalar fields."""
 
-    version = "hermes-field-evidence-v10"
+    version = "hermes-field-evidence-v11"
 
     def materialize(
         self,
@@ -223,7 +307,7 @@ class FieldEvidenceEngine:
                     "coverage_requirements": _coverage_requirements(patches),
                 },
                 ensure_ascii=False,
-                indent=2,
+                separators=(",", ":"),
             ),
             encoding="utf-8",
         )
@@ -245,7 +329,7 @@ class FieldEvidenceEngine:
         image_index = 0
         covered_patch_ids: set[str] = set()
         prepared_by_scene: dict[str, PreparedScene] = {}
-        projected_by_camera: dict[tuple[str, tuple[float, ...]], ProjectedScene] = {}
+        projected_by_camera: OrderedDict[tuple[str, tuple[float, ...]], ProjectedScene] = OrderedDict()
         patches_by_scene: dict[str, list[dict[str, Any]]] = {}
         for patch in patches:
             patches_by_scene.setdefault(str(patch["scene_ref"]), []).append(patch)
@@ -269,6 +353,11 @@ class FieldEvidenceEngine:
             # independently prevents one overview image from being reused by
             # unrelated report issues while still allowing adjacent patches of
             # the same issue to share one readable close-up.
+            shared_views = [
+                {**view, "source": "scene.shared_surface_normal"}
+                if view.get("source") == "failed_patch.surface_normal" else view
+                for view in _candidate_views(prepared, scene_patches, pull_direction)
+            ]
             plans = [
                 plan
                 for evaluation_id in sorted(patches_by_evaluation)
@@ -277,9 +366,16 @@ class FieldEvidenceEngine:
                     patches_by_evaluation[evaluation_id],
                     pull_direction,
                     max_markers_per_image=max(1, max_markers_per_image),
+                    candidate_views=shared_views,
                 )
             ]
-            for plan in plans:
+            # Render common cameras together. Every evaluation keeps its own
+            # plan, image, markers and trace; only disposable geometry is reused.
+            plans.sort(key=lambda plan: (projection_cache_key(plan.view), plan.patch_ids))
+            _LOG.info("DFM evidence plan run=%s images=%d shared_cameras=%d", run_id, len(plans), len(shared_views))
+            _render_image_plans(prepared, scene_ref, plans, patch_by_id, output_dir, image_index,
+                                self._render, projected_by_camera, run_id)
+            for plan_index, plan in enumerate(plans, start=1):
                 selected = [patch_by_id[patch_id] for patch_id in plan.patch_ids]
                 selected_evaluation_ids = {
                     str(patch["evaluation_id"]) for patch in selected
@@ -295,12 +391,6 @@ class FieldEvidenceEngine:
                 image_index += 1
                 image_id = f"artifact_{run_id}_evidence_{image_index}"
                 image_path = output_dir / f"evidence_{image_index:03d}.png"
-                camera_key = (scene_ref, projection_cache_key(plan.view))
-                projected = projected_by_camera.get(camera_key)
-                if projected is None:
-                    projected = project_scene(prepared, plan.view)
-                    projected_by_camera[camera_key] = projected
-                self._render(prepared, projected, selected, image_path, plan.view)
                 image_artifact = ArtifactRecord(
                     image_id,
                     "evidence_image",
@@ -582,6 +672,7 @@ class FieldEvidenceEngine:
                 "scene_triangles": scene_triangles,
                 "mapped_triangles": mapped_triangles,
                 "mapped_by_entity": mapped_by_entity,
+                "valid_triangles": scene_triangles & mapped_triangles,
                 "mesh_id": mesh_id,
                 "topology_id": topology_id,
             }
@@ -597,7 +688,7 @@ class FieldEvidenceEngine:
             )
             for cell in field.get("cells", [])
         }
-        if not field_triangles.issubset(scene_triangles & mapped_triangles):
+        if not field_triangles.issubset(snapshot_data["valid_triangles"]):
             raise DFMError(
                 "evidence_field_invalid",
                 "Scalar field cells are not present in both the scene and topology map.",
@@ -965,7 +1056,7 @@ class FieldEvidenceEngine:
             for item in patch["triangle_refs"]
         }
         rows = projected.rows
-        all_xy = list(projected.all_xy)
+        all_xy = projected.all_xy
         if not all_xy:
             raise DFMError("render_scene_invalid", "The render scene is empty.")
 
@@ -984,11 +1075,8 @@ class FieldEvidenceEngine:
             for patch in patches
             for point in _bounds_corners(patch["bounds"])
         ]
-        scene_span = max(
-            max(value[0] for value in all_xy) - min(value[0] for value in all_xy),
-            max(value[1] for value in all_xy) - min(value[1] for value in all_xy),
-            1.0,
-        )
+        scene_bounds = projected.xy_bounds
+        scene_span = max(scene_bounds[2] - scene_bounds[0], scene_bounds[3] - scene_bounds[1], 1.0)
 
         def fit_transform(
             framing: list[tuple[float, float]],
@@ -996,10 +1084,13 @@ class FieldEvidenceEngine:
             panel_height: int,
             padding: int,
         ) -> tuple[float, float, float]:
-            minimum_x = min(point[0] for point in framing)
-            maximum_x = max(point[0] for point in framing)
-            minimum_y = min(point[1] for point in framing)
-            maximum_y = max(point[1] for point in framing)
+            if framing is all_xy:
+                minimum_x, minimum_y, maximum_x, maximum_y = scene_bounds
+            else:
+                minimum_x = min(point[0] for point in framing)
+                maximum_x = max(point[0] for point in framing)
+                minimum_y = min(point[1] for point in framing)
+                maximum_y = max(point[1] for point in framing)
             span_x = max(maximum_x - minimum_x, 1e-6)
             span_y = max(maximum_y - minimum_y, 1e-6)
             scale = min(
@@ -1016,54 +1107,102 @@ class FieldEvidenceEngine:
             annotate: bool = False,
         ) -> Any:
             panel_width, panel_height = panel_size
-            rendered = vertical_gradient(panel_size, panel_top, panel_bottom)
-            rendered_draw = ImageDraw.Draw(rendered, "RGBA")
             scale, center_x, center_y = fit_transform(
                 framing,
                 panel_width,
                 panel_height,
                 (80 if detail else 30) * supersample,
             )
+            atlas_width = math.ceil((scene_bounds[2] - scene_bounds[0]) * scale) + 64 * supersample + 6
+            atlas_height = math.ceil((scene_bounds[3] - scene_bounds[1]) * scale) + 64 * supersample + 6
+            use_atlas = len(rows) >= 50_000 and atlas_width * atlas_height <= 80_000_000
+            if use_atlas:
+                # Equivalent fitted spans can differ by floating-point noise.
+                # Stabilize atlas reuse well below one raster subpixel.
+                scale = float(format(scale, '.12g'))
+            offset_x = round(panel_width / 2 - center_x * scale)
+            offset_y = round(panel_height / 2 + center_y * scale)
 
             def screen(point: tuple[float, float]) -> tuple[int, int]:
+                if use_atlas:
+                    return round(point[0] * scale) + offset_x, round(-point[1] * scale) + offset_y
                 return (
                     round(panel_width / 2 + (point[0] - center_x) * scale),
                     round(panel_height / 2 - (point[1] - center_y) * scale),
                 )
 
-            projected_rows = [
-                (row, [screen(point) for point in row.projected]) for row in rows
-            ]
-            model_mask = Image.new("L", panel_size, 0)
-            model_mask_draw = ImageDraw.Draw(model_mask)
-            shadow_mask = Image.new("L", panel_size, 0)
-            shadow_draw = ImageDraw.Draw(shadow_mask)
-            for _row, polygon in projected_rows:
-                model_mask_draw.polygon(polygon, fill=255)
-                shadow_draw.polygon(
-                    [(x + 8 * supersample, y + 12 * supersample) for x, y in polygon],
-                    fill=92,
+            layer_key = (panel_size, scale, center_x, center_y, detail)
+            layers = projected.raster_layers
+            with projected.render_lock:
+                neutral = layers.pop(layer_key, None)
+            if neutral is None and use_atlas:
+                model_layer, raw_shadow = _atlas_panel(projected, scale, offset_x, offset_y, panel_size, supersample)
+                rendered = vertical_gradient(panel_size, panel_top, panel_bottom).convert('RGBA')
+                shadow_layer = Image.new('RGBA', panel_size, (45, 58, 76, 0))
+                shadow_layer.putalpha(raw_shadow.filter(ImageFilter.GaussianBlur(16 * supersample)))
+                rendered = Image.alpha_composite(rendered, shadow_layer)
+                rendered = Image.alpha_composite(rendered, model_layer).convert('RGB')
+                model_mask = model_layer.getchannel('A')
+                kernel = 2 * supersample + 1
+                silhouette = ImageChops.subtract(
+                    model_mask.filter(ImageFilter.MaxFilter(kernel)), model_mask
+                ).point(lambda value: round(value * (0.58 if detail else 0.44)))
+                neutral = rendered, silhouette
+            if neutral is None:
+                rendered = vertical_gradient(panel_size, panel_top, panel_bottom)
+                # Masks are clipped to the panel before blurring. This margin
+                # includes every polygon that can affect either mask, including
+                # the shifted shadow, with extra pixels for rounding boundaries.
+                margin = 64 * supersample
+                candidates = projected.visible_rows(
+                    center_x - (panel_width / 2 + margin) / scale,
+                    center_y - (panel_height / 2 + margin) / scale,
+                    center_x + (panel_width / 2 + margin) / scale,
+                    center_y + (panel_height / 2 + margin) / scale,
                 )
-            shadow_mask = shadow_mask.filter(ImageFilter.GaussianBlur(16 * supersample))
-            shadow_layer = Image.new("RGBA", panel_size, (45, 58, 76, 0))
-            shadow_layer.putalpha(shadow_mask)
-            rendered = Image.alpha_composite(
-                rendered.convert("RGBA"), shadow_layer
-            ).convert("RGB")
+                projected_rows = [(row, [screen(point) for point in row.projected]) for row in candidates]
+                model_mask = Image.new("L", panel_size, 0)
+                model_mask_draw = ImageDraw.Draw(model_mask)
+                shadow_mask = Image.new("L", panel_size, 0)
+                shadow_draw = ImageDraw.Draw(shadow_mask)
+                for _row, polygon in projected_rows:
+                    model_mask_draw.polygon(polygon, fill=255)
+                    shadow_draw.polygon(
+                        [(x + 8 * supersample, y + 12 * supersample) for x, y in polygon], fill=92,
+                    )
+                shadow_mask = shadow_mask.filter(ImageFilter.GaussianBlur(16 * supersample))
+                shadow_layer = Image.new("RGBA", panel_size, (45, 58, 76, 0))
+                shadow_layer.putalpha(shadow_mask)
+                rendered = Image.alpha_composite(rendered.convert("RGBA"), shadow_layer).convert("RGB")
+                rendered_draw = ImageDraw.Draw(rendered, "RGBA")
+                light = _unit_or_none([-0.28, -0.48, 0.83])
+                assert light is not None
+                for row, polygon in projected_rows:
+                    if not _visible(polygon, panel_width, panel_height):
+                        continue
+                    intensity = 0.91 + 0.11 * abs(_dot(row.normal, light))
+                    shade = tuple(min(255, round(channel * intensity)) for channel in (199, 208, 220))
+                    rendered_draw.polygon(polygon, fill=(*shade, 255))
+                kernel = 2 * supersample + 1
+                silhouette = ImageChops.subtract(
+                    model_mask.filter(ImageFilter.MaxFilter(kernel)), model_mask
+                ).point(lambda value: round(value * (0.58 if detail else 0.44)))
+                neutral = rendered, silhouette
+            with projected.render_lock:
+                layers[layer_key] = neutral
+                while len(layers) > 2:
+                    layers.popitem(last=False)
+            rendered = neutral[0].copy()
+            silhouette = neutral[1]
             rendered_draw = ImageDraw.Draw(rendered, "RGBA")
-
-            light = _unit_or_none([-0.28, -0.48, 0.83])
-            assert light is not None
+            highlight_rows = sorted(
+                (projected.rows_by_key[key] for key in highlighted if key in projected.rows_by_key),
+                key=lambda item: item[0],
+            )
             highlight_polygons = []
-            for row, polygon in projected_rows:
-                if not _visible(polygon, panel_width, panel_height):
-                    continue
-                intensity = 0.91 + 0.11 * abs(_dot(row.normal, light))
-                shade = tuple(
-                    min(255, round(channel * intensity)) for channel in (199, 208, 220)
-                )
-                rendered_draw.polygon(polygon, fill=(*shade, 255))
-                if row.key in highlighted:
+            for _index, row in highlight_rows:
+                polygon = [screen(point) for point in row.projected]
+                if _visible(polygon, panel_width, panel_height):
                     highlight_polygons.append(polygon)
 
             highlight_mask = Image.new("L", panel_size, 0)
@@ -1075,9 +1214,6 @@ class FieldEvidenceEngine:
                 highlight_mask_draw.polygon(polygon, fill=255)
 
             kernel = 2 * supersample + 1
-            silhouette = ImageChops.subtract(
-                model_mask.filter(ImageFilter.MaxFilter(kernel)), model_mask
-            ).point(lambda value: round(value * (0.58 if detail else 0.44)))
             rendered.paste((67, 82, 103), (0, 0), silhouette)
             highlight_edge = ImageChops.subtract(
                 highlight_mask.filter(ImageFilter.MaxFilter(kernel)),
@@ -1589,19 +1725,25 @@ def _connected_cells(
 ) -> list[list[dict[str, Any]]]:
     """Return connected failed cells using indexed near-linear union operations."""
 
-    triangle_vertices = {
-        (
-            str(primitive.get("render_mesh_snapshot_id")),
-            str(primitive.get("primitive_id")),
-            triangle_id,
-        ): {
-            tuple(round(float(value), 9) for value in vertices[int(vertex_id)])
-            for vertex_id in triangle
-        }
-        for primitive in scene.get("primitives", [])
-        for vertices in [primitive.get("vertices", [])]
-        for triangle_id, triangle in enumerate(primitive.get("triangles", []))
-    }
+    # Snapshot validation already checks the entire scene. Connectivity only
+    # needs the triangles referenced by these failed cells, not the full mesh
+    # again for every evaluation.
+    needed: dict[tuple[str, str], set[int]] = {}
+    for cell in cells:
+        ref = cell.get("triangle_ref", {})
+        key = (str(ref.get("render_mesh_snapshot_id")), str(ref.get("primitive_id")))
+        needed.setdefault(key, set()).add(int(ref.get("triangle_id", -1)))
+    triangle_vertices = {}
+    for primitive in scene.get("primitives", []):
+        key = (str(primitive.get("render_mesh_snapshot_id")), str(primitive.get("primitive_id")))
+        vertices = primitive.get("vertices", [])
+        triangles = primitive.get("triangles", [])
+        for triangle_id in needed.get(key, ()):
+            if 0 <= triangle_id < len(triangles):
+                triangle_vertices[(*key, triangle_id)] = {
+                    tuple(round(float(value), 9) for value in vertices[int(vertex_id)])
+                    for vertex_id in triangles[triangle_id]
+                }
 
     def mesh_vertices(cell: dict[str, Any]) -> set[tuple[float, ...]]:
         ref = cell.get("triangle_ref", {})

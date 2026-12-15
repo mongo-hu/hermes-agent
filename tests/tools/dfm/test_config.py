@@ -99,6 +99,23 @@ def test_report_policy_rejects_ambiguous_or_unbounded_budget(report):
     assert error.value.code == "config_invalid"
 
 
+def test_geometry_rpc_and_job_budgets_are_independent_and_explicit_values_win():
+    config = load_dfm_config({"dfm": {"geometry": {"timeout_seconds": 900,
+        "request_timeout_seconds": 120, "job_timeout_seconds": 3600, "batch_max_requests": 32}}})
+    assert config.geometry_request_timeout_seconds == 120
+    assert config.geometry_job_timeout_seconds == 3600
+    assert config.geometry_batch_max_requests == 32
+    assert load_dfm_config({"dfm": {"geometry": {"timeout_seconds": 1800}}}).geometry_job_timeout_seconds == 1800
+
+
+@pytest.mark.parametrize("field", ["request_timeout_seconds", "job_timeout_seconds", "batch_max_requests"])
+@pytest.mark.parametrize("value", [0, -1, True, "slow"])
+def test_geometry_execution_settings_require_positive_integers(field, value):
+    with pytest.raises(DFMError) as error:
+        load_dfm_config({"dfm": {"geometry": {field: value}}})
+    assert error.value.details["path"] == "dfm.geometry." + field
+
+
 @pytest.mark.parametrize(
     ("legacy", "canonical", "analyzer_key"),
     [

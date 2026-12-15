@@ -56,9 +56,10 @@ def build_default_registry(
     registry.register(
         OcctAnalyzer(
             discover_geometry_executable(config.geometry_executable),
-            timeout_seconds=config.geometry_timeout_seconds,
+            timeout_seconds=config.geometry_job_timeout_seconds,
             session_pool=geometry_sessions,
             lease_seconds=config.geometry_session_lease_seconds,
+            batch_max_requests=config.geometry_batch_max_requests,
         )
     )
     registry.register(

@@ -5,9 +5,11 @@ from __future__ import annotations
 from datetime import datetime, timezone
 import hashlib
 import json
+import logging
 import os
 from pathlib import Path
 import shutil
+import time
 from typing import Any, Callable, Mapping
 from uuid import uuid4
 
@@ -20,6 +22,7 @@ from ..contracts import (
     WorkerEvent,
 )
 from ..errors import DFMError
+from ..review_approvals import plan_snapshot_approvals
 from ..geometry.artifact_metadata import inspect_geometry_file
 from ..geometry.result_identity import ResultCoverage, measurement_instance_id
 from ..geometry.automatic_results import validate_automatic_results
@@ -126,7 +129,7 @@ def _write_result_json(path: Path, payload: dict) -> None:
     temporary = path.with_name(f".{path.name}.{uuid4().hex}.tmp")
     try:
         temporary.write_text(
-            json.dumps(payload, ensure_ascii=False, indent=2, allow_nan=False),
+            json.dumps(payload, ensure_ascii=False, separators=(",", ":"), allow_nan=False),
             encoding="utf-8",
         )
         os.replace(temporary, path)
@@ -259,12 +262,14 @@ class OcctAnalyzer:
         timeout_seconds: float = 900,
         session_pool=None,
         lease_seconds: int = 900,
+        batch_max_requests: int = 64,
     ) -> None:
         self.executable = executable
         self.capability_probe = capability_probe or probe_geometry_executable
         self.timeout_seconds = timeout_seconds
         self.session_pool = session_pool
         self.lease_seconds = lease_seconds
+        self.batch_max_requests = batch_max_requests
         self.version = SESSION_CONTRACT
 
     def _capability_payload(self, project_id: str = "") -> dict[str, Any]:
@@ -352,12 +357,20 @@ class OcctAnalyzer:
         self, context: AnalyzerContext, cancellation: CancellationToken,
         live_snapshot_id: str, items: list[dict], *, include_scan: bool,
         finalize_phase: bool = True,
+        review_approvals: dict | None = None,
+        progress_range: tuple[int, int] | None = None,
     ) -> tuple[str, dict[str, Any]]:
+        started = time.monotonic()
+        log = logging.getLogger(__name__)
+        request_count = sum(len(item["geometric_ids"]) for item in items)
+        log.info("DFM metric batch submitted project=%s features=%s requests=%s model_scan=%s finalize_phase=%s",
+                 context.project_id, len(items), request_count, include_scan, finalize_phase)
         submitted = self.session_pool.call(
             context.project_id,
             "geometrics.compute",
             {"snapshot_id": live_snapshot_id, "items": items, "model_scan": include_scan,
-             "finalize_phase": finalize_phase},
+             "finalize_phase": finalize_phase,
+             **({"review_approvals": review_approvals} if review_approvals else {})},
         )
         external_job_id = str(submitted["job_id"])
         if context.event_sink is not None:
@@ -366,7 +379,7 @@ class OcctAnalyzer:
                     schema_version=1,
                     type="progress",
                     stage="geometrics.compute.queued",
-                    percent=0,
+                    percent=progress_range[0] if progress_range else 0,
                     external_job_id=external_job_id,
                 )
             )
@@ -381,8 +394,10 @@ class OcctAnalyzer:
                 WorkerEvent(
                     schema_version=1,
                     type="progress",
-                    stage=str(raw.get("stage") or "geometrics.compute"),
-                    percent=int(raw.get("percent") or 0),
+                    stage="geometrics.batch.completed" if raw.get("stage") == "completed" else str(raw.get("stage") or "geometrics.compute"),
+                    percent=(progress_range[1] if raw.get("stage") == "completed" else progress_range[0])
+                            if progress_range else int(raw.get("percent") or 0),
+                    elapsed_seconds=time.monotonic() - started,
                     external_job_id=external_job_id,
                 )
             )
@@ -393,6 +408,8 @@ class OcctAnalyzer:
             cancellation=cancellation,
             on_progress=progress,
         )
+        log.info("DFM metric batch completed project=%s job=%s requests=%s elapsed=%.1fs",
+                 context.project_id, external_job_id, request_count, time.monotonic() - started)
         return external_job_id, completed
 
     def run(
@@ -414,6 +431,9 @@ class OcctAnalyzer:
             self.session_pool.acquire(context.project_id).session.capability
         )
         live_capability_version = geometry_capability_identity(live_capability)
+        if (any(fragment.review_approvals for fragment in context.plan.active_plan_fragments(statuses={"ready"}))
+            and not live_capability.get("review_approvals")):
+            raise DFMError("geometry_capability_changed", "Update and restart the OCCT Worker to calculate accepted default proposals without geometry revisions.")
         self.version = live_capability_version
         mismatched_fragments = [
             fragment.fragment_id
@@ -525,7 +545,8 @@ class OcctAnalyzer:
         processed = set(context.completed_plan_fragment_refs)
 
         while batch := next_geometric_batch(
-            context.plan, processed, selected=context.selected_plan_fragment_refs
+            context.plan, processed, selected=context.selected_plan_fragment_refs,
+            max_requests=self.batch_max_requests, preserve_feature_groups=True,
         ):
             for fragment in batch.fragments:
                 fragment.validate()
@@ -541,10 +562,18 @@ class OcctAnalyzer:
             }
             model_scan = model_scans.get(live_snapshot_id)
             finalize_phase = batch.completes_snapshot_phase(context.plan, processed)
+            whole_approvals = plan_snapshot_approvals(context.plan, batch.snapshot_id)
+            approvals = whole_approvals
+            ready_ids = {fragment.fragment_id for fragment in context.plan.active_plan_fragments(statuses={"ready"})}
+            total = max(1, len(ready_ids))
+            progress_range = (70 * len(processed & ready_ids) // total,
+                              70 * len((processed | batch.fragment_refs) & ready_ids) // total)
             try:
                 external_job_id, completed = self._compute_batch(
                     context, cancellation, live_snapshot_id, items, include_scan=model_scan is None,
                     finalize_phase=finalize_phase,
+                    review_approvals=approvals,
+                    progress_range=progress_range,
                 )
             except DFMError as exc:
                 # The 2.13 whole-model draft scan requires a fully assigned forming plan.
@@ -556,6 +585,8 @@ class OcctAnalyzer:
                 external_job_id, completed = self._compute_batch(
                     context, cancellation, live_snapshot_id, items, include_scan=False,
                     finalize_phase=finalize_phase,
+                    review_approvals=whole_approvals,
+                    progress_range=progress_range,
                 )
                 model_scan = {"status": "deferred", "reason": exc.code, "detail": exc.message}
             if completed.get("snapshot_id") != live_snapshot_id:

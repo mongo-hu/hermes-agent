@@ -870,6 +870,7 @@ def test_timeout_records_last_progress_and_registered_log(job_env, stage, limit,
     assert log.is_file() and failed.stage == "failed" and failed.progress_percent == 42
     assert failed.error == {
         "code": "geometry_operation_timeout",
+        "details": {"timeout_seconds": limit},
         "message": f"几何测量等待超时（时限 {limit} 秒），本次任务已停止。最后进度：{label}。运行日志：{log}。",
     }
     assert failed.plan_snapshot == run.plan_snapshot and failed.elapsed_seconds is None

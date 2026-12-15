@@ -15,6 +15,15 @@ const feature = {
 }
 
 describe('feature presentation', () => {
+  it('keeps the manual modification marker when a feature is confirmed', () => {
+    const props = { ...feature, properties: { ...feature.properties, diagnostics: { revision_source: 'user_confirmed' } } }
+    const view = render(<DfmFeatureCard feature={props} featureNumber={1} confirmed={false} />)
+    expect(screen.getByText('人工修改')).toBeTruthy()
+    expect(screen.getByText('待确认')).toBeTruthy()
+    view.rerender(<DfmFeatureCard feature={props} featureNumber={1} confirmed />)
+    expect(screen.getByText('人工修改')).toBeTruthy()
+    expect(screen.getByText('已确认')).toBeTruthy()
+  })
   it.each([[0, '0%'], [1, '100%'], [0.83666, '83.7%'], [0.83, '83%']])(
     'preserves valid confidence %s while formatting at most one decimal', (value, label) => {
       expect(formatFeatureConfidence(value)).toEqual({ label, value })

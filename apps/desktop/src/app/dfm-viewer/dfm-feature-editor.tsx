@@ -29,6 +29,7 @@ export function DfmFeatureEditor({
   useEffect(() => {
     editorRef.current?.scrollIntoView({ behavior: 'smooth', block: 'nearest' })
   }, [identity])
+  const modified = addedCount > 0 || removedCount > 0
 
   return (
     <section
@@ -39,6 +40,7 @@ export function DfmFeatureEditor({
       <h2 className="font-medium">
         编辑{label} · {identity}
       </h2>
+      <p className="mt-1" role="status">{modified ? '已修改，尚未保存' : '未修改，完成后保留原识别和计算结果'}</p>
       <p className="mt-1">
         已选 {faceCount} 个面 · 新增 {addedCount} · 移除 {removedCount}
       </p>
@@ -60,7 +62,7 @@ export function DfmFeatureEditor({
           onClick={onSave}
           type="button"
         >
-          {busy ? '保存中…' : '保存选面'}
+          {busy ? '保存中…' : modified ? '保存选面' : '完成（未修改）'}
         </button>
         <button className="text-slate-300" disabled={busy} onClick={onRestore} type="button">
           恢复原选面

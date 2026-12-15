@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest'
 
 import {
+  applyConfirmationReceipt,
   confirmableReviewGroupIds,
   confirmedFeatureIds,
   directionUnlocked,
@@ -59,6 +60,18 @@ function context(): ReviewContext {
 }
 
 describe('DFM review state', () => {
+  it('applies approval receipts without replacing geometry or accepting another snapshot', () => {
+    const initial = { ...context(), snapshot_id: 'same' }
+    const group = initial.review_groups.find(row => row.kind === 'ordinary_structure')!
+    const receipt = { project_id: initial.project_id, snapshot_id: 'same', worker_snapshot_id: 'worker', revision: 4,
+      review_update: { confirmed_review_group_ids: [group.review_group_id], pending_count: 1 } }
+    const next = applyConfirmationReceipt(initial, receipt)!
+    expect(next.review_groups.find(row => row.review_group_id === group.review_group_id)?.status).toBe('confirmed')
+    expect(next.features[0].properties).toBe(initial.features[0].properties)
+    expect(next.annotations).toBe(initial.annotations)
+    expect(applyConfirmationReceipt(initial, { ...receipt, snapshot_id: 'different' })).toBeNull()
+  })
+
   it('uses the backend execution budget for edits instead of the generic API timeout', () => {
     expect(reviewEditTimeout({ edit_timeout_ms: 235_000 })).toBe(235_000)
 
