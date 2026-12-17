@@ -679,6 +679,7 @@ class JobManager:
 
             candidates = generate_fact_candidate(project_dir, original, input_artifact,
                                                   deadline=deadline, cancellation=token,
+                                                  geometry_executable=self.config.geometry_executable,
                                                   ai_enabled=ai_enabled,
                                                   on_progress=on_fact_progress)
             candidates = self._validate_fact_candidates(project_dir, run_id, input_artifact, candidates)

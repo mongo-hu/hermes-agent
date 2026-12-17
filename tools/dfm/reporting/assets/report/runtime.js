@@ -623,12 +623,21 @@
     if(c.continues_on_next_page){const next=link('本检查续见后页','check-next',catNumber+':'+index);next.className='f11 check-continuation';block.append(next);}return block;
   }
 
+  function pairedCoverageCounts(items){
+    const [unsupported,absent]=items;
+    return items.length===2 && unsupported.state==='unsupported' && absent.state==='absent' &&
+      unsupported.evaluation_count===0 && !unsupported.check_range && arr(unsupported.gap_group_numbers).length===1;
+  }
   function otherChecks(items,compact=false){
     if(compact){
       const x=E('div','other-checks-compact f11 i2');x.dataset.compactOther='true';
-      x.append(E('b','','本类其他检查：'));
+      // Keep the model and judgment column at their original width when
+      // splitting one absence count into two distinct coverage states.
+      const split=items.length>=4 && items.some(i=>i.state==='unsupported') && items.some(i=>i.state==='absent');
+      if(!split)x.append(E('b','','本类其他检查：'));
       const names={incomplete:'有未完成',indeterminate:'无法判定',pass:'已通过',unsupported:'平台暂不支持',not_applicable:'本次不适用',absent:'无对应结构'};
-      items.forEach((item,i)=>{if(i)x.append(document.createTextNode('、'));x.append(document.createTextNode((names[item.state||item.status]||labelState(item.state||item.status))+' '+(item.count??arr(item.checks).length)+' 项'));});
+      const space=split?'':' ';
+      items.forEach((item,i)=>{if(i)x.append(document.createTextNode('、'));x.append(document.createTextNode((names[item.state||item.status]||labelState(item.state||item.status))+space+(item.count??arr(item.checks).length)+space+'项'));});
       const refs=[...new Set(items.flatMap(item=>[...arr(item.gap_group_numbers),...arr(item.checks).flatMap(check=>arr(check.gap_group_numbers))]))];
       if(refs.length||items.some(i=>['incomplete','indeterminate','unsupported','not_applicable'].includes(i.state||i.status))){
         const ref=link('见第 000–000 页','gap-summary','first');ref.dataset.gapGroups=refs.join(' ');
@@ -637,6 +646,18 @@
       return x;
     }
     const x=E('div','oc');x.append(E('div','och','本类其他检查'));
+    if(pairedCoverageCounts(items)){
+      const [unavailable,absent]=items;
+      // Names stay in the linked coverage chapter. Both counts fit in the
+      // original one-row summary without moving the category interpretation.
+      x.classList.add('named-other-checks');
+      const ref=link('见第 000–000 页','gap-summary','first');
+      ref.dataset.gapGroups=arr(unavailable.gap_group_numbers).join(' ');
+      append(x,E('span','other-check-name i3','无对应结构'),
+        E('span','other-check-status i3',absent.count+' 项　平台暂不支持 '+unavailable.count+' 项'),
+        append(E('span','other-check-refs f11'),ref));
+      return x;
+    }
     for(const item of items){
       const state=item.state||item.status,cl={incomplete:'i',indeterminate:'i',pass:'ok',unsupported:'u',not_applicable:'na'}[state]||'i';
       if(Array.isArray(item.checks)){
@@ -1614,6 +1635,10 @@
         last.other=other;last.compact_other=true;
         if(measureCol(last.blocks,other,true)>BODY)last.other_column=1;
       }
+    }else if(pairedCoverageCounts(other)){
+      // The counts share one row. Measuring either in isolation would
+      // expand it into a full list and could add an empty continuation.
+      last.other=other;
     }else for (const item of other) {
       if (item.state !== 'absent' && arr(item.checks).length > 1 && measureCol([], [item]) > BODY) {
         let chunk = [], start = 0;
@@ -1696,7 +1721,7 @@
       unsupportedGroups=groups.filter(r=>r.status==='unsupported'),
       // A merged row's category union does not assign every check to every
       // category. Keep each fixed check/category pair when laying out coverage.
-      // These are presentation rows only; totals still use the original groups.
+      // Multiple gap rows can belong to one check. Use the overview's check total.
       unsupported=unsupportedGroups.flatMap(group=>{
         if(!arr(group.check_entries).length)return[group];
         const {check_names,check_entries,...shared}=group;
@@ -1704,7 +1729,8 @@
       }),
       na=Array.isArray(D.not_applicable_results)?D.not_applicable_results:groups.filter(r=>r.status==='not_applicable'),
       count=rows=>rows.reduce((n,r)=>n+(r.entry_count??1),0),
-      totals={pending_count:count(pending),unsupported_count:count(unsupportedGroups),na_count:D.counts?.evaluations?.not_applicable??count(na)},
+      unsupportedCount=D.counts?.checks?.status_counts?.unsupported??count(unsupportedGroups),
+      totals={pending_count:count(pending),unsupported_count:unsupportedCount,na_count:D.counts?.evaluations?.not_applicable??count(na)},
       first={kind:'gaps',rows:[],unsupported,na,...totals},result=[],coveragePages=[];
     let current=first;
     const blank=()=>({kind:'gaps',continued:true,rows:[],unsupported:[],na:[],...totals}),

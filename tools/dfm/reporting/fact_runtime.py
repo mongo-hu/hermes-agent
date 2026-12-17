@@ -51,6 +51,36 @@ def input_identity(artifact: ArtifactRecord) -> str:
     return "report-input:" + artifact.sha256
 
 
+def read_worker_support(configured: str, versions=()) -> tuple[set[str], set[str]] | None:
+    """Read the paired public declaration without starting another geometry session."""
+    from ..analyzers.occt import discover_geometry_executable
+    from ..runtime.process import geometry_capability_identity
+
+    executable = discover_geometry_executable(configured)
+    if not executable:
+        return None
+    folder = Path(executable).parent
+    root = folder.parent if folder.name.lower() == "bin" else folder
+    path = root / "share/dfm-geometry/schemas/geometry_capability_v1.json"
+    try:
+        declaration = json.loads(path.read_text(encoding="utf-8"))
+        if not isinstance(declaration, dict) or declaration.get("contract_version") != "dfm.geometry/v2":
+            return None
+        identity = geometry_capability_identity(declaration)
+        if any(version != identity for version in versions):
+            return None
+        kinds, items = declaration["feature_kinds"], declaration["geometrics"]
+        if not isinstance(kinds, list) or not isinstance(items, list):
+            return None
+        measurements = {item["geometric_id"] for item in items if item["support_status"] == "supported"}
+        if all(isinstance(value, str) and value for value in [*kinds, *measurements]):
+            return set(kinds), measurements
+    except (DFMError, KeyError, OSError, TypeError, ValueError):
+        # No matching declaration is not evidence that the part has no structure.
+        return None
+    return None
+
+
 def build_in_process(request: dict) -> dict:
     """Private worker entry; the parent supplies stdin only after Job assignment."""
     from .fact_document import project_fact_document
@@ -109,7 +139,11 @@ def build_in_process(request: dict) -> dict:
         rendered = render_fact_document(document, output_dir, include_black_pdf=include_black_pdf)
     else:
         report_progress("report_projecting", 91)
-        projection = project_fact_document(payload)
+        from ..contracts import PlanRecord
+        plan = PlanRecord.from_dict(payload["plan_snapshot"])
+        versions = {item.capability_version for item in plan.active_plan_fragments()}
+        support = read_worker_support(request.get("geometry_executable", ""), versions)
+        projection = project_fact_document(payload, worker_support=support)
         document, evidence_files = populate_fact_evidence(
             project_dir, payload, projection, output_dir, include_viewer=True,
             progress_callback=report_progress,
@@ -134,7 +168,7 @@ def build_in_process(request: dict) -> dict:
 
 
 def generate_fact_candidate(project_dir: Path, run: RunRecord, input_artifact: ArtifactRecord,
-                            *, deadline: float, cancellation, ai_enabled: bool = False,
+                            *, deadline: float, cancellation, ai_enabled: bool = False, geometry_executable: str = "",
                             interpretation: dict | None = None,
                             base_document: ArtifactRecord | None = None,
                             fallback_status: str | None = None,
@@ -148,6 +182,9 @@ def generate_fact_candidate(project_dir: Path, run: RunRecord, input_artifact: A
     output_dir = project_dir / "runs" / run.run_id / "artifacts" / "report_candidates" / uuid4().hex
     request = {"project_dir": str(project_dir.resolve()), "output_dir": str(output_dir.resolve()),
                "input": input_artifact.to_dict(), "python_path": sys.path, "ai_enabled": ai_enabled}
+    # Private renderer process option only. Do not persist it in the report input or run.
+    if geometry_executable:
+        request["geometry_executable"] = geometry_executable
     if interpretation is not None:
         if base_document is None:
             raise DFMError("report_candidate_invalid", "AI解读缺少已登记的事实文档。")

@@ -13,6 +13,7 @@ from tools.dfm.contracts import GeometricResultRecord, PlanRecord
 from tools.dfm.evaluation.engine import EvaluationEngine
 from tools.dfm.errors import DFMError
 from tools.dfm.reporting.fact_document import project_fact_document
+from tools.dfm.reporting.fact_runtime import read_worker_support
 from tools.dfm.reporting.report_input import materialize_report_input, read_report_input
 
 
@@ -159,7 +160,7 @@ def test_absence_requires_fixed_structure_scope_and_is_not_incomplete_or_a_gap(f
     catalog["checks"][1]["feature_type_ids"] = ["feature.rib"]
     fact_input["coverage_gaps"] = []
     fact_input["plan_snapshot"]["coverage_gaps"] = []
-    doc = project_fact_document(_seal(fact_input)).document
+    doc = project_fact_document(_seal(fact_input), worker_support=({"rib"}, set())).document
     checks = doc["counts"]["checks"]
     assert checks["status_counts"] == {"fail":1,"incomplete":0,"pass":0,"unsupported":0,"absent":1}
     assert sum(checks["status_counts"].values()) == checks["configured"]
@@ -172,6 +173,65 @@ def test_absence_requires_fixed_structure_scope_and_is_not_incomplete_or_a_gap(f
     catalog["checks"][1]["feature_type_ids"] = []
     unknown = project_fact_document(_seal(fact_input)).document
     assert unknown["counts"]["checks"]["status_counts"]["incomplete"] == 1
+
+
+@pytest.mark.parametrize("missing", ["feature", "criterion", "gate", "condition", "optional", "manifest"])
+def test_missing_worker_support_precedes_structure_absence_only_for_required_inputs(
+        fact_input, tmp_path, monkeypatch, missing):
+    # Use the companion declaration, with no callable geometry program.
+    worker = tmp_path / "bin/dfm-geometry.exe"
+    worker.parent.mkdir()
+    worker.touch()
+    monkeypatch.setenv("DFM_GEOMETRY_EXE", str(tmp_path / "other.exe"))
+    declaration = tmp_path / "share/dfm-geometry/schemas/geometry_capability_v1.json"
+    declaration.parent.mkdir(parents=True)
+    if missing != "manifest":
+        declaration.write_text(json.dumps({
+            "contract_version": "dfm.geometry/v2", "dependency_fingerprint": "a" * 64,
+            "schema_bundle_version": "2.13.0", "engine_version": "paired",
+            "feature_kinds": ["rib"] if missing == "feature" else ["irregular_hole"],
+            "geometrics": [{"geometric_id": "G_DEPTH", "support_status": "supported"}],
+        }), encoding="utf-8")
+    plan = fact_input["plan_snapshot"]
+    catalog = plan["report_metadata"]["report_catalog"]
+    fact_input["coverage_gaps"] = plan["coverage_gaps"] = []
+    catalog["feature_types"].append({"feature_type_id": "slot", "feature_kind": "slot", "name": "槽"})
+    catalog["checks"][1].update(feature_type_ids=["slot"], rule_version_ids=["rule.slot"],
+                                risk_category_ids=["RISK_THK", "RISK_EMPTY"])
+    terms = catalog["display_terms"]
+    for name in ("depth", "extra"):
+        identifier = "G_" + name.upper()
+        terms["concepts"].append(dict(concept_id=identifier, name=name, kind="geometric", runtime_key="", unit="mm"))
+        terms["operands"].append(dict(check_id="check.other", alias=name, concept_id=identifier))
+    rule = dict(rule_version_id="rule.slot", check_id="check.other", name="槽深",
+                acceptance_criteria=[[{"expression": {"operand": "depth"}}]])
+    if missing == "criterion":
+        rule["acceptance_criteria"].append([{"expression": {"op": "subtract",
+            "args": [{"operand": "depth"}, {"operand": "extra"}]}}])
+    elif missing == "gate":
+        rule["evaluation_gate"] = {"expression": {"operand": "extra"}}
+    elif missing == "condition":
+        rule["conditions"] = [{"geometric_id": "extra"}]
+    catalog["rules"].append(rule)
+    original = deepcopy(_seal(fact_input))
+    assert read_worker_support(str(worker), ["2.13.0:paired:" + "b" * 64]) is None
+    support = read_worker_support(str(worker), ["2.13.0:paired:" + "a" * 64])
+    result = project_fact_document(fact_input, worker_support=support)
+    assert fact_input == original
+    doc = result.document
+    assert result.issue_sources == {1: "evaluation.1"}
+    assert doc["counts"]["evaluations"] == {"pass": 1, "fail": 1, "indeterminate": 1, "not_applicable": 1, "total": 4}
+    expected = {"optional": "absent", "manifest": "incomplete"}.get(missing, "unsupported")
+    assert doc["counts"]["checks"]["status_counts"][expected] == 1
+    for category in doc["categories"][:2]:
+        assert any(group["state"] == expected and "其他检查" in group["check_names"]
+                   for group in category["other_checks"])
+    entries = [g for g in doc["gap_groups"] if g["status"] == "unsupported"]
+    if expected == "unsupported":
+        assert len(entries) == 1
+        assert entries[0]["check_entries"] == [{"check_name": "其他检查", "category_numbers": [1, 2]}]
+    else:
+        assert not entries
 
 
 @pytest.mark.parametrize("nested", [False, True])
@@ -438,6 +498,17 @@ def test_unsupported_rows_match_coverage_without_changing_evaluation_totals(fact
     assert unsupported[0]["check_name"] == "其他检查"
     assert doc["counts"]["evaluations"]["total"] == 4
     assert sum(gap["status"] == "not_applicable" for gap in doc["gaps"]) == 1
+
+
+def test_multiple_unsupported_features_count_as_one_check_without_losing_gaps(fact_input):
+    gaps = [{"check_id": "check.other", "reason": "unsupported_geometric",
+             "feature_refs": [feature]} for feature in ("feature.0", "feature.1")]
+    fact_input["coverage_gaps"] = gaps
+    fact_input["plan_snapshot"]["coverage_gaps"] = deepcopy(gaps)
+    doc = project_fact_document(_seal(fact_input)).document
+    assert sum(gap["status"] == "unsupported" for gap in doc["gaps"]) == 2
+    checks = doc["counts"]["checks"]
+    assert checks["status_counts"]["unsupported"] == checks["unsupported"] == 1
 
 
 def test_real_engine_gate_false_unknown_and_true_keep_v14_gate_and_or_shapes(fact_input):
