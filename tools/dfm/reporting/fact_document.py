@@ -16,7 +16,7 @@ import math
 import re
 from typing import Any
 
-from ..contracts import PlanRecord
+from ..contracts import PlanRecord, _acceptance_criteria_groups, _expression_operand_aliases
 from ..errors import DFMError
 from ..ontology.catalog_contract import catalog_feature_kind
 from ..report_catalog import REPORT_FORMAT_VERSION, require_report_support
@@ -689,7 +689,34 @@ def _group_gaps(gaps):
     return list(grouped.values())
 
 
-def project_fact_document(payload: dict[str, Any]) -> FactProjection:
+def _required_measurements(catalog):
+    # A published operand need not be used. Resolve only references in the
+    # sealed rules, including gates and conditions, in the owning check.
+    aliases = {(item["check_id"], item["alias"]): item["concept_id"]
+               for item in catalog.get("display_terms", {}).get("operands", [])}
+    required, unresolved = defaultdict(set), set()
+    for rule in catalog["rules"]:
+        key = rule["check_id"]
+        version = rule["rule_version_id"]
+        refs = {condition["geometric_id"] for condition in rule.get("conditions") or []
+                if "geometric_id" in condition}
+        if rule.get("acceptance_criteria"):
+            for group in _acceptance_criteria_groups(rule["acceptance_criteria"], binding_id=version):
+                for criterion in group:
+                    refs.update(_expression_operand_aliases(criterion["expression"], binding_id=version))
+        if rule.get("evaluation_gate"):
+            refs.update(_expression_operand_aliases(rule["evaluation_gate"]["expression"], binding_id=version))
+        for alias in refs:
+            geometric_id = aliases.get((key, alias), alias)
+            if (key, alias) in aliases or geometric_id.startswith("G_"):
+                required[key].add(geometric_id)
+            else:
+                unresolved.add(key)
+    return required, unresolved
+
+
+def project_fact_document(payload: dict[str, Any], *,
+                          worker_support: tuple[set[str], set[str]] | None = None) -> FactProjection:
     """Project a previously source-verified report input into display-only data."""
     try:
         if (not isinstance(payload, dict) or payload.get("schema_version") != REPORT_FORMAT_VERSION
@@ -922,14 +949,19 @@ def project_fact_document(payload: dict[str, Any]) -> FactProjection:
         known_kinds = {catalog_feature_kind({"feature_kind": item["kind"]}) for item in features.values()}
         feature_definitions = {item["feature_type_id"]: item for item in catalog["feature_types"]}
         explicit_gaps = {gap.get("check_id") for gap in plan.coverage_gaps}
-        absent = set()
+        required, unresolved = _required_measurements(catalog)
+        absent, unavailable = set(), []
         for check_id, check in checks.items():
             kinds = {catalog_feature_kind({"feature_kind": feature_definitions[key].get("feature_kind", "")})
                      for key in check.get("feature_type_ids", []) if key in feature_definitions}
-            # No result alone never proves absence. It must be established by
-            # the fixed Discovery structures and the check's published scope.
-            if kinds and "" not in kinds and not (kinds & known_kinds) and check_id not in evaluated | explicit_gaps:
-                absent.add(check_id)
+            # A missing structure is evidence only within the Worker's scope.
+            # Never override actual results or a recorded coverage decision.
+            if worker_support is not None and check_id not in evaluated | explicit_gaps:
+                recognizers, measurements = worker_support
+                if (kinds - {""} - recognizers) or required[check_id] - measurements:
+                    unavailable.append(check_id)
+                elif kinds and "" not in kinds and not (kinds & known_kinds) and check_id not in unresolved:
+                    absent.add(check_id)
             matching = [row for row in rows if row["check_id"] == check_id]
             if (matching and check_id not in explicit_gaps and
                     all(row["evaluation_id"] in absent_evaluations for row in matching)):
@@ -992,6 +1024,17 @@ def project_fact_document(payload: dict[str, Any]) -> FactProjection:
             if row["check_id"] not in absent:
                 gaps.append(result_summary)
                 gap_check_ids.append(row["check_id"])
+        # Append display rows after all recorded gaps. Keep source counts,
+        # evaluation outcomes and applicability references intact.
+        for check_id in unavailable:
+            check = checks[check_id]
+            unsupported.add(check_id)
+            gaps.append({"kind_label": "能力不足", "check_name": check_name(check), "part_name": "—",
+                         "reason": "当前版本暂不支持所需的结构识别或测量。",
+                         "next_step": "请人工检查，或在平台支持后重新分析。",
+                         "category_numbers": [category_number[key] for key in check_categories(check)],
+                         "status": "unsupported"})
+            gap_check_ids.append(check_id)
         gap_groups = _group_gaps(gaps)
         group_by_gap_index = {index: group["number"] for group in gap_groups for index in group["source_gap_indices"]}
         for result, index in zip(not_applicable_results, not_applicable_gap_indices):
@@ -1088,7 +1131,7 @@ def project_fact_document(payload: dict[str, Any]) -> FactProjection:
                 "material":"、".join(material) or "未记录","ruleset_label":clean(metadata["source"].get("rule_set_version") or display["cover_fields"]["ruleset"]),
                 "local_revision":0,"disclosures":disclosures,
                 "cover_layout":{**{key:display[key] for key in ("font_size","line_count","title_margin_top")},"estimated":display.get("preflight", {}).get("estimated",False)},
-                "conclusion":f"发现{len(failures)}个未通过问题。" + ("仍有未完成或覆盖缺口，请结合相关章节复核。" if incomplete else "本次已配置检查均形成判定。")},
+                "conclusion":f"发现{len(failures)}个未通过问题。" + ("仍有未完成或覆盖缺口，请结合相关章节复核。" if incomplete or unsupported else "本次已配置检查均形成判定。")},
             "counts":{"evaluations":_counts(rows),"checks":{"configured":len(checks),"evaluated":len(evaluated),"failed":len(failed),
                 "incomplete":status_counts["incomplete"],"unsupported":status_counts["unsupported"],
                 "absent":len(absent), "status_counts":status_counts,
