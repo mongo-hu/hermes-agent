@@ -204,6 +204,7 @@
         "optional_job_methods": {
           "$ref": "https://hermes.local/dfm/geometry/capabilities-v2.schema.json#/properties/optional_job_methods"
         },
+        "review_approvals": {"type": "boolean"},
         "transport": {
           "const": "stdio-jsonrpc"
         },
@@ -909,6 +910,14 @@
         "model_scan": {
           "type": "boolean",
           "description": "After confirmation, scan whole-model material thickness and confirmed main-direction draft independently of feature recognition."
+        },
+        "review_approvals": {
+          "type": "object", "additionalProperties": false,
+          "description": "Human acceptance of unchanged proposals in this snapshot. Applies only to the calculation view; no geometry revision or new snapshot is created.",
+          "properties": {
+            "forming_scope_ids": {"type": "array", "uniqueItems": true, "items": {"$ref": "#/$defs/id"}},
+            "annotation_ids": {"type": "array", "uniqueItems": true, "items": {"$ref": "#/$defs/id"}}
+          }
         },
         "finalize_phase": {
           "type": "boolean",

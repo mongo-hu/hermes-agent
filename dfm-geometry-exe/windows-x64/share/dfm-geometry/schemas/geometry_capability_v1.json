@@ -65,7 +65,7 @@
     "partial",
     "failed"
   ],
-  "dependency_fingerprint": "bf0e48e8768278d955959314583489f0a11d563c5b97e99caca9569df1e6db2c",
+  "dependency_fingerprint": "b4594f43d086848ca7e18a93cd085a037a61fe0b37f383f0318a5ed29ca7fcd7",
   "engine_version": "occt-dfm-geometry-3.4.2",
   "feature_kinds": [
     "blend",
@@ -868,6 +868,58 @@
         "none"
       ],
       "evidence_kinds": [
+        "geometry_refs"
+      ],
+      "feature_kind": "pad",
+      "geometric_id": "G_PAD_STEP_HEIGHT",
+      "requires_complete_inventory": [],
+      "requires_relationships": [],
+      "result_schema": {
+        "type": "number"
+      },
+      "scope_modes": [
+        "feature"
+      ],
+      "support_status": "supported",
+      "verification_status": "experimental"
+    },
+    {
+      "canonical_unit": "ratio",
+      "context_schema": {
+        "additionalProperties": false,
+        "type": "object"
+      },
+      "dimension": "ratio",
+      "direction_modes": [
+        "none"
+      ],
+      "evidence_kinds": [
+        "geometry_refs"
+      ],
+      "feature_kind": "pad",
+      "geometric_id": "G_PAD_THICKNESS_RATIO",
+      "requires_complete_inventory": [],
+      "requires_relationships": [],
+      "result_schema": {
+        "type": "number"
+      },
+      "scope_modes": [
+        "feature"
+      ],
+      "support_status": "supported",
+      "verification_status": "experimental"
+    },
+    {
+      "canonical_unit": "mm",
+      "context_schema": {
+        "additionalProperties": false,
+        "type": "object"
+      },
+      "dimension": "length",
+      "direction_modes": [
+        "none"
+      ],
+      "evidence_kinds": [
         "geometry_refs",
         "field_refs"
       ],
@@ -1572,6 +1624,110 @@
       "requires_relationships": [],
       "result_schema": {
         "minimum": 0.0,
+        "type": "number"
+      },
+      "scope_modes": [
+        "feature"
+      ],
+      "support_status": "supported",
+      "verification_status": "experimental"
+    },
+    {
+      "canonical_unit": "ratio",
+      "context_schema": {
+        "additionalProperties": false,
+        "type": "object"
+      },
+      "dimension": "ratio",
+      "direction_modes": [
+        "none"
+      ],
+      "evidence_kinds": [
+        "geometry_refs"
+      ],
+      "feature_kind": "snap_fit",
+      "geometric_id": "G_SNAP_FIT_BEAM_LENGTH_THICKNESS_RATIO",
+      "requires_complete_inventory": [],
+      "requires_relationships": [],
+      "result_schema": {
+        "type": "number"
+      },
+      "scope_modes": [
+        "feature"
+      ],
+      "support_status": "supported",
+      "verification_status": "experimental"
+    },
+    {
+      "canonical_unit": "degree",
+      "context_schema": {
+        "additionalProperties": false,
+        "type": "object"
+      },
+      "dimension": "angle",
+      "direction_modes": [
+        "none"
+      ],
+      "evidence_kinds": [
+        "geometry_refs"
+      ],
+      "feature_kind": "snap_fit",
+      "geometric_id": "G_SNAP_FIT_LEAD_IN_ANGLE",
+      "requires_complete_inventory": [],
+      "requires_relationships": [],
+      "result_schema": {
+        "type": "number"
+      },
+      "scope_modes": [
+        "feature"
+      ],
+      "support_status": "supported",
+      "verification_status": "experimental"
+    },
+    {
+      "canonical_unit": "degree",
+      "context_schema": {
+        "additionalProperties": false,
+        "type": "object"
+      },
+      "dimension": "angle",
+      "direction_modes": [
+        "none"
+      ],
+      "evidence_kinds": [
+        "geometry_refs"
+      ],
+      "feature_kind": "snap_fit",
+      "geometric_id": "G_SNAP_FIT_RETENTION_ANGLE",
+      "requires_complete_inventory": [],
+      "requires_relationships": [],
+      "result_schema": {
+        "type": "number"
+      },
+      "scope_modes": [
+        "feature"
+      ],
+      "support_status": "supported",
+      "verification_status": "experimental"
+    },
+    {
+      "canonical_unit": "mm",
+      "context_schema": {
+        "additionalProperties": false,
+        "type": "object"
+      },
+      "dimension": "length",
+      "direction_modes": [
+        "none"
+      ],
+      "evidence_kinds": [
+        "geometry_refs"
+      ],
+      "feature_kind": "snap_fit",
+      "geometric_id": "G_SNAP_FIT_UNDERCUT",
+      "requires_complete_inventory": [],
+      "requires_relationships": [],
+      "result_schema": {
         "type": "number"
       },
       "scope_modes": [
@@ -2410,6 +2566,7 @@
     "annotations.revise",
     "snapshots.merge"
   ],
+  "review_approvals": true,
   "schema_bundle_version": "2.13.0",
   "transport": "stdio-jsonrpc"
 }

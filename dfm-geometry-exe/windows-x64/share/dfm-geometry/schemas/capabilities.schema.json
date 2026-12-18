@@ -23,6 +23,7 @@
     "limits"
   ],
   "properties": {
+    "review_approvals": {"type": "boolean"},
     "contract_version": {
       "const": "dfm.geometry/v2"
     },
