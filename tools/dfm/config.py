@@ -64,6 +64,7 @@ class DFMConfig:
     geometry_timeout_seconds: int = 900
     geometry_request_timeout_seconds: int = 120
     geometry_job_timeout_seconds: int = 3600
+    geometry_measurement_timeout_seconds: int | None = None
     geometry_batch_max_requests: int = 64
     geometry_session_lease_seconds: int = 900
     geometry_session_idle_timeout_seconds: int = 1800
@@ -121,6 +122,7 @@ def load_dfm_config(config: Mapping[str, Any] | None = None) -> DFMConfig:
     geometry_executable = _nested(
         config, "dfm", "geometry", "executable", default=defaults.geometry_executable
     )
+    measurement_timeout = _nested(config, "dfm", "geometry", "measurement_timeout_seconds", default=None)
     drawing_enabled = _nested(
         config, "dfm", "drawing", "enabled", default=defaults.drawing_enabled
     )
@@ -318,6 +320,10 @@ def load_dfm_config(config: Mapping[str, Any] | None = None) -> DFMConfig:
                     default=_nested(config, "dfm", "geometry", "timeout_seconds",
                                     default=defaults.geometry_job_timeout_seconds)),
             "dfm.geometry.job_timeout_seconds",
+        ),
+        geometry_measurement_timeout_seconds=(
+            None if measurement_timeout is None else
+            _positive_int(measurement_timeout, "dfm.geometry.measurement_timeout_seconds")
         ),
         geometry_batch_max_requests=_positive_int(
             _nested(config, "dfm", "geometry", "batch_max_requests",

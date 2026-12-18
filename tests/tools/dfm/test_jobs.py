@@ -899,6 +899,100 @@ def test_timeout_does_not_invent_budget_or_expose_foreign_log(job_env, limit):
     )
 
 
+@pytest.mark.parametrize("value", [0, -1, True, 0.5, "900"])
+def test_measurement_limit_requires_positive_seconds(value):
+    from tools.dfm.config import load_dfm_config
+
+    with pytest.raises(DFMError) as error:
+        load_dfm_config({"dfm": {"geometry": {"measurement_timeout_seconds": value}}})
+    assert error.value.details["path"] == "dfm.geometry.measurement_timeout_seconds"
+
+
+@pytest.mark.parametrize("geometry", [{}, {"measurement_timeout_seconds": None}, {"measurement_timeout_seconds": 10}])
+def test_measurement_budget_is_shared_by_batches_and_released_after_timeout(job_env, monkeypatch, geometry):
+    from threading import Lock, RLock
+    from types import SimpleNamespace
+    from tools.dfm.analyzers.occt import OcctAnalyzer
+    from tools.dfm.config import load_dfm_config
+    from tools.dfm.runtime.process import GeometrySession, GeometrySessionPool, ProjectGeometrySession
+
+    workspace, project, registry, analyzer, managers = job_env
+    config = load_dfm_config({"dfm": {"geometry": geometry, "runtime": {"timeout_seconds": 1}}})
+    manager = JobManager(workspace, registry, config)
+    managers.append(manager)
+    clock = SimpleNamespace(now=0)
+    clock.monotonic = lambda: clock.now
+    clock.sleep = lambda seconds: setattr(clock, "now", clock.now + seconds)
+    monkeypatch.setattr("tools.dfm.runtime.process.time", clock)
+    monkeypatch.setattr("tools.dfm.analyzers.occt.time", clock)
+    session = object.__new__(GeometrySession)
+    session.capability, session.request_timeout_seconds = {}, 120
+    session._job_event_lock, session._job_events = Lock(), {}
+    pool = object.__new__(GeometrySessionPool)
+    pool._lock, pool.job_timeout_seconds, pool.poll_interval_seconds = RLock(), 1, 0.25
+    owned = ProjectGeometrySession(project, session)
+    pool.acquire = lambda project_id: owned
+    occt = OcctAnalyzer(None, session_pool=pool)
+    submitted, cancelled, waits = [], [], []
+
+    def call(method, params, **options):
+        if method == "geometrics.compute":
+            submitted.append(clock.now)
+            return {"job_id": str(len(submitted))}
+        if method == "jobs.cancel":
+            cancelled.append((params["job_id"], clock.now))
+            return {}
+        assert method == "jobs.status"
+        if params["job_id"] == "2":
+            waits.append(options.get("timeout_seconds"))
+            if len(waits) == 1:
+                return {"status": "running", "progress": {"stage": "hole_core.width_sections"}}
+            if waits[-1] is not None:
+                clock.now += waits[-1]
+                raise DFMError("geometry_request_timeout", "Slow status reply")
+            clock.now += 7200
+        clock.now += 6
+        return {"status": "completed", "result": {}}
+
+    session.call = call
+
+    def measure(context, cancellation):
+        occt._compute_batch(context, cancellation, "snapshot", [], include_scan=False)
+        if len(submitted) == 1:
+            folder = context.project_dir / "runs" / context.run_id / "artifacts"
+            folder.mkdir(parents=True, exist_ok=True)
+            partial = folder / "geometric_batch_0123456789abcdef.incremental.json"
+            partial.write_bytes(b"{}")
+            context.event_sink(WorkerEvent(1, "artifact", kind="geometric_batch", path=partial.name))
+            clock.now += 1800  # time outside measurement must not consume the budget
+            occt._compute_batch(context, cancellation, "snapshot", [], include_scan=False)
+        return []
+
+    analyzer.run = measure
+    run = manager.start(project, "test")
+    if geometry.get("measurement_timeout_seconds") is None:
+        _wait_status(manager, project, run.run_id, RunStatus.SUCCEEDED)
+        assert not cancelled and waits == [None, None]
+        return
+    failed = _wait_status(manager, project, run.run_id, RunStatus.FAILED)
+    assert cancelled == [("2", 1810)] and waits == [4, 3.75]
+    assert failed.error["code"] == "geometry_operation_timeout"
+    assert "几何测量等待超时（时限 10 秒）" in failed.error["message"]
+    assert "最后进度：孔槽宽度截面测量" in failed.error["message"]
+    assert not failed.artifacts and not failed.completed_fragment_refs
+    with manager._lock:
+        finishing = manager._futures.get(run.run_id)
+    if finishing is not None:
+        finishing.result(timeout=2)
+    assert not list((workspace.project_dir(project) / "runs" / run.run_id / "artifacts").glob("*.json"))
+    assert not owned.active_job_ids and not owned.metric_job_ids
+    assert not session._job_events
+    next_project = workspace.create_project("Next part").project_id
+    following = manager.start(next_project, "test")
+    _wait_status(manager, next_project, following.run_id, RunStatus.SUCCEEDED)
+    assert len(submitted) == 3 and len(cancelled) == 1
+
+
 def test_incomplete_inventory_parks_for_attention_and_can_resume(job_env):
     manager, project_id, analyzer, plan = _waiting_fragment_setup(job_env)
     pending = replace(plan.plan_fragments[1], blocking_reasons=[{

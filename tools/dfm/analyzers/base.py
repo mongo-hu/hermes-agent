@@ -26,8 +26,11 @@ class AnalyzerContext:
 
 
 class CancellationToken:
-    def __init__(self) -> None:
+    def __init__(self, *, measurement_timeout_seconds: int | None = None) -> None:
         self._event = threading.Event()
+        # A run keeps its token across batches and human review pauses.
+        self.measurement_timeout_seconds = measurement_timeout_seconds
+        self.measurement_elapsed_seconds = 0.0
 
     def cancel(self) -> None:
         self._event.set()
