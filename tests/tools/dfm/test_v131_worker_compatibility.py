@@ -163,22 +163,38 @@ def test_context_survives_discovery_binding_and_worker_request_partition():
     assert requests == {(RADIUS, ()), (RADIUS, tuple(HOLE_CONTEXT.items())), (REFERENCE, ())}
 
 
-@pytest.mark.parametrize("version", ["2.11.0", "2.13.0"])
-def test_stdio_handshake_accepts_legacy_and_candidate_bundles(tmp_path, version):
+@pytest.mark.parametrize(("version", "backend", "failure"), [
+    ("2.14.0", "occt", None),
+    ("2.11.0", "analysis_situs+occt", "geometry_schema_bundle_invalid"),
+    ("2.13.0", "analysis_situs+occt", "geometry_schema_bundle_invalid"),
+    ("2.13.0", "occt", "geometry_schema_bundle_invalid"),
+    ("2.14.0", "analysis_situs+occt", "geometry_backend_invalid"),
+    ("2.14.0", "unknown", "geometry_backend_invalid"),
+    ("9.0.0", "occt", "geometry_schema_bundle_invalid"),
+])
+def test_stdio_handshake_requires_native_occt_bundle(tmp_path, version, backend, failure):
     # Exercise the real process/JSON-RPC boundary with the hermetic Worker fixture.
     source = Path(__file__).parent / "fixtures" / "worker_fixture.py"
     fixture = tmp_path / "worker.py"
-    fixture.write_text(source.read_text(encoding="utf-8").replace(
-        '"schema_bundle_version": "2.11.0"', f'"schema_bundle_version": "{version}"'), encoding="utf-8")
+    script = source.read_text(encoding="utf-8").replace(
+        '"schema_bundle_version": "2.14.0"', f'"schema_bundle_version": "{version}"'
+    ).replace('"backend": "occt"', f'"backend": "{backend}"')
+    fixture.write_text(script, encoding="utf-8")
     wrapper = tmp_path / ("worker.cmd" if os.name == "nt" else "worker")
     wrapper.write_text(
         f'@echo off\n"{sys.executable}" "{fixture}" session_v2 %*\n' if os.name == "nt"
         else f'#!/bin/sh\nexec "{sys.executable}" "{fixture}" session_v2 "$@"\n', encoding="utf-8")
     if os.name != "nt":
         wrapper.chmod(0o755)
+    if failure:
+        with pytest.raises(DFMError) as error:
+            GeometrySession(str(wrapper), request_timeout_seconds=10)
+        assert error.value.code == failure
+        return
     session = GeometrySession(str(wrapper), request_timeout_seconds=10)
     try:
         assert session.capability["schema_bundle_version"] == version
+        assert session.capability["backend"] == backend
         assert session.call("capabilities.get", {})["contract_version"] == "dfm.geometry/v2"
     finally:
         session.close()

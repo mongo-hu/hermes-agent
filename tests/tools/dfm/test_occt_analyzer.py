@@ -38,10 +38,8 @@ CAPABILITIES = {
     "schema_bundle_version": SESSION_SCHEMA_BUNDLE_VERSION,
     "engine_version": "occt-dfm-geometry-test",
     "dependency_fingerprint": "a" * 64,
-    "backend": "occt-analysis-situs",
-    "occt_version": "7.9.0",
-    "analysis_situs_version": "test",
-    "analysis_situs_commit": "test",
+    "backend": "occt",
+    "occt_version": "7.9.3",
     "feature_kinds": ["main_wall"],
     "geometrics": [
         {
@@ -93,7 +91,22 @@ def test_capability_probe_accepts_only_the_persistent_v2_contract(tmp_path):
     assert capability.status is CapabilityStatus.AVAILABLE
     assert capability.details["contract_version"] == SESSION_CONTRACT
     assert capability.details["geometric_ids"] == ["G_WALL_THK_MIN"]
-    assert capability.details["backend"] == "occt-analysis-situs"
+    assert capability.details["backend"] == "occt"
+    assert capability.details["occt_version"] == CAPABILITIES["occt_version"]
+    assert "analysis_situs_version" not in capability.details
+    assert "analysis_situs_commit" not in capability.details
+
+
+@pytest.mark.parametrize(("overrides", "failure"), [
+    ({"schema_bundle_version": "2.13.0"}, "geometry_schema_bundle_invalid"),
+    ({"backend": "analysis_situs+occt"}, "geometry_backend_invalid"),
+    ({"occt_version": ""}, "geometry_capability_missing"),
+])
+def test_capability_probe_rejects_incompatible_geometry_engines(tmp_path, overrides, failure):
+    analyzer = OcctAnalyzer("worker", capability_probe=lambda _: {**CAPABILITIES, **overrides})
+    capability = analyzer.capability(AnalyzerContext("dfm-1", tmp_path, "step", []))
+    assert capability.status is CapabilityStatus.UNHEALTHY
+    assert capability.error_code == failure
 
 
 def test_capability_probe_rejects_the_removed_short_lived_contract(tmp_path):

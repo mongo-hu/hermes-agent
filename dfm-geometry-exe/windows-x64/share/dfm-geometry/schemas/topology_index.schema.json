@@ -1,0 +1,30 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://hermes.local/dfm/topology-index-v1.schema.json",
+  "title": "Persistent topology inventory without display references",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema_version", "input_sha256", "topology_snapshot", "entities"],
+  "properties": {
+    "schema_version": {"const": 1},
+    "input_sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
+    "topology_snapshot": {"$ref": "https://hermes.local/dfm/topology-map.schema.json#/$defs/topologySnapshot"},
+    "entities": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["entity_id", "index", "kind"],
+        "properties": {
+          "entity_id": {"type": "string", "minLength": 1},
+          "index": {"type": "integer", "minimum": 1},
+          "kind": {"enum": ["face", "edge"]},
+          "adjacent_face_indices": {"type": "array", "uniqueItems": true, "items": {"type": "integer", "minimum": 1}}
+        },
+        "if": {"properties": {"kind": {"const": "edge"}}},
+        "then": {"required": ["adjacent_face_indices"]},
+        "else": {"not": {"required": ["adjacent_face_indices"]}}
+      }
+    }
+  }
+}

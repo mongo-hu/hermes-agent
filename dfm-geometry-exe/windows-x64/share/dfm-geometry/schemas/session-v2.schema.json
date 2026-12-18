@@ -1,7 +1,7 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://hermes.local/dfm/geometry/session-v2.schema.json",
-  "title": "OCCT geometry session bundle 2.13.0",
+  "title": "OCCT geometry session bundle 2.14.0",
   "$ref": "#/$defs/capabilities",
   "$defs": {
     "vector": {"type": "array", "minItems": 3, "maxItems": 3, "items": {"type": "number"}},
@@ -173,6 +173,7 @@
         "engine_version",
         "dependency_fingerprint",
         "backend",
+        "occt_version",
         "transport",
         "methods",
         "feature_kinds",
@@ -184,7 +185,7 @@
           "const": "dfm.geometry/v2"
         },
         "schema_bundle_version": {
-          "const": "2.13.0"
+          "const": "2.14.0"
         },
         "engine_version": {
           "$ref": "#/$defs/id"
@@ -193,7 +194,10 @@
           "$ref": "#/$defs/hash"
         },
         "backend": {
-          "const": "analysis_situs+occt"
+          "const": "occt"
+        },
+        "recognition_timeline": {
+          "$ref": "https://hermes.local/dfm/geometry/capabilities-v2.schema.json#/properties/recognition_timeline"
         },
         "optional_job_methods": {
           "$ref": "https://hermes.local/dfm/geometry/capabilities-v2.schema.json#/properties/optional_job_methods"
@@ -281,13 +285,8 @@
           "type": "object"
         },
         "occt_version": {
-          "type": "string"
-        },
-        "analysis_situs_version": {
-          "type": "string"
-        },
-        "analysis_situs_commit": {
-          "type": "string"
+          "type": "string",
+          "minLength": 1
         },
         "geometrics": {
           "type": "array",
@@ -577,6 +576,7 @@
     "snapshot": {
       "type": "object",
       "additionalProperties": false,
+      "not": { "required": ["lifetime", "lease"] },
       "required": [
         "contract_version",
         "snapshot_id",
@@ -624,6 +624,9 @@
         "model_identity": {
           "type": "object"
         },
+        "lifetime": {
+          "const": "session"
+        },
         "lease": {
           "type": "object"
         },
@@ -633,6 +636,10 @@
         "diagnostics": {
           "type": "object",
           "properties": {
+            "recognition_timeline": {
+              "type": "array",
+              "items": {"$ref": "https://hermes.local/dfm/geometry/job-status-v2.schema.json#/$defs/timing"}
+            },
             "recognition_coordination": {
               "$ref": "https://hermes.local/dfm/geometry/recognition-coordination-v1.schema.json#/$defs/snapshot"
             }

@@ -1,6 +1,4 @@
 {
-  "analysis_situs_commit": "aa5958932c8c85c068566ab685f2b99c0436b926",
-  "analysis_situs_version": "v2025.2",
   "annotation_kinds": [
     {
       "geometry_kinds": [
@@ -58,14 +56,14 @@
       }
     }
   ],
-  "backend": "analysis_situs+occt",
+  "backend": "occt",
   "contract_version": "dfm.geometry/v2",
   "coverage_statuses": [
     "complete",
     "partial",
     "failed"
   ],
-  "dependency_fingerprint": "88da75817359daca18bc77436f0e5f4e6e7c062222a3ab433dd1cb8b9dd4ff71",
+  "dependency_fingerprint": "7d9ca1139bc049c8fb84398c8f67e81ab6752995d0adf580172fe325a2a11ce7",
   "engine_version": "occt-dfm-geometry-3.4.2",
   "feature_kinds": [
     "blend",
@@ -243,6 +241,34 @@
       "requires_complete_inventory": [],
       "requires_relationships": [],
       "result_schema": {
+        "type": "number"
+      },
+      "scope_modes": [
+        "feature"
+      ],
+      "support_status": "supported",
+      "verification_status": "experimental"
+    },
+    {
+      "canonical_unit": "degree",
+      "context_schema": {
+        "additionalProperties": false,
+        "type": "object"
+      },
+      "dimension": "angle",
+      "direction_modes": [
+        "none"
+      ],
+      "evidence_kinds": [
+        "geometry_refs"
+      ],
+      "feature_kind": "hollow_boss",
+      "geometric_id": "G_HOLLOW_BOSS_CORNER_ANGLE",
+      "requires_complete_inventory": [],
+      "requires_relationships": [],
+      "result_schema": {
+        "maximum": 180.0,
+        "minimum": 0.0,
         "type": "number"
       },
       "scope_modes": [
@@ -464,33 +490,6 @@
         "field_refs"
       ],
       "feature_kind": "hollow_boss",
-      "geometric_id": "G_HOLLOW_BOSS_HOLE_BOTTOM_FILLET_R",
-      "requires_complete_inventory": [],
-      "requires_relationships": [],
-      "result_schema": {
-        "type": "number"
-      },
-      "scope_modes": [
-        "feature"
-      ],
-      "support_status": "supported",
-      "verification_status": "experimental"
-    },
-    {
-      "canonical_unit": "mm",
-      "context_schema": {
-        "additionalProperties": false,
-        "type": "object"
-      },
-      "dimension": "length",
-      "direction_modes": [
-        "none"
-      ],
-      "evidence_kinds": [
-        "geometry_refs",
-        "field_refs"
-      ],
-      "feature_kind": "hollow_boss",
       "geometric_id": "G_HOLLOW_BOSS_HOLE_DEPTH",
       "requires_complete_inventory": [],
       "requires_relationships": [],
@@ -645,6 +644,223 @@
       ],
       "feature_kind": "hollow_boss",
       "geometric_id": "G_HOLLOW_BOSS_WALL_THK_MAX",
+      "requires_complete_inventory": [],
+      "requires_relationships": [],
+      "result_schema": {
+        "type": "number"
+      },
+      "scope_modes": [
+        "feature"
+      ],
+      "support_status": "supported",
+      "verification_status": "experimental"
+    },
+    {
+      "canonical_unit": "mm",
+      "context_schema": {
+        "additionalProperties": false,
+        "type": "object"
+      },
+      "dimension": "length",
+      "direction_modes": [
+        "none"
+      ],
+      "evidence_kinds": [
+        "geometry_refs",
+        "field_refs"
+      ],
+      "feature_kind": "solid_boss",
+      "geometric_id": "G_PILLAR_BALL_DIA_MAX",
+      "requires_complete_inventory": [],
+      "requires_relationships": [],
+      "result_schema": {
+        "type": "number"
+      },
+      "scope_modes": [
+        "feature"
+      ],
+      "support_status": "supported",
+      "verification_status": "experimental"
+    },
+    {
+      "canonical_unit": "degree",
+      "context_schema": {
+        "additionalProperties": false,
+        "type": "object"
+      },
+      "dimension": "angle",
+      "direction_modes": [
+        "none"
+      ],
+      "evidence_kinds": [
+        "geometry_refs"
+      ],
+      "feature_kind": "solid_boss",
+      "geometric_id": "G_PILLAR_CORNER_ANGLE",
+      "requires_complete_inventory": [],
+      "requires_relationships": [],
+      "result_schema": {
+        "maximum": 180.0,
+        "minimum": 0.0,
+        "type": "number"
+      },
+      "scope_modes": [
+        "feature"
+      ],
+      "support_status": "supported",
+      "verification_status": "experimental"
+    },
+    {
+      "canonical_unit": "degree",
+      "context_schema": {
+        "additionalProperties": false,
+        "properties": {
+          "coordinate_system": {
+            "const": "model"
+          },
+          "direction_source": {
+            "const": "user_confirmed"
+          },
+          "draw_direction": {
+            "items": {
+              "type": "number"
+            },
+            "maxItems": 3,
+            "minItems": 3,
+            "type": "array"
+          },
+          "forming_scope_id": {
+            "minLength": 1,
+            "type": "string"
+          }
+        },
+        "required": [
+          "forming_scope_id",
+          "draw_direction",
+          "coordinate_system",
+          "direction_source"
+        ],
+        "type": "object"
+      },
+      "dimension": "angle",
+      "direction_modes": [
+        "main",
+        "local"
+      ],
+      "evidence_kinds": [
+        "geometry_refs",
+        "field_refs"
+      ],
+      "feature_kind": "solid_boss",
+      "geometric_id": "G_PILLAR_DRAFT",
+      "requires_complete_inventory": [],
+      "requires_relationships": [],
+      "result_schema": {
+        "type": "number"
+      },
+      "scope_modes": [
+        "feature"
+      ],
+      "support_status": "supported",
+      "verification_status": "experimental"
+    },
+    {
+      "canonical_unit": "mm",
+      "context_schema": {
+        "additionalProperties": false,
+        "type": "object"
+      },
+      "dimension": "length",
+      "direction_modes": [
+        "none"
+      ],
+      "evidence_kinds": [
+        "geometry_refs",
+        "field_refs"
+      ],
+      "feature_kind": "solid_boss",
+      "geometric_id": "G_PILLAR_HEIGHT",
+      "requires_complete_inventory": [],
+      "requires_relationships": [],
+      "result_schema": {
+        "type": "number"
+      },
+      "scope_modes": [
+        "feature"
+      ],
+      "support_status": "supported",
+      "verification_status": "experimental"
+    },
+    {
+      "canonical_unit": "mm",
+      "context_schema": {
+        "additionalProperties": false,
+        "type": "object"
+      },
+      "dimension": "length",
+      "direction_modes": [
+        "none"
+      ],
+      "evidence_kinds": [
+        "geometry_refs",
+        "field_refs"
+      ],
+      "feature_kind": "solid_boss",
+      "geometric_id": "G_PILLAR_ROOT_FILLET_R",
+      "requires_complete_inventory": [],
+      "requires_relationships": [],
+      "result_schema": {
+        "type": "number"
+      },
+      "scope_modes": [
+        "feature"
+      ],
+      "support_status": "supported",
+      "verification_status": "experimental"
+    },
+    {
+      "canonical_unit": "mm",
+      "context_schema": {
+        "additionalProperties": false,
+        "type": "object"
+      },
+      "dimension": "length",
+      "direction_modes": [
+        "none"
+      ],
+      "evidence_kinds": [
+        "geometry_refs",
+        "field_refs"
+      ],
+      "feature_kind": "solid_boss",
+      "geometric_id": "G_PILLAR_ROOT_THK",
+      "requires_complete_inventory": [],
+      "requires_relationships": [],
+      "result_schema": {
+        "type": "number"
+      },
+      "scope_modes": [
+        "feature"
+      ],
+      "support_status": "supported",
+      "verification_status": "experimental"
+    },
+    {
+      "canonical_unit": "mm",
+      "context_schema": {
+        "additionalProperties": false,
+        "type": "object"
+      },
+      "dimension": "length",
+      "direction_modes": [
+        "none"
+      ],
+      "evidence_kinds": [
+        "geometry_refs",
+        "field_refs"
+      ],
+      "feature_kind": "solid_boss",
+      "geometric_id": "G_PILLAR_WALL_REF_THK",
       "requires_complete_inventory": [],
       "requires_relationships": [],
       "result_schema": {
@@ -1992,6 +2208,7 @@
     "annotations.revise",
     "snapshots.merge"
   ],
-  "schema_bundle_version": "2.13.0",
+  "recognition_timeline": "recognition-timeline/1",
+  "schema_bundle_version": "2.14.0",
   "transport": "stdio-jsonrpc"
 }

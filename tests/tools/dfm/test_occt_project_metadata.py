@@ -46,10 +46,8 @@ def test_vcpkg_manifest_locks_occt_793_and_dynamic_triplet():
     assert manifest["builtin-baseline"] == "4f6d4ae8247b2dcae554555a135e52bb449dd524"
     assert {item if isinstance(item, str) else item["name"] for item in manifest["dependencies"]} == {
         "catch2",
-        "eigen3",
         "nlohmann-json",
         "opencascade",
-        "rapidjson",
     }
     assert manifest["overrides"] == [
         {"name": "opencascade", "version": "7.9.3", "port-version": 1}
@@ -77,21 +75,23 @@ def test_native_project_has_exact_targets_and_occt_version():
     assert "add_library(dfm_geometry_core STATIC" in cmake
     assert "add_executable(dfm-geometry" in cmake
     assert "add_executable(dfm_geometry_tests" in cmake
-    assert "include(cmake/AnalysisSitus.cmake)" in cmake
-    assert "asiAlgo" in cmake
-    assert "asiActiveData" in cmake
+    assert "dfm_stage_windows_runtime(dfm-geometry)" in cmake
+    assert "dfm_stage_windows_runtime(dfm_geometry_tests" in cmake
     assert "target_link_options(dfm-geometry PRIVATE /STACK:8388608)" in cmake
     assert "target_link_options(dfm_geometry_tests PRIVATE /STACK:8388608)" in cmake
     assert "cmake_policy(SET CMP0207 NEW)" in cmake
     assert "DFM_APPLOCAL_RUNTIME_NAMES" in cmake
-    assert "copy_if_different" in cmake
+    copy_runtime = (NATIVE / "cmake" / "CopyRuntimeDependencies.cmake").read_text(encoding="utf-8")
+    assert "ONLY_IF_DIFFERENT" in copy_runtime
     assert "OpenCASCADE_BINARY_DIR" in cmake
     assert "${DFM_OCCT_TOOLKITS}" in cmake
     assert "${OpenCASCADE_LIBRARIES}" not in cmake.split("target_link_libraries", 1)[1]
     for toolkit in ("TKDESTEP", "TKXSBase", "TKBO", "TKFillet", "TKTopAlgo"):
         assert toolkit in cmake
+    # Runtime DLLs pulled in by STEP exchange are not direct geometry dependencies.
+    toolkits = cmake.split("set(DFM_OCCT_TOOLKITS", 1)[1].split(")", 1)[0].split()
     for forbidden_toolkit in ("TKV3d", "TKOpenGl", "TKMeshVS", "TKD3DHost"):
-        assert forbidden_toolkit not in cmake
+        assert forbidden_toolkit not in toolkits
 
 
 def test_step_import_is_strict_first_with_audited_fixshape_fallback():
@@ -107,13 +107,13 @@ def test_step_import_is_strict_first_with_audited_fixshape_fallback():
     geometry_context = (
         NATIVE / "src" / "geometry" / "geometry_context.cpp"
     ).read_text(encoding="utf-8")
-    session = (NATIVE / "src" / "application" / "session_service.cpp").read_text(encoding="utf-8")
+    session = (NATIVE / "src" / "application" / "session" / "session_service.cpp").read_text(encoding="utf-8")
     assert "reader.SetShapeProcessFlags(ShapeProcess::OperationsFlags{});" in reader
     assert "if (!is_analyzable(model) && is_normalization_candidate(model))" in reader
     assert (
         reader.index("model.strict_validation = validation_summary(model);")
-        < reader.index("normalize_step_shape(std::move(model), parameters)")
-        < reader.index("initialize_topology_identity(model, sha256_file(path))")
+        < reader.index("normalize_step_shape(std::move(model), parameters, timing)")
+        < reader.index("initialize_topology_identity(model, verified_sha256.empty() ? sha256_file(path) : verified_sha256)")
     )
     assert "BRepBuilderAPI_Copy(model.shape, true, false)" in normalizer
     assert 'model.shape_process_operations.push_back("FixShape")' in normalizer
@@ -122,7 +122,7 @@ def test_step_import_is_strict_first_with_audited_fixshape_fallback():
     assert '"geometry_healing_applied", model.shape_process_attempted' in preflight
     assert '"strict_validation", model.strict_validation' in preflight
     assert '"post_shape_process_validation", model.post_shape_process_validation' in preflight
-    assert "if (model_.aag.IsNull())" in geometry_context
+    assert "if (!aag_ready())" in geometry_context
     assert "build_aag(model_);" in geometry_context
     assert "make_preflight(" in session
     assert "build_aag" not in reader
@@ -157,22 +157,14 @@ def test_licenses_and_upstream_provenance_are_pinned():
     notice = (NATIVE / "THIRD_PARTY_NOTICES.md").read_text(encoding="utf-8")
     required = {
         "5bd1466f08e98422f72901d1fb36d308854e0367",
-        "v2025.2",
-        "aa5958932c8c85c068566ab685f2b99c0436b926",
+        "Open CASCADE Technology (OCCT 7.9.3)",
+        "nlohmann/json",
+        "Catch2",
         "draft_analyzer.py",
         "ray_thickness_analyzer.py",
         "sphere_thickness_analyzer.py",
         "undercut_analyzer.py",
         "sharp_corners.py",
-        "asiAlgo_AAG",
-        "asiAlgo_RecognizeDrillHoles",
-        "Blend, chamfer and sharp-edge recognition use first-party OCCT implementations",
-        "asiAlgo_RecognizeShafts",
-        "asiAlgo_RecognizeCavities",
-        "asiAlgo_RecognizeConvexHull",
-        "asiAlgo_RecognizeIsolated",
-        "asiAlgo_RecognizeProbes",
-        "asiAlgo_RecognizeCanonical",
     }
     assert all(item in notice for item in required)
     assert "SPDX-License-Identifier: LGPL-2.1-or-later" in (
@@ -186,25 +178,27 @@ def test_licenses_and_upstream_provenance_are_pinned():
     ).read_text(encoding="utf-8")
     assert "Open CASCADE exception (version 1.0)" in occt_exception
     assert "prominent notice in supporting documentation" in occt_exception
-    assert "Redistribution and use in source and binary forms" in (
-        NATIVE / "licenses" / "AnalysisSitus-BSD-3-Clause.txt"
-    ).read_text(encoding="utf-8")
     assert not (NATIVE / "licenses" / "Palmetto-MIT.txt").exists()
 
 
-def test_analysis_situs_is_source_built_and_excluded_geometry_stacks_stay_out():
+def test_occt_project_excludes_external_geometry_stacks():
     dependency_text = "\n".join(
-        [
-            (NATIVE / "CMakeLists.txt").read_text(encoding="utf-8"),
-            (NATIVE / "vcpkg.json").read_text(encoding="utf-8"),
-            (NATIVE / "cmake" / "AnalysisSitus.cmake").read_text(encoding="utf-8"),
+        path.read_text(encoding="utf-8")
+        for path in [
+            NATIVE / "CMakeLists.txt",
+            NATIVE / "vcpkg.json",
+            *(NATIVE / "cmake").glob("*.cmake"),
+            *(NATIVE / "src").rglob("CMakeLists.txt"),
         ]
     ).lower()
-    assert "analysis situs" in dependency_text
-    assert "add_subdirectory" in dependency_text
-    assert (NATIVE / "third_party" / "analysis_situs" / "src" / "asiAlgo").is_dir()
-    assert (NATIVE / "third_party" / "analysis_situs" / "src" / "asiActiveData").is_dir()
+    assert not (NATIVE / "cmake" / "AnalysisSitus.cmake").exists()
+    assert not (NATIVE / "third_party" / "analysis_situs").exists()
     for forbidden in (
+        "analysis situs",
+        "analysis_situs",
+        "analysissitus",
+        "asialgo",
+        "asiactivedata",
         "cadquery",
         "embree",
         "freecad",
@@ -257,8 +251,11 @@ def test_windows_runtime_bundle_is_complete_and_hash_locked():
     assert {path.name for path in runtime.glob("*.dll")} == expected
     assert not list(runtime.glob("*.exe"))
     assert not list(runtime.glob("*.lib"))
-    assert "asiAlgo.dll" not in expected
-    assert "asiActiveData.dll" not in expected
+    worker = os.environ.get("DFM_GEOMETRY_E2E_EXECUTABLE")
+    if worker:
+        worker_dir = Path(worker).resolve().parent
+        assert not (worker_dir / "asiAlgo.dll").exists()
+        assert not (worker_dir / "asiActiveData.dll").exists()
 
     manifest = {}
     for line in (runtime / "SHA256SUMS.txt").read_text(encoding="utf-8").splitlines():

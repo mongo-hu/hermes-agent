@@ -13,8 +13,15 @@
   "allOf": [{
     "if": {"required": ["as_job"]},
     "then": {"properties": {"method": {"enum": ["snapshots.open", "features.revise", "annotations.revise", "forming_scopes.revise", "snapshots.merge"]}}}
+  }, {
+    "if": {"required": ["timeline_id"]},
+    "then": {"oneOf": [
+      {"properties": {"method": {"const": "snapshots.open"}}, "required": ["as_job"]},
+      {"properties": {"method": {"enum": ["features.discover", "forming_scopes.analyze"]}}}
+    ]}
   }],
   "properties": {
+    "timeline_id": {"type": "string", "pattern": "^[a-zA-Z0-9_-]{1,96}$"},
     "as_job": {"const": true},
     "jsonrpc": {
       "const": "2.0"
@@ -249,6 +256,7 @@
     "openSnapshotParams": {
       "type": "object",
       "additionalProperties": false,
+      "not": { "required": ["lifetime", "lease_seconds"] },
       "required": [
         "input_path",
         "input_sha256",
@@ -263,6 +271,9 @@
         },
         "artifact_dir": {
           "$ref": "#/$defs/nonEmptyString"
+        },
+        "lifetime": {
+          "const": "session"
         },
         "lease_seconds": {
           "$ref": "#/$defs/leaseSeconds"

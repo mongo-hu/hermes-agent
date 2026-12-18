@@ -17,7 +17,7 @@
       "properties": {
         "stage": {"type": "string", "minLength": 1},
         "percent": {"type": "integer", "minimum": 0, "maximum": 100},
-        "details": {"type": "object"}
+        "details": {"type": "object", "properties": {"timeline": {"$ref": "#/$defs/timing"}}}
       }
     },
     "result": {"type": ["object", "null"]},
@@ -31,6 +31,47 @@
           "properties": {"code": {"type": "string", "minLength": 1}, "detail": {"type": "string", "minLength": 1}}
         }
       ]
+    }
+  },
+  "$defs": {
+    "timing": {
+      "type": "object",
+      "required": ["run_id", "sequence", "event", "step_id", "start_offset_ms", "status"],
+      "properties": {
+        "run_id": {"type": "string"},
+        "sequence": {"type": "integer", "minimum": 1},
+        "event": {"enum": ["STAGE_START", "STAGE_END", "FEATURE_START", "FEATURE_END", "RECOGNITION_START", "PIPELINE_END"]},
+        "step_id": {"type": "string"},
+        "start_offset_ms": {"type": "number", "minimum": 0},
+        "end_offset_ms": {"type": "number", "minimum": 0},
+        "duration_ms": {"type": "number", "minimum": 0},
+        "original_duration_ms": {"type": "number", "minimum": 0},
+        "status": {"enum": ["RUNNING", "COMPLETED", "FAILED", "PARTIAL", "BLOCKED", "CACHED", "CANCELLED"]},
+        "feature_kinds": {"type": "array", "items": {"type": "string"}},
+        "groups": {"type": "array", "items": {"type": "array", "items": {"type": "string"}}},
+        "counts": {"type": "object", "additionalProperties": {"type": "integer", "minimum": 0}},
+        "kind_results": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "object",
+            "required": ["status"],
+            "properties": {
+              "status": {"enum": ["COMPLETED", "CACHED", "PARTIAL", "FAILED", "BLOCKED"]},
+              "error": {"type": "object", "required": ["code"]}
+            }
+          }
+        },
+        "feature_count": {"type": "integer", "minimum": 0},
+        "previews": {"type": "array", "items": {
+          "type": "object", "required": ["kind", "face_ids", "feature_count"],
+          "properties": {
+            "kind": {"type": "string"}, "face_ids": {"type": "array", "items": {"type": "string"}},
+            "feature_count": {"type": "integer", "minimum": 0}
+          }
+        }}
+      },
+      "if": {"properties": {"event": {"enum": ["FEATURE_END", "STAGE_END", "PIPELINE_END"]}}},
+      "then": {"required": ["end_offset_ms", "duration_ms"]}
     }
   }
 }

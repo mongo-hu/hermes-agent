@@ -14,49 +14,24 @@ This project incorporates components from the projects listed below.
 - **License text**: [licenses/LGPL-2.1-or-later.txt](licenses/LGPL-2.1-or-later.txt),
   [licenses/OCCT_LGPL_EXCEPTION.txt](licenses/OCCT_LGPL_EXCEPTION.txt)
 
-## Analysis Situs (v2025.2)
+## Algorithm references
 
-- **License**: BSD-3-Clause
-- **Copyright**: Sergey Slyadnev and contributors
-- **Source**: <https://analysissitus.org/>
-- **Pinned upstream release / commit**: `v2025.2` /
-  `aa5958932c8c85c068566ab685f2b99c0436b926`
-- **License text**: [licenses/AnalysisSitus-BSD-3-Clause.txt](licenses/AnalysisSitus-BSD-3-Clause.txt)
-
-The native engine links the source-built `asiAlgo` and `asiActiveData`
-libraries. Its feature-recognition path uses `asiAlgo_AAG`,
-`asiAlgo_RecognizeDrillHoles`,
-`asiAlgo_RecognizeShafts`, `asiAlgo_RecognizeCavities`,
-`asiAlgo_RecognizeConvexHull`, `asiAlgo_RecognizeIsolated`,
-`asiAlgo_RecognizeProbes`, and `asiAlgo_RecognizeCanonical`.
-
-Blend, chamfer and sharp-edge recognition use first-party OCCT implementations
-with trimmed support and section evidence. The vendored blend SDK remains part
-of Analysis Situs but is no longer the engine's blend-recognition entry point.
+Feature recognition and wall analysis use OCCT topology, triangulation and
+bounding volume hierarchies. The project implements feature validation,
+ray queries and the shrinking-sphere thickness calculation.
 
 The DFM metric implementations are clean-room C++ ports whose algorithmic
 provenance was reviewed against the project references `draft_analyzer.py`,
 `ray_thickness_analyzer.py`, `sphere_thickness_analyzer.py`,
 `undercut_analyzer.py`, and `sharp_corners.py`. These filenames identify the
-reviewed upstream reference material; no Python or PythonOCC runtime is
-embedded or invoked by this project.
-
-## Eigen3
-
-- **License**: MPL-2.0
-- **Source**: <https://eigen.tuxfamily.org/>
+reviewed upstream reference material. The worker runs the measurements in
+native C++ without a Python or PythonOCC runtime.
 
 ## nlohmann/json
 
 - **License**: MIT
 - **Copyright**: Niels Lohmann
 - **Source**: <https://github.com/nlohmann/json>
-
-## RapidJSON
-
-- **License**: MIT
-- **Copyright**: THL A29 Limited, a Tencent company, and Milo Yip
-- **Source**: <https://github.com/Tencent/rapidjson>
 
 ## Catch2
 

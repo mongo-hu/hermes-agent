@@ -2445,9 +2445,7 @@ class DFMService:
             return {**context, "status": "forming_scopes_confirmed", "next_action": "plan"}
         appearance = [row for row in snapshot.annotations
                       if row.get("kind") == "appearance" and row.get("status", "active") == "active"]
-        capability = self.occt_geometry_capability or {}
-        if (capability.get("schema_bundle_version") == "2.13.0"
-            and any(row.get("source") == "recognizer" for row in appearance)):
+        if any(row.get("source") == "recognizer" for row in appearance):
             # Both classes form one model-wide partition. Commit the original IDs
             # together once each displayed group has been accepted by the user.
             accepted_ids = {target for group in current_groups.values()
@@ -5529,10 +5527,7 @@ class DFMService:
                         required_groups = [item for item in active_groups
                                            if item.kind == "ordinary_structure" and feature.feature_id in item.target_refs]
                         annotation_kinds = set(declaration.get("requires_annotations", []))
-                        whole_appearance = (
-                            "appearance" in annotation_kinds
-                            and geometry_capability.get("schema_bundle_version") == "2.13.0"
-                        )
+                        whole_appearance = "appearance" in annotation_kinds
                         own_faces = {(ref.get("kind"), ref.get("index")) for ref in feature.properties.get("geometry_refs", [])}
                         annotation_ids = {row["annotation_id"] for row in discovery_snapshot.annotations
                                           if row.get("status", "active") != "stale" and row.get("kind") in annotation_kinds

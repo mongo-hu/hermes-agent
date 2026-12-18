@@ -27,6 +27,7 @@ from ..runtime.process import (
     GeometrySession,
     SESSION_CONTRACT,
     geometry_capability_identity,
+    validate_geometry_backend,
 )
 from ..runtime.geometric_batches import next_geometric_batch, request_key
 from ..runtime.result_documents import read_result_document, write_result_document
@@ -281,6 +282,7 @@ class OcctAnalyzer:
                 "geometry_protocol_invalid",
                 "The OCCT geometry Worker does not provide dfm.geometry/v2.",
             )
+        validate_geometry_backend(payload)
         return payload
 
     def capability(self, context: AnalyzerContext) -> Capability:
@@ -316,8 +318,6 @@ class OcctAnalyzer:
                 "methods": dict(payload.get("methods") or {}),
                 "limits": dict(payload.get("limits") or {}),
                 "occt_version": payload.get("occt_version"),
-                "analysis_situs_version": payload.get("analysis_situs_version"),
-                "analysis_situs_commit": payload.get("analysis_situs_commit"),
                 "feature_kinds": list(payload.get("feature_kinds", [])),
                 "geometric_ids": [
                     item.get("geometric_id")
@@ -547,10 +547,9 @@ class OcctAnalyzer:
                     finalize_phase=finalize_phase,
                 )
             except DFMError as exc:
-                # The 2.13 whole-model draft scan requires a fully assigned forming plan.
+                # The whole-model draft scan requires a fully assigned forming plan.
                 # Feature measurements still have individual readiness and evidence.
-                if (model_scan is not None or live_capability["schema_bundle_version"] == "2.11.0"
-                    or exc.code not in {"missing_context", "ambiguous_scope"}):
+                if model_scan is not None or exc.code not in {"missing_context", "ambiguous_scope"}:
                     raise
                 cancellation.raise_if_cancelled()
                 external_job_id, completed = self._compute_batch(

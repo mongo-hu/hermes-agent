@@ -37,8 +37,7 @@ from .events import parse_worker_event
 
 SESSION_CONTRACT = "dfm.geometry/v2"
 _LOG = logging.getLogger(__name__)
-SESSION_SCHEMA_BUNDLE_VERSION = "2.13.0"
-SUPPORTED_SESSION_SCHEMA_BUNDLE_VERSIONS = frozenset({"2.11.0", SESSION_SCHEMA_BUNDLE_VERSION})
+SESSION_SCHEMA_BUNDLE_VERSION = "2.14.0"
 TERMINAL_JOB_STATES = frozenset({"completed", "failed", "cancelled"})
 _RECOVERABLE_SNAPSHOT_METHODS = frozenset({
     "features.discover",
@@ -49,6 +48,31 @@ _RECOVERABLE_SNAPSHOT_METHODS = frozenset({
     "snapshots.merge",
 })
 _ASYNC_SNAPSHOT_METHODS = frozenset({"features.discover", "forming_scopes.analyze"})
+
+
+def validate_geometry_backend(capability: Mapping[str, Any]) -> None:
+    """Reject incompatible Worker builds before accepting or replaying snapshots."""
+    if capability.get("schema_bundle_version") != SESSION_SCHEMA_BUNDLE_VERSION:
+        raise DFMError(
+            "geometry_schema_bundle_invalid",
+            "The OCCT geometry Worker schema bundle does not match this client.",
+            {
+                "expected": SESSION_SCHEMA_BUNDLE_VERSION,
+                "actual": capability.get("schema_bundle_version"),
+            },
+        )
+    if capability.get("backend") != "occt":
+        raise DFMError(
+            "geometry_backend_invalid",
+            "The geometry Worker must use the native OCCT backend.",
+            {"expected": "occt", "actual": capability.get("backend")},
+        )
+    occt_version = capability.get("occt_version")
+    if not isinstance(occt_version, str) or not occt_version.strip():
+        raise DFMError(
+            "geometry_capability_missing",
+            "The geometry Worker did not identify its OCCT version.",
+        )
 
 
 def geometry_capability_identity(capability: Mapping[str, Any]) -> str:
@@ -67,9 +91,7 @@ def geometry_capability_identity(capability: Mapping[str, Any]) -> str:
     return ":".join(values)
 
 
-def _snapshot_state_sha256(
-    payload: Mapping[str, Any], schema_bundle_version: str = SESSION_SCHEMA_BUNDLE_VERSION,
-) -> str:
+def _snapshot_state_sha256(payload: Mapping[str, Any]) -> str:
     """Fingerprint the semantic state recreated by a snapshot mutation."""
 
     state: dict[str, list[Any]] = {}
@@ -92,7 +114,7 @@ def _snapshot_state_sha256(
                 if isinstance(row, dict) and isinstance(row.get("diagnostics"), dict) else row
                 for row in values
             ]
-        if key == "forming_scopes" and schema_bundle_version != "2.11.0":
+        if key == "forming_scopes":
             # The same core/cavity classification can come from cached visibility.
             # Retain classified faces, directions and all geometric diagnostics.
             normalized = []
@@ -235,23 +257,8 @@ class GeometrySession:
                 "The OCCT geometry Worker does not provide dfm.geometry/v2.",
                 {"contract_version": capability.get("contract_version")},
             )
-        if capability.get("schema_bundle_version") not in SUPPORTED_SESSION_SCHEMA_BUNDLE_VERSIONS:
-            self.close()
-            raise DFMError(
-                "geometry_schema_bundle_invalid",
-                "The OCCT geometry Worker schema bundle is not a supported v2 release.",
-                {
-                    "expected": sorted(SUPPORTED_SESSION_SCHEMA_BUNDLE_VERSIONS),
-                    "actual": capability.get("schema_bundle_version"),
-                },
-            )
-        if capability.get("backend") != "analysis_situs+occt":
-            self.close()
-            raise DFMError(
-                "geometry_backend_invalid",
-                "The geometry Worker does not provide the required Analysis Situs + OCCT backend.",
-            )
         try:
+            validate_geometry_backend(capability)
             geometry_capability_identity(capability)
         except DFMError:
             self.close()
@@ -840,7 +847,7 @@ class GeometrySessionPool:
             "method": method,
             "params": logical_params,
             "result_snapshot_id": logical_result_id,
-            "result_state_sha256": _snapshot_state_sha256(result, state.schema_bundle_version),
+            "result_state_sha256": _snapshot_state_sha256(result),
         })
         owned.snapshot_aliases[logical_result_id] = result_snapshot_id
         owned.input_by_snapshot_id[result_snapshot_id] = input_sha256
@@ -1015,7 +1022,7 @@ class GeometrySessionPool:
                     {"method": method},
                 )
             expected_state_sha256 = str(step.get("result_state_sha256") or "")
-            actual_state_sha256 = _snapshot_state_sha256(response, state.schema_bundle_version)
+            actual_state_sha256 = _snapshot_state_sha256(response)
             if actual_state_sha256 != expected_state_sha256:
                 raise DFMError(
                     "geometry_recovery_review_required",
