@@ -3303,6 +3303,9 @@ DEFAULT_CONFIG = {
     },
 
     "dfm": {
+        "geometry": {
+            "measurement_timeout_seconds": None,
+        },
         "ontology": {
             "endpoint": "",
         },

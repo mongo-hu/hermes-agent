@@ -213,6 +213,7 @@ dfm:
     executable: "C:/path/to/dfm-geometry.exe"
     request_timeout_seconds: 120
     job_timeout_seconds: 3600
+    measurement_timeout_seconds: null
     batch_max_requests: 64
     session_lease_seconds: 900
     session_idle_timeout_seconds: 1800
@@ -241,7 +242,9 @@ dfm:
 
 ### 大模型计算的预算与进度（2026-12-10）
 
-`request_timeout_seconds` 限制单次 RPC 收发等待，`job_timeout_seconds` 用于模型打开、识别、修订和合并等后台任务。2026-12-16 起，指标计算 `geometrics.compute` 和建场 `fields.prepare` 在 Worker 与 Hermes 两端均不设置固定的停滞/总时间截止，避免大模型因计算时间长被自动中断；不需要把本机配置改成一个很大的数字。任务持续通知进度、续租，用户仍可取消。指标等待中暂时性的状态查询/续租超时会重试；进程崩溃、会话断开及真实计算错误不会被隐藏。
+`request_timeout_seconds` 限制单次 RPC 收发等待，`job_timeout_seconds` 用于模型打开、识别、修订和合并等后台任务。指标计算和建场默认不限时，等待期间持续通知进度、续租，用户仍可取消。状态查询和续租暂时超时会重试，进程崩溃、会话断开及真实计算错误会直接上报。
+
+`dfm.geometry.measurement_timeout_seconds` 可单独设为正整数秒数，缺省或 `null` 时不限时。Hermes 累计同一次分析各批几何测量的用时，等待人工确认、规则判定和报告生成不计入。达到总时限即取消当前作业，本次分析失败并说明最后进度，不交付部分测量结果。`dfm.runtime.timeout_seconds` 不控制测量时限。
 
 旧配置 `geometry.timeout_seconds` 仅在没有明确 `job_timeout_seconds` 时作为其他 Job 的预算读取；新配置使用上面的独立字段。900 秒快照租约会续租，与计算耗时无关。该策略需要同时更新 Hermes Python 代码与 Worker 运行包，并重启 Hermes；本次不新增 Desktop 源码改动。
 
