@@ -266,14 +266,14 @@ def test_nx_contract_fixtures_match_formal_json_schemas():
             "topology_map.schema.json",
         ),
     ):
-        schema = json.loads((SCHEMA_ROOT / schema_name).read_text())
+        schema = json.loads((SCHEMA_ROOT / schema_name).read_text(encoding="utf-8"))
         jsonschema.Draft202012Validator(schema).validate(payload)
 
-    region_schema = json.loads((SCHEMA_ROOT / "region.schema.json").read_text())
+    region_schema = json.loads((SCHEMA_ROOT / "region.schema.json").read_text(encoding="utf-8"))
     region = json.loads((FIXTURE_ROOT / "task_contract_region.json").read_text())
     jsonschema.Draft202012Validator(region_schema).validate(region)
     binding_schema = json.loads(
-        (SCHEMA_ROOT / "rule_binding.schema.json").read_text()
+        (SCHEMA_ROOT / "rule_binding.schema.json").read_text(encoding="utf-8")
     )
     binding = RuleBinding(
         "binding.draft.fixed_half",

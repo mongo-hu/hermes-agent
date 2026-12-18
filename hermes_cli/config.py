@@ -3306,6 +3306,11 @@ DEFAULT_CONFIG = {
         "ontology": {
             "endpoint": "",
         },
+        "report": {
+            "enabled": False,
+            "ai_enabled": True,
+            "ai_budget_seconds": 180,
+        },
     },
 
     # Config schema version - bump this when adding new required fields

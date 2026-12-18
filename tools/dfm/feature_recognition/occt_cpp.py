@@ -3,7 +3,10 @@
 from __future__ import annotations
 
 from datetime import datetime, timezone
+from contextlib import contextmanager
+import logging
 import math
+import time
 from pathlib import Path
 from typing import Any, Mapping
 
@@ -13,6 +16,24 @@ from ..contracts import ArtifactRecord, FeatureRecord, InputRecord
 from ..errors import DFMError
 from ..geometry.artifact_metadata import inspect_geometry_file
 from ..runtime.process import SESSION_CONTRACT
+
+
+_LOG = logging.getLogger(__name__)
+
+
+@contextmanager
+def _discovery_step(project_id: str, stage: str):
+    started = time.monotonic()
+    _LOG.info("DFM discovery step project=%s stage=%s status=started", project_id, stage)
+    try:
+        yield
+    except Exception as error:
+        _LOG.warning("DFM discovery step project=%s stage=%s status=failed code=%s elapsed=%.2fs",
+                     project_id, stage, getattr(error, "code", type(error).__name__), time.monotonic() - started)
+        raise
+    else:
+        _LOG.info("DFM discovery step project=%s stage=%s status=completed elapsed=%.2fs",
+                  project_id, stage, time.monotonic() - started)
 
 
 def _utc_now() -> str:
@@ -269,48 +290,29 @@ class OCCTCppFeatureRecognitionProvider:
         artifact_dir.mkdir(parents=True, exist_ok=True)
         project_id = project_dir.name
 
-        opened = self.session_pool.open_model(
-            project_id,
-            input_path=input_path,
-            input_sha256=input_record.sha256,
-            artifact_dir=artifact_dir,
-            lease_seconds=self.lease_seconds,
-        )
-        submissions = [
-            self.session_pool.call(
+        with _discovery_step(project_id, "model_session"):
+            opened = self.session_pool.open_model(
                 project_id,
-                "features.discover",
-                {
-                    "snapshot_id": opened["snapshot_id"],
-                    "feature_kinds": batch,
-                    "context": {},
-                },
+                input_path=input_path,
+                input_sha256=input_record.sha256,
+                artifact_dir=artifact_dir,
+                lease_seconds=self.lease_seconds,
             )
-            for batch in self._discovery_batches(capability["feature_kinds"])
-        ]
-        branches = [
-            self.session_pool.wait_job(project_id, submitted["job_id"])
-            for submitted in submissions
-        ]
-        submitted_scope = self.session_pool.call(
-            project_id,
-            "forming_scopes.analyze",
-            {
-                "snapshot_id": opened["snapshot_id"],
-                "forming_scope_id": "MAIN",
-                "mode": "main",
-                "draw_direction": list(draw_direction),
-                "coordinate_system": "model",
-                "direction_source": "user_confirmed",
-            },
-        )
-        branches.append(
-            self.session_pool.wait_job(project_id, submitted_scope["job_id"])
-        )
-        result = (
-            branches[0]
-            if len(branches) == 1
-            else self.session_pool.call(
+        with _discovery_step(project_id, "structure_discovery"):
+            submissions = [
+                self.session_pool.call(project_id, "features.discover", {
+                    "snapshot_id": opened["snapshot_id"], "feature_kinds": batch, "context": {},
+                }) for batch in self._discovery_batches(capability["feature_kinds"])
+            ]
+            branches = [self.session_pool.wait_job(project_id, submitted["job_id"]) for submitted in submissions]
+        with _discovery_step(project_id, "forming_discovery"):
+            submitted_scope = self.session_pool.call(project_id, "forming_scopes.analyze", {
+                "snapshot_id": opened["snapshot_id"], "forming_scope_id": "MAIN", "mode": "main",
+                "draw_direction": list(draw_direction), "coordinate_system": "model", "direction_source": "user_confirmed",
+            })
+            branches.append(self.session_pool.wait_job(project_id, submitted_scope["job_id"]))
+        with _discovery_step(project_id, "snapshot_merge"):
+            result = branches[0] if len(branches) == 1 else self.session_pool.call(
                 project_id,
                 "snapshots.merge",
                 {
@@ -318,12 +320,10 @@ class OCCTCppFeatureRecognitionProvider:
                     "snapshot_ids": [item["snapshot_id"] for item in branches],
                 },
             )
-        )
-        result = self.session_pool.update_snapshot(
-            project_id, input_record.sha256, opened, result
-        )
-
-        projection = self.project_snapshot(input_record, result)
+        with _discovery_step(project_id, "adopt_snapshot"):
+            result = self.session_pool.update_snapshot(project_id, input_record.sha256, opened, result)
+        with _discovery_step(project_id, "project_features"):
+            projection = self.project_snapshot(input_record, result)
 
         opened_artifacts = opened.get("artifacts")
         if not isinstance(opened_artifacts, Mapping):
@@ -331,12 +331,9 @@ class OCCTCppFeatureRecognitionProvider:
                 "geometry_protocol_invalid",
                 "Opening the Worker snapshot did not return geometry artifacts.",
             )
-        artifacts = [
-            self._artifact(
-                project_dir, input_record.sha256, kind, opened_artifacts[kind]
-            )
-            for kind in ("preflight", "topology_map", "render_scene")
-        ]
+        with _discovery_step(project_id, "validate_artifacts"):
+            artifacts = [self._artifact(project_dir, input_record.sha256, kind, opened_artifacts[kind])
+                         for kind in ("preflight", "topology_map", "render_scene")]
         return FeatureRecognitionResult(
             features=projection.features,
             diagnostics={

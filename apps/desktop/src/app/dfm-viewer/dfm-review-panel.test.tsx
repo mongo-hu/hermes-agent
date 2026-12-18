@@ -2,7 +2,7 @@ import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testi
 import { type ComponentProps, createRef, useState } from 'react'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 
-import { type ReviewContext, reviewEditTimeout } from './dfm-review'
+import { type ReviewContext, type ReviewGroup, reviewEditTimeout } from './dfm-review'
 import { DfmReviewPanel, type DfmReviewPanelActions, removableObjectReviewGroup } from './dfm-review-panel'
 import type { DfmHighlightSelection } from './dfm-viewer-selection'
 
@@ -90,6 +90,35 @@ function mount(initial: ReviewContext, next = initial, props: Partial<ComponentP
 }
 
 describe('DFM grouped review interaction', () => {
+  it('confirms defaults from a state-only receipt without reloading geometry', async () => {
+    const initial = { ...context(), snapshot_id: 'same' }
+    const receipt = { project_id: initial.project_id, revision: initial.revision + 1, snapshot_id: 'same',
+      worker_snapshot_id: 'worker', review_update: {
+        confirmed_review_group_ids: initial.review_groups.map(group => group.review_group_id), pending_count: 0 } }
+    const { api, onChanged } = mount(initial, receipt as unknown as ReviewContext)
+    fireEvent.click(await screen.findByRole('button', { name: /接受全部可确认项/ }))
+    await waitFor(() => expect(onChanged).toHaveBeenCalledOnce())
+    expect(api).toHaveBeenCalledTimes(2)
+    expect(api.mock.calls[1][0].body).toMatchObject({ compact: true })
+    expect(onChanged.mock.calls[0][0].features[0].properties).toBe(initial.features[0].properties)
+    expect(onChanged.mock.calls[0][0].review_groups.every((group: ReviewGroup) => group.status === 'confirmed')).toBe(true)
+  })
+
+  it('explains a safely rebased confirmation as a successful save', async () => {
+    const initial = { ...context(), snapshot_id: 'older-review' }
+    const next = { ...initial, revision: 8, snapshot_id: 'newer-review', review_rebased: true,
+      review_groups: initial.review_groups.map(group => group.review_group_id === 'boss-1'
+        ? { ...group, status: 'confirmed' as const } : group) }
+    const onSaved = vi.fn()
+    mount(initial, next, { onSaved })
+    await screen.findByText(/带孔 BOSS 柱/, { selector: 'summary' })
+    const bucket = openBucket(/带孔 BOSS 柱/)
+    const card = bucket.querySelector('[data-review-object="BOSS_1"]')!
+    fireEvent.click(within(card as HTMLElement).getByRole('button', { name: '确认' }))
+    expect(await screen.findByText(/所选内容未改变，已同步到当前审核版本并完成确认/)).toBeTruthy()
+    expect(screen.queryByRole('alert')).toBeNull()
+    expect(onSaved).toHaveBeenCalledWith(next)
+  })
   it('offers a deliberate retry for failed groups without reconfirming unrelated groups', async () => {
     const initial: ReviewContext = { ...context(), snapshot_id: 'snapshot-current', review_save_failure: {
       action: 'confirm_discovery', reason: 'geometry_session_lost', retry_review_group_ids: ['plan'],
@@ -103,7 +132,7 @@ describe('DFM grouped review interaction', () => {
     expect(api.mock.calls.filter(([request]) => request.method === 'POST')).toHaveLength(0)
     fireEvent.click(button)
     await waitFor(() => expect(api.mock.calls.filter(([request]) => request.method === 'POST')).toHaveLength(1))
-    expect(api.mock.calls[1][0].body).toEqual({ review_group_ids: ['plan'], expected_revision: 7, expected_snapshot_id: 'snapshot-current' })
+    expect(api.mock.calls[1][0].body).toEqual({ compact: true, review_group_ids: ['plan'], expected_revision: 7, expected_snapshot_id: 'snapshot-current' })
     await waitFor(() => expect(screen.queryByRole('button', { name: '重试未保存的组（1）' })).toBeNull())
     expect(screen.getByText(/待确认 · 2 组/)).toBeTruthy()
   })
@@ -193,7 +222,7 @@ describe('DFM grouped review interaction', () => {
     expect(api.mock.calls.filter(([request]) => request.method === 'POST')).toHaveLength(1)
     expect(api.mock.calls[1][0]).toMatchObject({
       path: '/api/dfm/projects/project-a/discovery/review/confirm',
-      body: { review_group_ids: ['boss-2'], expected_revision: 7, expected_snapshot_id: 'snapshot-current' }
+      body: { compact: true, review_group_ids: ['boss-2'], expected_revision: 7, expected_snapshot_id: 'snapshot-current' }
     })
     expect((screen.getByRole('checkbox', { name: '选择 BOSS_1' }) as HTMLInputElement).checked).toBe(true)
     expect(screen.getByRole('button', { name: '确认选中组（1）' })).toBeTruthy()
@@ -383,7 +412,7 @@ describe('DFM grouped review interaction', () => {
     fireEvent.click(screen.getByRole('checkbox', { name: '选择 BOSS_1' }))
     fireEvent.click(confirm)
     await waitFor(() => expect(onChanged).toHaveBeenCalledWith(next))
-    expect(api.mock.calls[1][0].body).toEqual({ review_group_ids: ['plan'], expected_revision: 7, expected_snapshot_id: 'review-current' })
+    expect(api.mock.calls[1][0].body).toEqual({ compact: true, review_group_ids: ['plan'], expected_revision: 7, expected_snapshot_id: 'review-current' })
     expect(screen.getByRole('button', { name: '确认选中组（1）' })).toBeTruthy()
     fireEvent.click(screen.getByRole('button', { name: '局部成型方案（1 组已确认）' }))
     const confirmedBucket = screen.getByText(/局部成型方案/, { selector: 'summary' }).closest('details')!
@@ -445,7 +474,7 @@ describe('DFM grouped review interaction', () => {
     await waitFor(() => expect(api).toHaveBeenCalledTimes(2))
     expect(api.mock.calls[1][0]).toMatchObject({ timeoutMs: initial.edit_timeout_ms })
     expect(api.mock.calls[1][0].body).toEqual({
-      review_group_ids: ['boss-1'],
+      compact: true, review_group_ids: ['boss-1'],
       expected_revision: 7,
       expected_snapshot_id: 'discovery.snapshot.reviewed'
     })
@@ -497,7 +526,7 @@ describe('DFM grouped review interaction', () => {
         path: '/api/dfm/projects/project-a/discovery/review/confirm',
         method: 'POST',
         timeoutMs: reviewEditTimeout(initial),
-        body: { expected_revision: 7, review_group_ids: ['attribute-1'] }
+        body: { compact: true, expected_revision: 7, review_group_ids: ['attribute-1'] }
       })
     )
   })
@@ -569,7 +598,7 @@ describe('DFM grouped review interaction', () => {
       path: '/api/dfm/projects/project-a/discovery/review/confirm',
       method: 'POST',
       timeoutMs: reviewEditTimeout(initial),
-      body: { review_group_ids: ['boss-1'], expected_revision: 7 }
+      body: { compact: true, review_group_ids: ['boss-1'], expected_revision: 7 }
     })
     expect(screen.queryByRole('checkbox', { name: '选择 BOSS_1' })).toBeNull()
     expect((screen.getByRole('checkbox', { name: '选择 BOSS_2' }) as HTMLInputElement).disabled).toBe(false)
@@ -628,7 +657,7 @@ describe('DFM grouped review interaction', () => {
     expect(await screen.findByRole('alert')).toHaveProperty('textContent', '审核状态已更新，已刷新列表。请核对后重新确认选中的组。')
     fireEvent.click(screen.getByRole('button', { name: '确认选中组（1）' }))
     await waitFor(() => expect(api).toHaveBeenCalledTimes(4))
-    expect(api.mock.calls[3][0].body).toEqual({ review_group_ids: ['boss-1'], expected_revision: 9 })
+    expect(api.mock.calls[3][0].body).toEqual({ compact: true, review_group_ids: ['boss-1'], expected_revision: 9 })
   })
 
   it('highlights every candidate in a bucket and folds the previous bucket without clearing review checks', async () => {
@@ -690,7 +719,7 @@ describe('DFM grouped review interaction', () => {
     fireEvent.click(await screen.findByRole('button', { name: '接受全部可确认项（3）' }))
     await waitFor(() => expect(api).toHaveBeenCalledTimes(2))
     expect(api.mock.calls[1][0].body).toEqual({
-      review_group_ids: ['boss-1', 'boss-2', 'plan'], expected_revision: 7, expected_snapshot_id: 'snapshot-current'
+      compact: true, review_group_ids: ['boss-1', 'boss-2', 'plan'], expected_revision: 7, expected_snapshot_id: 'snapshot-current'
     })
     expect(await screen.findByRole('status')).toHaveProperty('textContent', '已提交本次确认；剩余 2 项待处理。')
     expect(screen.getByRole('button', { name: '接受全部可确认项（1）' })).toBeTruthy()
@@ -772,10 +801,10 @@ describe('DFM grouped review interaction', () => {
     const { api } = mount(initial, next)
     fireEvent.click(await screen.findByRole('button', { name: '局部成型方案（121 组待确认）' }))
     expect(screen.getAllByRole('checkbox')).toHaveLength(50)
-    expect(screen.queryByRole('button', { name: /接受全部可确认项/ })).toBeNull()
+    expect(screen.getByRole('button', { name: '接受全部可确认项（120）' })).toBeTruthy()
     fireEvent.click(screen.getByRole('button', { name: '接受全部可确认方案（120）' }))
     await waitFor(() => expect(api).toHaveBeenCalledTimes(2))
-    expect(api.mock.calls[1][0].body).toEqual({ review_group_ids: initial.review_groups.slice(0, 120).map(group => group.review_group_id),
+    expect(api.mock.calls[1][0].body).toEqual({ compact: true, review_group_ids: initial.review_groups.slice(0, 120).map(group => group.review_group_id),
       expected_revision: 7, expected_snapshot_id: 'snapshot-large' })
     expect(screen.getByRole('status').textContent).toBe('已确认 120 个方案；剩余 1 个方案待处理。')
     expect((screen.getByRole('button', { name: '接受全部可确认方案（0）' }) as HTMLButtonElement).disabled).toBe(true)

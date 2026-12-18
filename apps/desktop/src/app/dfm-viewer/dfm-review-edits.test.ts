@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest'
 
 import type { ReviewContext } from './dfm-review'
-import { captureReviewEdit, reviewEditUnchanged } from './dfm-review-edits'
+import { canFinishDirectionLocally, captureReviewEdit, formingScopeModified, geometryRefsEqual, reviewEditUnchanged } from './dfm-review-edits'
 
 function context(): ReviewContext {
   const refs = [1, 2].map(index => ({
@@ -35,6 +35,30 @@ function context(): ReviewContext {
 }
 
 describe('review edit conflict boundaries', () => {
+  it('skips unchanged drafts while still submitting first-time main and local approvals', () => {
+    const local = context().forming_scopes[0]
+    expect(canFinishDirectionLocally(local, false, 'stage')).toBe(true)
+    expect(canFinishDirectionLocally(local, false, 'confirm')).toBe(false)
+    expect(canFinishDirectionLocally(local, true, 'stage')).toBe(false)
+    const main = { ...local, mode: 'main' as const, status: 'candidate' as const }
+    expect(canFinishDirectionLocally(main, false, 'stage')).toBe(false)
+    expect(canFinishDirectionLocally({ ...main, status: 'confirmed' }, false, 'stage')).toBe(true)
+  })
+  it('treats reordered faces and equivalent vectors as an unchanged proposal, separately from approval', () => {
+    const scope = context().forming_scopes[0]
+    expect(formingScopeModified(scope, { ...scope, geometry_refs: [...scope.geometry_refs].reverse(),
+      status: 'confirmed', direction_source: 'user_confirmed' }, '[0,0,8]', 'slider')).toBe(false)
+    expect(formingScopeModified(scope, scope, '[0,1,0]', 'slider')).toBe(true)
+    expect(formingScopeModified(scope, scope, '[0,0,1]', 'lifter')).toBe(true)
+    expect(formingScopeModified(scope, { ...scope, undercut_geometry_refs: [] }, '[0,0,1]', 'slider')).toBe(true)
+    expect(formingScopeModified(scope, scope, 'invalid', 'slider')).toBe(true)
+  })
+
+  it('checks complete topology identity when comparing geometry membership', () => {
+    const refs = context().features[0].properties.geometry_refs!
+    expect(geometryRefsEqual(refs, [...refs].reverse())).toBe(true)
+    expect(geometryRefsEqual(refs, refs.map(ref => ({ ...ref, topology_snapshot_id: 'another' })))).toBe(false)
+  })
   it('allows a newer review of the same target without depending on unrelated groups', () => {
     const old = context()
     const base = captureReviewEdit(old, 'scope', 'SIDE')

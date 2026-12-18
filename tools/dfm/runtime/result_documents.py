@@ -158,7 +158,7 @@ def write_result_document(path: Path, kind: str, payload: dict) -> tuple[int, st
         payload.get(_ROW_KEYS[kind]), list
     ):
         raise ValueError("Result document must contain its declared record list")
-    raw = json.dumps(payload, ensure_ascii=False, indent=2, allow_nan=False).encode(
+    raw = json.dumps(payload, ensure_ascii=False, separators=(",", ":"), allow_nan=False).encode(
         "utf-8"
     )
     digest = hashlib.sha256(raw).hexdigest()

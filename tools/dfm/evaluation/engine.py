@@ -28,7 +28,7 @@ from ..contracts import (
 )
 from ..errors import DFMError
 from ..measurement_evaluability import requires_manual_review
-from .cases import evaluation_cases, geometric_operand_matches, rule_case_key
+from .cases import evaluation_binding_refs, evaluation_cases, evaluation_scope, geometric_operand_matches, rule_case_key
 from ..runtime.result_documents import read_result_document, write_result_document
 
 
@@ -163,6 +163,17 @@ class EvaluationEngine:
         list[EvaluationRecord | GeometricEvaluationRecord],
         dict[str, dict[str, Any]],
     ]:
+        with evaluation_scope():
+            return self._evaluate(measurements, plan)
+
+    def _evaluate(
+        self,
+        measurements: list[MeasurementRecord | GeometricResultRecord],
+        plan: PlanRecord,
+    ) -> tuple[
+        list[EvaluationRecord | GeometricEvaluationRecord],
+        dict[str, dict[str, Any]],
+    ]:
         results: list[EvaluationRecord | GeometricEvaluationRecord] = []
         provenance: dict[str, dict[str, Any]] = {}
         if plan.rule_bindings:
@@ -202,13 +213,7 @@ class EvaluationEngine:
         Missing/invalid measurements are errors, never a reason to fall back to
         a less-specific threshold. Selection reads only the pinned Plan.
         """
-        active_binding_refs = {
-            binding_ref
-            for fragment in plan.active_plan_fragments(
-                statuses={"ready", "running", "completed", "needs_attention"}
-            )
-            for binding_ref in fragment.rule_binding_refs
-        }
+        active_binding_refs = evaluation_binding_refs(plan)
         direct = []
         unresolved = []
         groups = {}
@@ -338,8 +343,10 @@ class EvaluationEngine:
             for operand in binding.measurement_operands():
                 if operand.alias not in aliases:
                     continue
-                for result in geometric_operand_matches(measurements, plan, binding, operand):
-                    if result.measurement_instance_id == instance_id and instance_id is not None:
+                if instance_id is not None:
+                    for result in geometric_operand_matches(
+                        measurements, plan, binding, operand, instance_id=instance_id
+                    ):
                         matches[result.result_id] = result
         # Business policy: whenever an instance involves both appearance and
         # non-appearance faces, judge it by the appearance rule; use the
@@ -878,14 +885,14 @@ class EvaluationEngine:
     ) -> _ResolvedOperand:
         allow_unscoped_whole_model = self._allows_unscoped_whole_model(plan, operand)
         if isinstance(operand, GeometricRuleOperand):
-            matches = geometric_operand_matches(measurements, plan, binding, operand)
-            if instance_id is not None and operand.aggregation == "identity":
-                # A truly unscoped singleton is shared. Named quantities must
-                # match this physical instance even when only one is returned.
-                if binding.evaluation_gate_json is not None or (binding.rule_selection or {}).get("appearance_conditions") or any(
-                    item.measurement_instance_id is not None for item in matches
-                ):
-                    matches = [item for item in matches if item.measurement_instance_id == instance_id]
+            matches = geometric_operand_matches(
+                measurements, plan, binding, operand,
+                instance_id=instance_id if operand.aggregation == "identity" else None,
+                # A truly unscoped series is shared only when routing does not
+                # require a named physical instance. Aggregate inputs stay whole.
+                share_unscoped=not (binding.evaluation_gate_json is not None or
+                                   (binding.rule_selection or {}).get("appearance_conditions")),
+            )
         else:
             matches = sorted(
                 (

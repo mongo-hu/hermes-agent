@@ -34,6 +34,7 @@ class ProcessPlan:
     ontology_snapshot_id: str = ""
     ontology_snapshot_sha256: str = ""
     skipped_checks: list[SkippedCheck] = field(default_factory=list)
+    report_catalog: dict[str, Any] | None = None
 
 
 @dataclass(frozen=True)

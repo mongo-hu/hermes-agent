@@ -8,7 +8,7 @@ from threading import Event
 
 import pytest
 
-from tools.dfm.contracts import ProjectManifest
+from tools.dfm.contracts import FeatureRecord, PlanRecord, ProjectManifest, ReviewGroupRecord, RunRecord, RunStatus
 from tools.dfm.errors import DFMError, ManifestCommitError
 from tools.dfm.project import manifest as module
 from tools.dfm.project.manifest import ManifestStore
@@ -16,6 +16,39 @@ from tools.dfm.project.manifest import ManifestStore
 
 def project():
     return ProjectManifest("project-memory", "part", "now", "now")
+
+
+def test_review_acceptance_journals_only_status_and_replays_without_losing_geometry(tmp_path, monkeypatch):
+    store = ManifestStore(tmp_path)
+    group = ReviewGroupRecord("review", "ordinary_structure", ["wall"], "a" * 64, "user", "pending_review", "now")
+    feature = FeatureRecord("wall", "main_wall", [], 1, properties={"geometry_refs": [{"kind": "face", "index": 3}]})
+    store.save(replace(project(), features=[feature], review_groups=[group], capabilities={"untouched": [1, 2]}))
+    def no_full_serialization(*args, **kwargs):
+        pytest.fail("Status-only confirmation must not serialize the full manifest")
+    monkeypatch.setattr(ProjectManifest, "to_dict", no_full_serialization)
+    accepted = store.confirm_review_groups({"review": "a" * 64}, "accepted", "snapshot", expected_revision=0)
+    assert accepted.features[0].status == "confirmed"
+    assert "geometry_refs" not in store.journal_path.read_text(encoding="utf-8")
+    accepted.features[0].properties["geometry_refs"].clear()
+    with module._LOCKS_GUARD:
+        module._STATES.pop(store.path, None)
+    restored = store.load()
+    assert restored.features[0].properties == feature.properties
+    assert restored.review_groups[0].status == "confirmed"
+    assert restored.capabilities["untouched"] == [1, 2]
+
+
+def test_failed_review_status_commit_preserves_pending_baseline(tmp_path, monkeypatch):
+    store = ManifestStore(tmp_path)
+    group = ReviewGroupRecord("review", "surface_attribute", ["attribute"], "a" * 64, "user", "pending_review", "now")
+    store.save(replace(project(), review_groups=[group]))
+    def fail_append(*args, **kwargs):
+        raise OSError("disk unavailable")
+    monkeypatch.setattr(module.journal, "append", fail_append)
+    with pytest.raises(ManifestCommitError):
+        store.confirm_review_groups({"review": "a" * 64}, "accepted", "snapshot", expected_revision=0)
+    assert store.load().review_groups == [group]
+    assert store.load().revision == 0
 
 
 def test_repeated_instances_read_committed_memory_without_reading_json(tmp_path, monkeypatch):
@@ -43,6 +76,93 @@ def test_reads_and_save_arguments_cannot_mutate_the_committed_state(tmp_path):
     read = store.load()
     read.capabilities["test"]["value"].append(3)
     assert store.load().capabilities == {"test": {"value": [1]}}
+
+
+def test_detached_revisions_preserve_unknown_data_and_internal_aliases(tmp_path):
+    store = ManifestStore(tmp_path)
+    values = {"future": [{"list": [None, True, 17, 0.125, "测试"]}]}
+    plan = PlanRecord("p", "step", ["a"], "ready", "now", report_metadata=values)
+    run = RunRecord("r", "a", "1", RunStatus.RUNNING, "now", "now",
+                    plan_snapshot={"report_metadata": values})
+    store.save(replace(project(), plans=[plan], runs=[run]))
+    values["future"].clear()
+
+    first = store.load()
+    metadata = first.plans[0].report_metadata
+    assert metadata is first.runs[0].plan_snapshot["report_metadata"]
+    assert first.runs[0].status is RunStatus.RUNNING
+    metadata["future"].clear()
+    committed = store.update(lambda current: replace(
+        current, runs=[replace(current.runs[0], heartbeat_at="later")]))
+    committed.runs[0].plan_snapshot["report_metadata"]["future"].clear()
+    for cached in (True, False):
+        if not cached:
+            with module._LOCKS_GUARD:
+                module._STATES.pop(store.path, None)
+        read = store.load()
+        assert read.revision == 1 and read.runs[0].heartbeat_at == "later"
+        for current in (read.plans[0].report_metadata, read.runs[0].plan_snapshot["report_metadata"]):
+            assert current["future"][0]["list"] == [None, True, 17, 0.125, "测试"]
+        read.runs[0].plan_snapshot["report_metadata"]["future"].clear()
+        assert store.load().runs[0].plan_snapshot["report_metadata"]["future"]
+
+
+def test_failed_transform_keeps_nested_mutations_private(tmp_path):
+    store = ManifestStore(tmp_path)
+    store.save(replace(project(), capabilities={"future": {"extra": (["a"],)}}))
+
+    def fail(current):
+        current.capabilities["future"]["extra"][0].append("discard")
+        raise ValueError("aborted")
+
+    with pytest.raises(ValueError, match="aborted"):
+        store.update(fail)
+    assert store.load().capabilities["future"]["extra"] == (["a"],)
+    assert store.load().revision == 0
+
+
+def test_small_update_does_not_serialize_unchanged_cad_and_replays_after_cache_loss(tmp_path, monkeypatch):
+    store = ManifestStore(tmp_path)
+    store.save(replace(project(), capabilities={"cad": {"values": list(range(100))}}))
+    original = ProjectManifest.to_dict
+    def selected_only(current, *, fields=None):
+        assert fields is not None and "capabilities" not in fields
+        return original(current, fields=fields)
+    monkeypatch.setattr(ProjectManifest, "to_dict", selected_only)
+    store.update(lambda current: replace(current, name="accepted"))
+    with module._LOCKS_GUARD:
+        module._STATES.pop(store.path, None)
+    loaded = store.load()
+    assert loaded.name == "accepted" and loaded.capabilities["cad"]["values"] == list(range(100))
+
+
+def test_in_place_transform_is_durable_and_failure_does_not_mutate_baseline(tmp_path):
+    store = ManifestStore(tmp_path)
+    store.save(replace(project(), capabilities={"nested": [1]}))
+    def accepted(current):
+        current.capabilities["nested"].append(2)
+        return current
+    returned = store.update(accepted)
+    returned.capabilities["nested"].append(9)
+    with module._LOCKS_GUARD:
+        module._STATES.pop(store.path, None)
+    assert store.load().capabilities == {"nested": [1, 2]}
+    def rejected(current):
+        current.capabilities["nested"].append(3)
+        raise ValueError("reject")
+    with pytest.raises(ValueError):
+        store.update(rejected)
+    assert store.load().capabilities == {"nested": [1, 2]}
+
+
+def test_read_projection_detaches_all_values_and_uses_current_revision(tmp_path):
+    store = ManifestStore(tmp_path)
+    store.save(replace(project(), capabilities={"nested": [1]}))
+    view = store._read_projection(lambda current: {"revision": current.revision, "data": current.capabilities})
+    view["data"]["nested"].append(2)
+    assert store.load().capabilities == {"nested": [1]}
+    store.update(lambda current: replace(current, name="changed"))
+    assert store._read_projection(lambda current: {"revision": current.revision}) == {"revision": 1}
 
 
 def test_atomic_external_write_invalidates_memory_and_enforces_revision(tmp_path):

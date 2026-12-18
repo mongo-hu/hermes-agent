@@ -3,12 +3,13 @@ import { type FormEvent, useCallback, useEffect, useMemo, useRef, useState } fro
 
 import { openDfmViewerWindow } from '@/lib/dfm-viewer-window'
 import { continueDfmReview, type DfmContinuationInput, reviewReadyForContinuation } from '@/lib/dfm-continuation'
-import { $clarifyRequest, type ClarifyRequest, clearClarifyRequest, type DfmClarificationBatchContext, type DfmClarificationItem } from '@/store/clarify'
+import { $clarifyRequest, type ClarifyRequest, clearClarifyRequest, type DfmClarificationBatchContext, type DfmClarificationItem, readDfmClarificationBatch, setClarifyRequest } from '@/store/clarify'
 import type { DfmViewerTarget } from '@/store/dfm-viewer'
 import { $gateway } from '@/store/gateway'
 import { $activeSessionId, $busy, $selectedStoredSessionId } from '@/store/session'
 
 import { DfmAnnotationEditor } from './dfm-annotation-editor'
+import { useClarificationDraft } from './dfm-clarification-draft'
 import type { CanvasMenuPoint } from './dfm-canvas-menus'
 import type { DirectionAxisState } from './dfm-direction-axis'
 import { DfmDirectionEditor, type DirectionDraft } from './dfm-direction-editor'
@@ -23,7 +24,7 @@ import { DfmObjectMenu, type ObjectMenuItem } from './dfm-object-menu'
 import type { ReviewNavigation } from './dfm-review'
 import { type AnnotationKind, confirmedFeatureIds, type ReviewAnnotation, type ReviewContext, type ReviewGroup, type ReviewScope } from './dfm-review'
 import { parseDirectionVector, reviewBuckets, reviewEditTimeout, reviewGeometry, scopeDisplayGeometry } from './dfm-review'
-import { captureReviewEdit, isReviewConflict, type ReviewEditBase, reviewEditUnchanged } from './dfm-review-edits'
+import { canFinishDirectionLocally, captureReviewEdit, formingScopeModified, geometryRefsEqual, isReviewConflict, type ReviewEditBase, reviewEditUnchanged } from './dfm-review-edits'
 import { DfmReviewPanel, type DfmReviewPanelActions, type DfmScopePreparation, removableObjectReviewGroup } from './dfm-review-panel'
 import { resolveReviewDisplayRefs, type TopologyEdge } from './dfm-viewer-geometry'
 import {
@@ -167,12 +168,20 @@ export function DfmClarificationPanel({
 }) {
   const gateway = useStore($gateway)
   const context = request.context as DfmClarificationBatchContext
-  const [answers, setAnswers] = useState<Record<string, string>>({})
+  const draftSessionId = useStore($selectedStoredSessionId) || request.sessionId || ''
+  const draft = useClarificationDraft(request, draftSessionId)
+  const { answers, setAnswers } = draft
   const [inheritedFeatureIds, setInheritedFeatureIds] = useState<Set<string>>(new Set())
   const [openFeatureKinds, setOpenFeatureKinds] = useState<Set<string>>(new Set())
   const [error, setError] = useState('')
   const [submitting, setSubmitting] = useState(false)
+  const [refreshing, setRefreshing] = useState(false)
+  const [needsRefresh, setNeedsRefresh] = useState(false)
   const questionsRef = useRef<HTMLDivElement>(null)
+  const currentRequest = useRef(request)
+  currentRequest.current = request
+  const mounted = useRef(true)
+  useEffect(() => { mounted.current = true; return () => { mounted.current = false } }, [])
 
   const featureById = useMemo(
     () => new Map(features.map((feature, index) => [feature.feature_id, { feature, index }] as const)),
@@ -242,10 +251,11 @@ export function DfmClarificationPanel({
   }, [context.items, featureById, priorityFeatureId])
 
   useEffect(() => {
-    setAnswers({})
     setInheritedFeatureIds(new Set())
     setError('')
     setSubmitting(false)
+    setRefreshing(false)
+    setNeedsRefresh(false)
   }, [request.requestId])
 
   useEffect(() => {
@@ -329,7 +339,7 @@ export function DfmClarificationPanel({
     async (event: FormEvent<HTMLFormElement>) => {
       event.preventDefault()
 
-      if (!gateway || !allAnswered || submitting) {
+      if (!gateway || !allAnswered || submitting || refreshing || needsRefresh || draft.canRestorePrevious || (draft.reviewCount > 0 && !draft.reviewConfirmed)) {
         return
       }
 
@@ -354,14 +364,54 @@ export function DfmClarificationPanel({
         if (response?.ok === false) {
           throw new Error('补充信息未提交，请重试。')
         }
+        draft.clear()
         clearClarifyRequest(request.requestId, request.sessionId)
       } catch (cause) {
-        setError(cause instanceof Error ? cause.message : String(cause))
-        setSubmitting(false)
+        if (mounted.current && currentRequest.current.requestId === request.requestId) {
+          const message = cause instanceof Error ? cause.message : String(cause)
+          const stale = /DFM review changed|Refresh the DFM form|dfm_review_stale/i.test(message)
+          setError(stale ? '特征审核已更新，本次未提交。请重新读取待答问题，核对保留的填写后再提交。' : message)
+          setNeedsRefresh(stale)
+          setSubmitting(false)
+        }
       }
     },
-    [allAnswered, answers, context, gateway, request.requestId, request.sessionId, submitting]
+    [allAnswered, answers, context, gateway, request, submitting, refreshing, needsRefresh, draft]
   )
+
+  const refreshQuestions = async () => {
+    if (!gateway || submitting || refreshing) {return}
+    setRefreshing(true)
+    try {
+      const result = await gateway.request<{ pending_clarify?: unknown }>('clarify.refresh', {
+        request_id: request.requestId, session_id: request.sessionId
+      }, 120_000)
+      if (!mounted.current || currentRequest.current !== request) {return}
+      const pending = result?.pending_clarify as Record<string, unknown> | undefined
+      const nextContext = readDfmClarificationBatch(pending?.context)
+      const rawContext = pending?.context as Record<string, unknown> | undefined
+      if (!pending || pending.request_id !== request.requestId || pending.session_id !== request.sessionId ||
+          typeof pending.question !== 'string' || !nextContext || nextContext.projectId !== context.projectId ||
+          !nextContext.snapshotId || !Number.isInteger(nextContext.revision) || !Array.isArray(rawContext?.items) ||
+          rawContext.items.length !== nextContext.items.length) {
+        throw new Error('未能取得当前工程的有效待答表单，原填写已保留。')
+      }
+      setClarifyRequest({
+        requestId: request.requestId, sessionId: request.sessionId, question: pending.question,
+        choices: Array.isArray(pending.choices) ? pending.choices.filter((choice): choice is string => typeof choice === 'string') : null,
+        context: nextContext
+      })
+      setInheritedFeatureIds(new Set())
+      setNeedsRefresh(false)
+      setError('')
+    } catch (cause) {
+      if (mounted.current && currentRequest.current === request) {
+        setError(`${cause instanceof Error ? cause.message : String(cause)} 原填写已保留，可重试读取。`)
+      }
+    } finally {
+      if (mounted.current && currentRequest.current.requestId === request.requestId) {setRefreshing(false)}
+    }
+  }
 
   const renderQuestion = (item: DfmClarificationItem) => {
     const answered = Boolean(answers[item.clarificationId]?.trim())
@@ -388,7 +438,7 @@ export function DfmClarificationPanel({
         {item.choices.length > 0 ? (
           <select
             className="min-w-0 rounded-md border border-white/10 bg-[#10151d] px-2 py-1.5 text-[11px] text-slate-100 outline-none focus:border-cyan-400/60"
-            disabled={submitting}
+            disabled={submitting || refreshing || draft.canRestorePrevious}
             onChange={event => setAnswers(current => ({ ...current, [item.clarificationId]: event.target.value }))}
             value={answers[item.clarificationId] ?? ''}
           >
@@ -402,7 +452,7 @@ export function DfmClarificationPanel({
         ) : (
           <input
             className="min-w-0 rounded-md border border-white/10 bg-[#10151d] px-2 py-1.5 text-[11px] text-slate-100 outline-none placeholder:text-slate-600 focus:border-cyan-400/60"
-            disabled={submitting}
+            disabled={submitting || refreshing || draft.canRestorePrevious}
             onChange={event => setAnswers(current => ({ ...current, [item.clarificationId]: event.target.value }))}
             placeholder="请输入"
             value={answers[item.clarificationId] ?? ''}
@@ -426,7 +476,7 @@ export function DfmClarificationPanel({
             </span>
             <button
               className="rounded-md border border-cyan-300/20 bg-cyan-500/10 px-2 py-1 text-[10px] text-cyan-100 hover:bg-cyan-500/20 disabled:cursor-not-allowed disabled:opacity-40"
-              disabled={pendingDefaults === 0 || submitting}
+              disabled={pendingDefaults === 0 || submitting || refreshing || draft.canRestorePrevious}
               onClick={fillAllDefaults}
               type="button"
             >
@@ -524,7 +574,7 @@ export function DfmClarificationPanel({
                             </span>
                             <button
                               className="shrink-0 rounded-md border border-cyan-300/20 bg-cyan-500/10 px-2 py-1 text-[9px] text-cyan-100 hover:bg-cyan-500/20 disabled:cursor-not-allowed disabled:opacity-40"
-                              disabled={!sourceReady || submitting}
+                              disabled={!sourceReady || submitting || refreshing || draft.canRestorePrevious}
                               onClick={() => inheritFeatureType(typeGroup.instances)}
                               type="button"
                             >
@@ -595,10 +645,25 @@ export function DfmClarificationPanel({
 
       <div className="border-t border-white/10 pt-2">
         {error && <p className="mb-2 text-[10px] text-red-200" role="alert">{error}</p>}
+        {draft.notice && <p className="mb-2 text-[10px] text-cyan-100" role="status">{draft.notice}</p>}
+        {draft.storageError && <p className="mb-2 text-[10px] text-amber-200" role="alert">本地草稿保存失败，当前填写仍保留在窗口中，请勿关闭或刷新窗口。</p>}
+        {draft.canRestorePrevious && <button type="button" className="mb-2 rounded border border-cyan-300/30 px-2 py-1 text-[11px] text-cyan-100"
+          disabled={submitting || refreshing} onClick={draft.restorePrevious}>恢复该工程上次草稿</button>}
+        {draft.canRestorePrevious && <button type="button" className="mb-2 ml-2 rounded border border-white/20 px-2 py-1 text-[11px] text-slate-200"
+          disabled={submitting || refreshing} onClick={draft.discardPrevious}>使用新表单（不恢复旧草稿）</button>}
+        {draft.reviewCount > 0 && <label className="mb-2 flex items-start gap-2 text-[11px] text-amber-100">
+          <input type="checkbox" checked={draft.reviewConfirmed} disabled={submitting || refreshing}
+            onChange={event => draft.setReviewConfirmed(event.target.checked)} />
+          已按最新特征重新核对保留的 {draft.reviewCount} 项
+        </label>}
+        {error && <button type="button" className="mb-2 rounded border border-cyan-300/30 px-2 py-1 text-[11px] text-cyan-100"
+          disabled={!gateway || submitting || refreshing} onClick={() => void refreshQuestions()}>
+          {refreshing ? '正在读取当前待答问题…' : '重新读取当前待答问题（保留未变化的填写）'}
+        </button>}
         {!gateway && <p className="mb-2 text-[10px] text-amber-200" role="status">分析服务尚未连接，连接后可提交。</p>}
         <button
           className="w-full rounded-md bg-cyan-500/20 px-3 py-2 text-[11px] font-medium text-cyan-50 hover:bg-cyan-500/30 disabled:cursor-not-allowed disabled:opacity-40"
-          disabled={!gateway || !allAnswered || submitting}
+          disabled={!gateway || !allAnswered || submitting || refreshing || needsRefresh || draft.canRestorePrevious || (draft.reviewCount > 0 && !draft.reviewConfirmed)}
           type="submit"
         >
           {submitting ? '提交中…' : `提交全部并继续分析（${answeredCount}/${context.items.length}）`}
@@ -1411,6 +1476,10 @@ export function DfmViewerPane({ embedded = false, showPopout = embedded, target,
     }
   }, [savingFeature, preparingReview, editingGeometry, prepareReviewForEdit, highlightReview, axisOrigins, projectId])
 
+  const directionBaseline = directionDraft && latestReviewContext?.forming_scopes.find(scope => scope.forming_scope_id === directionDraft.scope.forming_scope_id)
+  const directionModified = !directionDraft || !directionBaseline || formingScopeModified(
+    directionBaseline, directionDraft.scope, directionDraft.text, directionDraft.mechanismKind)
+
   const saveDirectionEdit = async (action: 'stage' | 'confirm' = 'stage') => {
     if (!directionDraft || !projectId || savingFeature || editConflict) {return}
     const vector = parseDirectionVector(directionDraft.text)
@@ -1423,6 +1492,19 @@ export function DfmViewerPane({ embedded = false, showPopout = embedded, target,
       return
     }
 
+    if (canFinishDirectionLocally(directionBaseline ?? directionDraft.scope, directionModified, action)) {
+      // Axis origin belongs to this view; it does not change the calculation direction.
+      setAxisOrigins(previous => directionDraft.origin ? { ...previous, [directionDraft.scope.forming_scope_id]: directionDraft.origin } :
+        Object.fromEntries(Object.entries(previous).filter(([id]) => id !== directionDraft.scope.forming_scope_id)))
+      setDirectionDraft(null)
+      setEditingScopeId(null)
+      setDraftFaceIndices(null)
+      editBase.current = null
+      setReviewNotice('方案内容未改变，保留原确认和计算结果。')
+
+      return
+    }
+
     setSavingFeature(true)
     setDirectionError('')
 
@@ -1431,8 +1513,9 @@ export function DfmViewerPane({ embedded = false, showPopout = embedded, target,
         path: `/api/dfm/projects/${encodeURIComponent(projectId)}/discovery/review/direction`, method: 'POST',
         timeoutMs,
         body: { action, forming_scope_id: directionDraft.scope.forming_scope_id, draw_direction: vector,
-          mechanism_kind: directionDraft.mechanismKind, geometry_refs: directionDraft.scope.geometry_refs,
-          undercut_geometry_refs: directionDraft.scope.undercut_geometry_refs,
+          ...(directionBaseline?.mechanism_kind === directionDraft.mechanismKind ? {} : { mechanism_kind: directionDraft.mechanismKind }),
+          ...(geometryRefsEqual(directionBaseline?.geometry_refs, directionDraft.scope.geometry_refs) ? {} : { geometry_refs: directionDraft.scope.geometry_refs }),
+          ...(geometryRefsEqual(directionBaseline?.undercut_geometry_refs, directionDraft.scope.undercut_geometry_refs) ? {} : { undercut_geometry_refs: directionDraft.scope.undercut_geometry_refs }),
           ...pins }
       }))
 
@@ -1473,6 +1556,7 @@ export function DfmViewerPane({ embedded = false, showPopout = embedded, target,
     : activeDirectionScope?.mode === 'local' ? activeDirectionScope : null
 
   const directionEditor = directionDraft && <DfmDirectionEditor busy={savingFeature} draft={directionDraft}
+    modified={directionModified}
     error={directionError} faceRole={editingScopeId ? editingScopeRole : null}
     onCancel={() => {
       setDirectionDraft(null); setEditingScopeId(null); setDraftFaceIndices(null)
@@ -1508,6 +1592,16 @@ export function DfmViewerPane({ embedded = false, showPopout = embedded, target,
       if (geometryRefs.some(ref => !ref?.input_sha256 || !ref.topology_snapshot_id || !ref.entity_id))
         {throw new Error('选择中包含无法验证拓扑身份的面，请刷新后重试。')}
 
+      const originalAnnotation = latestReviewContext?.annotations.find(row => row.annotation_id === editingAnnotation?.annotation_id)
+      const originalRefs = editingAnnotation ? originalAnnotation?.geometry_refs : editingFeatureBaseline?.geometry_refs
+      if (originalRefs && geometryRefsEqual(originalRefs, geometryRefs as GeometryReference[]) &&
+        (!editingAnnotation || (originalAnnotation?.kind === editingAnnotation.kind && originalAnnotation.value === editingAnnotation.value))) {
+        cancelFeatureEdit()
+        setReviewNotice('内容未改变，保留原确认和计算结果。')
+
+        return
+      }
+
       const result = await withCurrentReview((pins, timeoutMs) => window.hermesDesktop.api<{ revision: number; geometry_refs?: GeometryReference[]; unchanged?: boolean; viewer_manifest?: string | null }>({
         path: `/api/dfm/projects/${encodeURIComponent(projectId)}/discovery/${editingAnnotation ? 'annotations' : `features/${encodeURIComponent(editingFeatureId!)}`}`,
         method: 'PATCH',
@@ -1518,9 +1612,8 @@ export function DfmViewerPane({ embedded = false, showPopout = embedded, target,
               annotations: [
                 {
                   annotation_id: editingAnnotation.annotation_id,
-                  kind: editingAnnotation.kind,
-                  value: editingAnnotation.value,
-                  geometry_refs: geometryRefs
+                  ...(originalAnnotation?.value === editingAnnotation.value ? {} : { value: editingAnnotation.value }),
+                  ...(geometryRefsEqual(originalAnnotation?.geometry_refs, geometryRefs as GeometryReference[]) ? {} : { geometry_refs: geometryRefs })
                 }
               ]
             }
@@ -1583,6 +1676,9 @@ export function DfmViewerPane({ embedded = false, showPopout = embedded, target,
     editConflict,
     draftFaceIndices,
     editingFeatureId,
+    editingFeatureBaseline,
+    latestReviewContext,
+    cancelFeatureEdit,
     editingAnnotation,
     projectRevision,
     projectId,
@@ -1638,6 +1734,10 @@ export function DfmViewerPane({ embedded = false, showPopout = embedded, target,
   )
 
   const editedFeature = editingFeatureBaseline
+  const annotationBaseline = latestReviewContext?.annotations.find(row => row.annotation_id === editingAnnotation?.annotation_id)
+  const annotationModified = !annotationBaseline || editingAnnotation?.value !== annotationBaseline.value ||
+    draftFaceIndices?.size !== annotationBaseline.geometry_refs.length ||
+    annotationBaseline.geometry_refs.some(ref => !draftFaceIndices?.has(ref.index))
   const originalEditedFaces = resolveGeometryRefFaceIndices(editedFeature?.geometry_refs)
 
   const featureResults = ((manifest?.features?.length ?? 0) === 0 ? (
@@ -2053,6 +2153,7 @@ export function DfmViewerPane({ embedded = false, showPopout = embedded, target,
                 busy={savingFeature}
                 faceCount={draftFaceIndices?.size ?? 0}
                 identity={editingAnnotation.annotation_id}
+                modified={annotationModified}
                 onCancel={cancelFeatureEdit}
                 onSave={() => void saveFeatureEdit()}
                 onValue={value => setEditingAnnotation(current => (current ? { ...current, value } : null))}

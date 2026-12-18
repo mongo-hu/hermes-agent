@@ -3,6 +3,9 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from collections import OrderedDict
+from functools import cached_property
+from threading import RLock
 import math
 from typing import Any, Iterable
 
@@ -51,6 +54,61 @@ class ProjectedScene:
 
     rows: tuple[ProjectedTriangle, ...]
     all_xy: tuple[Point2, ...]
+
+    @cached_property
+    def xy_bounds(self):
+        return (min(p[0] for p in self.all_xy), min(p[1] for p in self.all_xy),
+                max(p[0] for p in self.all_xy), max(p[1] for p in self.all_xy))
+
+    @cached_property
+    def rows_by_key(self):
+        return {row.key: (index, row) for index, row in enumerate(self.rows)}
+
+    @cached_property
+    def raster_layers(self):
+        # Disposable neutral model layers; overlays are always drawn on copies.
+        return OrderedDict()
+
+    @cached_property
+    def mesh_atlases(self):
+        return OrderedDict()
+
+    @cached_property
+    def render_lock(self):
+        return RLock()
+
+    @cached_property
+    def _spatial_grid(self):
+        low_x, low_y, high_x, high_y = self.xy_bounds
+        sx, sy = max(high_x - low_x, 1e-12), max(high_y - low_y, 1e-12)
+        bins = [[] for _ in range(32 * 32)]
+        def column(x): return max(0, min(31, math.floor((x - low_x) * 32 / sx)))
+        def line(y): return max(0, min(31, math.floor((y - low_y) * 32 / sy)))
+        for index, row in enumerate(self.rows):
+            xs, ys = zip(*row.projected)
+            for y in range(line(min(ys)), line(max(ys)) + 1):
+                for x in range(column(min(xs)), column(max(xs)) + 1):
+                    bins[y * 32 + x].append(index)
+        return bins
+
+    def visible_rows(self, minimum_x, minimum_y, maximum_x, maximum_y):
+        """Return a conservative viewport selection in original painter order."""
+        if not self.rows:
+            return ()
+        low_x, low_y, high_x, high_y = self.xy_bounds
+        if maximum_x < low_x or maximum_y < low_y or minimum_x > high_x or minimum_y > high_y:
+            return ()
+        if minimum_x <= low_x and minimum_y <= low_y and maximum_x >= high_x and maximum_y >= high_y:
+            return self.rows
+        sx, sy = max(high_x - low_x, 1e-12), max(high_y - low_y, 1e-12)
+        def column(x): return max(0, min(31, math.floor((x - low_x) * 32 / sx)))
+        def line(y): return max(0, min(31, math.floor((y - low_y) * 32 / sy)))
+        indices = set()
+        bins = self._spatial_grid
+        for y in range(line(minimum_y), line(maximum_y) + 1):
+            for x in range(column(minimum_x), column(maximum_x) + 1):
+                indices.update(bins[y * 32 + x])
+        return tuple(self.rows[index] for index in sorted(indices))
 
 
 @dataclass(frozen=True)
@@ -183,13 +241,14 @@ def plan_evidence_views(
     max_markers_per_image: int,
     viewport: tuple[int, int] = (1376, 638),
     minimum_patch_pixels: int = 24,
+    candidate_views: list[dict[str, Any]] | None = None,
 ) -> list[EvidenceViewPlan]:
     """Cover every patch with a small deterministic set of readable views."""
 
     if not patches:
         return []
     marker_limit = max(1, max_markers_per_image)
-    candidates = _candidate_views(prepared, patches, pull_direction)
+    candidates = _candidate_views(prepared, patches, pull_direction) if candidate_views is None else candidate_views
     patches_by_id = {
         str(patch.get("patch_id") or ""): patch
         for patch in patches

@@ -213,7 +213,10 @@ def test_reference_wall_review_unlocks_only_its_g_and_resumes_the_same_native_ru
         from tools.dfm.analyzers import occt as occt_module
         native_batch = occt_module.next_geometric_batch
         from tools.dfm.runtime import jobs as jobs_module
-        bounded_batch = lambda *args, **kwargs: native_batch(*args, **kwargs, max_requests=2)
+        # This fault-injection scenario intentionally splits requests so the
+        # second response can fail after an earlier conclusion was published.
+        bounded_batch = lambda *args, **kwargs: native_batch(*args, **{
+            **kwargs, "max_requests": 2, "preserve_feature_groups": False})
         monkeypatch.setattr(occt_module, "next_geometric_batch", bounded_batch)
         monkeypatch.setattr(jobs_module, "next_geometric_batch", bounded_batch)
     service = DFMService(

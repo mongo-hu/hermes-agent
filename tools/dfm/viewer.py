@@ -372,7 +372,7 @@ def materialize_viewer_manifest(
         "features": features,
     }
     output_path.write_text(
-        json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8"
+        json.dumps(payload, ensure_ascii=False, separators=(",", ":")), encoding="utf-8"
     )
     return ArtifactRecord(
         f"artifact_{run_id}_dfm_viewer",
@@ -419,7 +419,7 @@ def materialize_preview_manifest(
         "features": [],
     }
     output_path.write_text(
-        json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8"
+        json.dumps(payload, ensure_ascii=False, separators=(",", ":")), encoding="utf-8"
     )
     return ArtifactRecord(
         f"artifact_{run_id}_dfm_viewer",
@@ -534,6 +534,6 @@ def materialize_discovery_viewer_manifest(
         "features": features,
     }
     output_path.write_text(
-        json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8"
+        json.dumps(payload, ensure_ascii=False, separators=(",", ":")), encoding="utf-8"
     )
     return output_path

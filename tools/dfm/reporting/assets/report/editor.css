@@ -1,0 +1,29 @@
+/* Spec 5.6 inline editing & Spec 5.7 print export dialog. */
+.rp [data-edit-path],.rp [contenteditable]{white-space:pre-wrap;overflow-wrap:anywhere;outline-offset:3px;min-width:0;border-radius:4px;transition:outline-color var(--duration-xs) var(--ease-out)}
+#measure .screen-only{display:none!important}
+.rp [contenteditable]:hover{outline:1px dashed var(--ink3);cursor:text}
+.rp [contenteditable]:focus{outline:1px dashed var(--accent);cursor:text}
+.rp [contenteditable][data-placeholder]:empty::before{content:attr(data-placeholder);color:var(--ink3);pointer-events:none}
+.rp .edit-add{position:absolute;right:0;bottom:0;z-index:8;font-size:calc(11*var(--u));padding:calc(2*var(--u)) calc(8*var(--u));border:1px dashed var(--rule);background:transparent;color:var(--ink2);border-radius:var(--r-ctl,8px);cursor:pointer;transition:border-color var(--duration-xs) var(--ease-out),color var(--duration-xs) var(--ease-out),background var(--duration-xs) var(--ease-out)}
+.rp .edit-add:hover:not(:disabled){border-color:var(--accent);color:var(--accent);background:var(--accent-t)}
+.rp .edit-add:focus-visible{outline:2px solid var(--accent);outline-offset:2px}
+.rp .report-edit-entries{position:absolute;right:0;bottom:calc(-18*var(--u));display:flex;gap:calc(8*var(--u));align-items:center;z-index:8}
+.rp .report-edit-entries .edit-add{position:static;font-size:calc(11*var(--u));line-height:1.25;padding:calc(1*var(--u)) calc(6*var(--u));min-height:calc(16*var(--u))}
+.rp .edit-add-inline{position:static;align-self:flex-start;margin-top:calc(6*var(--u))}
+.rp .narrative-section{position:relative;white-space:pre-wrap;overflow-wrap:anywhere}
+.rp .narrative-continuation{max-width:calc(900*var(--u));line-height:1.75}
+.rp .inline-draft-note{min-width:0}
+
+/* Export PDF dialog (Spec 5.7) - light & dark themes */
+.report-dialog-backdrop{position:fixed;inset:0;z-index:10025;background:rgba(23,32,42,.42);display:flex;align-items:center;justify-content:center;padding:24px}
+html[data-theme=dark] .report-dialog-backdrop{background:rgba(0,0,0,.64)}
+.report-print-help{width:min(520px,100%);background:#fff;color:var(--ink);border-radius:14px;box-shadow:0 20px 56px rgba(16,24,40,.24),0 0 0 1px var(--hair);padding:20px 24px;display:flex;flex-direction:column;gap:14px;font:13px/1.65 var(--sans)}
+html[data-theme=dark] .report-print-help{background:#181c1a;color:var(--ink);box-shadow:0 24px 64px rgba(0,0,0,.65),0 0 0 1px rgba(255,255,255,.1)}
+.report-print-help .rph-title{font-size:16px;font-weight:700;color:var(--ink);margin:0}
+.report-print-help .rph-desc{margin:0;color:var(--ink2);font-size:13px;line-height:1.7}
+.report-print-help .rph-opt{display:flex;align-items:flex-start;gap:8px;color:var(--ink);font-size:13px;cursor:pointer;user-select:none}
+.report-print-help .rph-opt input{margin-top:4px;accent-color:var(--accent);cursor:pointer}
+.report-print-help .rph-opt .rph-sub{display:block;font-size:11.5px;color:var(--ink3);margin-top:2px}
+.report-print-help .rph-actions{display:flex;justify-content:flex-end;gap:10px;margin-top:4px;padding-top:12px;border-top:1px solid var(--hair)}
+
+@media print{.screen-only,.edit-add,.report-edit-entries,.report-dialog-backdrop,.report-print-help{display:none!important}[contenteditable]{outline:0!important}}

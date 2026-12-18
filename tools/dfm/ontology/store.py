@@ -35,6 +35,8 @@ from ..contracts import (
     _expression_operand_aliases,
 )
 from ..errors import DFMError
+from ..geometry.capability_scope import geometric_feature_kinds
+from ..report_catalog import compile_report_catalog
 from .catalog_contract import (
     catalog_feature_kind,
     catalog_json_field,
@@ -113,12 +115,21 @@ _COMPARATORS = {
 }
 
 
-# Runtime-only routing from published measurement_context qualifiers to dedicated
-# Worker 3.4.2+ geometric IDs when the base capability does not declare those
-# context keys. Never mutates stored publications or their hashes.
+# These two wire forms measure the same location. Resolve them at runtime
+# without modifying stored publications or their hashes.
 _DEDICATED_CONTEXT_GEOMETRIC_IDS = {
     ("G_HOLLOW_BOSS_FILLET_BOTTOM_R", (("fillet_location", "hole_bottom"),)): "G_HOLLOW_BOSS_HOLE_BOTTOM_FILLET_R",
 }
+_CONTEXT_BY_DEDICATED_ID = {gid: key for key, gid in _DEDICATED_CONTEXT_GEOMETRIC_IDS.items()}
+
+
+def supported_operand_ids(bindings: Mapping[str, Mapping[str, Any]]) -> set[str]:
+    """Include legacy operands only when the Worker accepts their exact context."""
+    supported = set(bindings)
+    for legacy in _CONTEXT_BY_DEDICATED_ID.keys() - supported:
+        if _resolve_operand_capability(legacy, {}, bindings)[0] is not None:
+            supported.add(legacy)
+    return supported
 
 
 def _schema_bundle_tuple(version: str | None) -> tuple[int, ...] | None:
@@ -138,7 +149,13 @@ def _resolve_operand_capability(
     measurement_context = dict(raw_context) if isinstance(raw_context, Mapping) and raw_context else {}
     if geometric_bindings is None:
         return published_geometric_id, measurement_context, None
-    capability = geometric_bindings.get(published_geometric_id)
+    resolved_id = published_geometric_id
+    capability = geometric_bindings.get(resolved_id)
+    # OCCT-only builds expose the hole-bottom radius through fillet_location.
+    if capability is None and not measurement_context and resolved_id in _CONTEXT_BY_DEDICATED_ID:
+        resolved_id, options = _CONTEXT_BY_DEDICATED_ID[resolved_id]
+        capability = geometric_bindings.get(resolved_id)
+        measurement_context = dict(options)
     required_bundle = qualifiers.get("minimum_schema_bundle_version")
     if required_bundle is not None:
         actual_bundle = (
@@ -168,7 +185,7 @@ def _resolve_operand_capability(
         measurement_context,
         capability.get("context_schema", {}),
     ):
-        return published_geometric_id, measurement_context, None
+        return resolved_id, measurement_context, None
     # 2. Otherwise bridge known published measurement_context qualifiers to dedicated Worker G IDs.
     try:
         context_key = tuple(sorted((str(k), v) for k, v in measurement_context.items()))
@@ -272,6 +289,7 @@ class CompiledOntologyPlan:
     binding_selectors: dict[str, dict[str, dict[str, Any]]]
     accepted_fact_names: set[str]
     skipped_checks: list[SkippedCheck] = field(default_factory=list)
+    report_catalog: dict[str, Any] | None = None
 
 
 class LocalOntologyStore:
@@ -430,6 +448,7 @@ class LocalOntologyStore:
             instance_appearance_checks = self._instance_appearance_checks(connection)
             blocked_checks: set[str] = set()
             if self._geometric_binding_mode_configured:
+                supported = supported_operand_ids(self._geometric_bindings)
                 blocked_checks = {
                     str(row["subject_id"])
                     for row in connection.execute(
@@ -437,7 +456,7 @@ class LocalOntologyStore:
                         "WHERE predicate = 'USES_OPERAND'"
                     ).fetchall()
                     if str(row["object_id"]).startswith("G_")
-                    and str(row["object_id"]) not in self._geometric_bindings
+                    and str(row["object_id"]) not in supported
                 }
                 for check_id in tuple(blocked_checks):
                     rules = connection.execute(
@@ -456,7 +475,7 @@ class LocalOntologyStore:
                         if gate is not None:
                             expressions.append(gate["expression"])
                         aliases = set().union(*(_expression_operand_aliases(expression, binding_id=rule["rule_id"]) for expression in expressions))
-                        if all(operand_ids[alias] in self._geometric_bindings for alias in aliases):
+                        if all(operand_ids[alias] in supported for alias in aliases):
                             blocked_checks.remove(check_id)
                             break
             rows = connection.execute(
@@ -896,7 +915,8 @@ class LocalOntologyStore:
                 continue
             feature_kind = str(capability["feature_kind"])
             declared_feature_kinds = features_by_check.get(check_id, set())
-            if feature_kind != "*" and feature_kind not in declared_feature_kinds:
+            applicable_kinds = geometric_feature_kinds(capability)
+            if applicable_kinds is not None and not declared_feature_kinds.issubset(applicable_kinds):
                 raise DFMError(
                     "ontology_geometric_scope_mismatch",
                     "A published Check and Worker G capability disagree on feature kind.",
@@ -943,6 +963,7 @@ class LocalOntologyStore:
         requirements = self.fact_requirements(process)
         accepted = {item["name"] for item in requirements}
         with self._connect() as connection:
+            report_catalog = compile_report_catalog(connection, identity.to_dict())
             instance_appearance_checks = self._instance_appearance_checks(connection)
             factor_rows = connection.execute(
                 "SELECT concept_id, properties_json FROM ontology_concept "
@@ -1083,6 +1104,7 @@ class LocalOntologyStore:
             binding_selectors=selectors,
             accepted_fact_names=accepted,
             skipped_checks=skipped,
+            report_catalog=report_catalog,
         )
 
     @contextmanager
@@ -2248,7 +2270,8 @@ class LocalOntologyStore:
                     **({"measurement_context": fixed_context} if fixed_context else {}),
                 }
             feature_kind = str(capability_binding["feature_kind"])
-            if feature_kind != "*" and feature_kind not in published_feature_kinds:
+            applicable_kinds = geometric_feature_kinds(capability_binding)
+            if applicable_kinds is not None and not set(published_feature_kinds).issubset(applicable_kinds):
                 cls._invalid(
                     "A published Check and Worker G capability disagree on feature kind.",
                     {

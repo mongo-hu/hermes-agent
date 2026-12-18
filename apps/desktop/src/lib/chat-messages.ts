@@ -81,6 +81,9 @@ export type GatewayEventPayload = {
   run_id?: string
   viewer_manifest?: string
   report_html?: string
+  report_fact_html?: string
+  stage?: string
+  percent?: number
   // moa.reference / moa.aggregating (Mixture of Agents per-model relay)
   label?: string
   index?: number

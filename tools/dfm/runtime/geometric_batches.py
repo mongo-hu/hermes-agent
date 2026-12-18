@@ -8,9 +8,13 @@ import math
 from typing import Collection
 
 from ..contracts import PlanFragmentRecord, PlanRecord
+from ..geometry.automatic_results import CORE_KINDS, THIN_STEEL_GEOMETRICS
 
 
 MAX_BATCH_REQUESTS = 8
+DEFAULT_COMPUTE_BATCH_REQUESTS = 64
+_FINAL_SCAN_IDS = frozenset(identity for kind, identities in THIN_STEEL_GEOMETRICS.items()
+                            if kind not in CORE_KINDS for identity in identities)
 
 
 def request_key(
@@ -37,6 +41,12 @@ def _keys(fragment: PlanFragmentRecord) -> set[tuple[str, str, str]]:
         for item in fragment.items
         for geometric_id in item.geometric_ids
     }
+
+
+def _review_context(plan: PlanRecord, fragment: PlanFragmentRecord) -> dict:
+    # Execution sees the snapshot's accepted state. Dependency/invalidation
+    # records stay narrow on each fragment and need not split transport jobs.
+    return plan.snapshot_review_approvals.get(fragment.snapshot_id, fragment.review_approvals)
 
 
 @dataclass(frozen=True)
@@ -93,11 +103,12 @@ def next_geometric_batch(
     *,
     selected: Collection[str] | None = None,
     max_requests: int | None = None,
+    preserve_feature_groups: bool = False,
 ) -> GeometricBatch | None:
-    """Merge all ready requests for one snapshot and capability version.
+    """Select transport work without splitting a Feature/context calculation group.
 
-    An explicit budget is available for bounded consumers and failure-injection tests;
-    production leaves it unset so Worker can plan shared calculations before solving.
+    Explicit legacy budgets remain available to individual bounded consumers.
+    Production groups use a soft budget: an indivisible group may exceed it.
     """
     if max_requests is not None and max_requests < 1:
         raise ValueError("A Geometric batch requires a positive request budget")
@@ -112,12 +123,46 @@ def next_geometric_batch(
     if not ready:
         return None
     if max_requests is None:
+        max_requests = DEFAULT_COMPUTE_BATCH_REQUESTS
+        preserve_feature_groups = True
+    if preserve_feature_groups:
         seed = ready[0]
-        return GeometricBatch(seed.snapshot_id, tuple(
-            fragment for fragment in ready
+        candidates = [fragment for fragment in ready
             if fragment.snapshot_id == seed.snapshot_id
             and fragment.capability_version == seed.capability_version
-        ))
+            and _review_context(plan, fragment) == _review_context(plan, seed)
+        ]
+        parent = list(range(len(candidates)))
+        def root(index):
+            while parent[index] != index:
+                parent[index] = parent[parent[index]]
+                index = parent[index]
+            return index
+        owners = {}
+        for index, fragment in enumerate(candidates):
+            for feature_id, geometric_id, context in _keys(fragment):
+                # Thin-steel scan consumers are deferred as a distinct phase;
+                # other Gs of the same Feature/context share one physical batch.
+                cohort = (feature_id, context, geometric_id in _FINAL_SCAN_IDS)
+                previous = owners.setdefault(cohort, index)
+                parent[root(index)] = root(previous)
+        groups = {}
+        for index, fragment in enumerate(candidates):
+            groups.setdefault(root(index), []).append(fragment)
+        # Classify complete connected groups, including multi-G fragments. A
+        # mixed fragment must not split shared consumers across ordinary/final
+        # phases or submit their same physical request twice.
+        ordinary = [group for group in groups.values() if not any(
+            key[1] in _FINAL_SCAN_IDS for fragment in group for key in _keys(fragment))]
+        eligible = ordinary or list(groups.values())
+        chosen, keys = [], set()
+        for group in eligible:
+            added = set().union(*(_keys(fragment) for fragment in group))
+            if chosen and len(keys | added) > max_requests:
+                break
+            chosen.extend(group)
+            keys.update(added)
+        return GeometricBatch(seed.snapshot_id, tuple(chosen))
     blocked_bindings = {
         identity
         for fragment in active
@@ -166,6 +211,7 @@ def next_geometric_batch(
         for fragment in ready
         if fragment.snapshot_id == seed.snapshot_id
         and fragment.capability_version == seed.capability_version
+        and _review_context(plan, fragment) == _review_context(plan, seed)
     ]
     candidates.sort(
         key=lambda fragment: (

@@ -3,6 +3,7 @@ from unittest.mock import Mock
 
 import pytest
 
+from tools.dfm.config import DFMConfig
 from tools.dfm.contracts import (
     EffectiveRule,
     GeometricResultRecord,
@@ -10,20 +11,34 @@ from tools.dfm.contracts import (
     GeometricRuleOperand,
     PlanRecord,
     ReviewGroupRecord,
+    RunRecord,
+    RunStatus,
 )
 from tools.dfm.errors import DFMError, ReviewSaveError
 from tools.dfm.evaluation import EvaluationEngine
 from tools.dfm.project.manifest import ManifestStore
+from tools.dfm.project.review_barrier import review_save_failure_context
 from tools.dfm.project.workspace import DFMWorkspace
 from tools.dfm.service import DFMService
-from tools.dfm.project.review_barrier import review_save_failure_context
 
 
 @pytest.fixture
-def failed_confirmation(tmp_path):
-    workspace = DFMWorkspace(tmp_path / "dfm")
-    manifest = workspace.create_project("retry grouped confirmation")
-    store = ManifestStore(workspace.project_dir(manifest.project_id))
+def service(tmp_path):
+    instance = DFMService(
+        workspace=DFMWorkspace(tmp_path / "dfm"),
+        config=DFMConfig(),
+        reconcile_jobs=False,
+    )
+    try:
+        yield instance
+    finally:
+        instance.close()
+
+
+@pytest.fixture
+def failed_confirmation(service):
+    manifest = service.workspace.create_project("retry grouped confirmation")
+    store = service._store(manifest.project_id)
     groups = [ReviewGroupRecord(identity, kind, [target], "a" * 64, "user", "pending_review", "now")
               for identity, kind, target in [("side-a", "forming_scope", "SIDE_A"),
                   ("side-b", "forming_scope", "SIDE_B"), ("appearance", "surface_attribute", "APPEARANCE")]]
@@ -31,8 +46,6 @@ def failed_confirmation(tmp_path):
         **current.capabilities, "review_save_failure": {
             "identity": ["confirm_discovery", ["forming_scope:SIDE_A", "forming_scope:SIDE_B"]],
             "reason": "geometry_session_lost", "message": "closed", "failure_category": "save_failed"}}))
-    service = object.__new__(DFMService)
-    service._store = lambda project_id: store
     service._analysis = Mock()
     service._after_workflow_update = lambda project_id, response: response
     return service, store, manifest.project_id
@@ -251,12 +264,17 @@ def test_partial_coverage_extrema_use_normal_rule_comparison():
     assert not min_prov[min_evals[0].evaluation_id]["unavailable_operands"]
 
 
-def test_failed_save_blocks_other_groups_plan_and_start_until_same_edit_succeeds(tmp_path):
-    workspace = DFMWorkspace(tmp_path / "dfm")
-    manifest = workspace.create_project("review barrier")
-    store = ManifestStore(workspace.project_dir(manifest.project_id))
-    service = object.__new__(DFMService)
-    service._store = lambda project_id: store
+def test_failed_save_blocks_other_groups_plan_and_start_until_same_edit_succeeds(service):
+    manifest = service.workspace.create_project("review barrier")
+    store = service._store(manifest.project_id)
+    # Reporting first checks format support for the selected persisted Run.
+    # Give that guard a real legacy Run so this test reaches the save barrier.
+    plan = PlanRecord("plan", "step", ["occt_cpp"], "ready", "now")
+    run = RunRecord(
+        "run", "occt_cpp", "test", RunStatus.REPORTING, "now", "now",
+        plan_id=plan.plan_id, plan_snapshot=plan.to_dict(),
+    )
+    store.update(lambda current: replace(current, plans=[plan], runs=[run]))
     service._analysis = Mock(
         side_effect=ReviewSaveError.from_error(
             DFMError("geometry_invalid", "invalid main wall"), "accepted-edit"
@@ -269,7 +287,7 @@ def test_failed_save_blocks_other_groups_plan_and_start_until_same_edit_succeeds
     for action, extra in [
         ("plan", {}),
         ("start", {}),
-        ("render_html", {}),
+        ("render_html", {"run_id": run.run_id}),
         ("confirm_discovery", {"review_group_ids": ["boss"]}),
         ("remove_review_group", {"review_group_id": "boss"}),
     ]:

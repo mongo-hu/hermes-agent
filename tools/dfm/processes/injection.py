@@ -160,6 +160,7 @@ class InjectionProcessAdapter:
             ontology_snapshot_id=compiled.identity.snapshot_id,
             ontology_snapshot_sha256=compiled.identity.content_sha256,
             skipped_checks=compiled.skipped_checks,
+            report_catalog=compiled.report_catalog,
         )
 
     def _load_scope(self) -> dict[str, Any]:

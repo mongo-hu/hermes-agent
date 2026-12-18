@@ -73,6 +73,49 @@ def test_dfm_config_reads_legacy_evidence_limit_as_marker_density():
     assert config.max_evidence_markers_per_image == 6
 
 
+def test_report_policy_does_not_replace_analysis_timeout():
+    config = load_dfm_config({"dfm": {
+        "runtime": {"timeout_seconds": 321},
+        "report": {"enabled": True, "ai_enabled": False, "ai_budget_seconds": 45},
+    }})
+
+    assert config.report_enabled is True
+    assert config.report_ai_enabled is False
+    assert load_dfm_config({}).report_ai_enabled is True
+    assert config.report_ai_budget_seconds == 45
+    assert config.timeout_seconds == 321
+    assert load_dfm_config({}).report_enabled is False
+
+
+@pytest.mark.parametrize("report", [
+    None, [], "enabled", {"enabled": "false"}, {"enabled": 1},
+    {"ai_budget_seconds": 0}, {"ai_budget_seconds": -1},
+    {"ai_budget_seconds": True}, {"ai_budget_seconds": 1.5},
+    {"ai_enabled": "false"}, {"ai_enabled": 0},
+])
+def test_report_policy_rejects_ambiguous_or_unbounded_budget(report):
+    with pytest.raises(DFMError) as error:
+        load_dfm_config({"dfm": {"report": report}})
+    assert error.value.code == "config_invalid"
+
+
+def test_geometry_rpc_and_job_budgets_are_independent_and_explicit_values_win():
+    config = load_dfm_config({"dfm": {"geometry": {"timeout_seconds": 900,
+        "request_timeout_seconds": 120, "job_timeout_seconds": 3600, "batch_max_requests": 32}}})
+    assert config.geometry_request_timeout_seconds == 120
+    assert config.geometry_job_timeout_seconds == 3600
+    assert config.geometry_batch_max_requests == 32
+    assert load_dfm_config({"dfm": {"geometry": {"timeout_seconds": 1800}}}).geometry_job_timeout_seconds == 1800
+
+
+@pytest.mark.parametrize("field", ["request_timeout_seconds", "job_timeout_seconds", "batch_max_requests"])
+@pytest.mark.parametrize("value", [0, -1, True, "slow"])
+def test_geometry_execution_settings_require_positive_integers(field, value):
+    with pytest.raises(DFMError) as error:
+        load_dfm_config({"dfm": {"geometry": {field: value}}})
+    assert error.value.details["path"] == "dfm.geometry." + field
+
+
 @pytest.mark.parametrize(
     ("legacy", "canonical", "analyzer_key"),
     [

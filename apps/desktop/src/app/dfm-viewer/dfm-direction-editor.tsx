@@ -14,6 +14,7 @@ interface DfmDirectionEditorProps {
   draft: DirectionDraft
   busy: boolean
   saveBlocked?: boolean
+  modified?: boolean
   error: string
   onChange: (draft: DirectionDraft) => void
   onCancel: () => void
@@ -25,7 +26,7 @@ interface DfmDirectionEditorProps {
 }
 
 export function DfmDirectionEditor({ draft, busy, error, onChange, onCancel, onSave, onConfirm,
-  onEditFaces, faceRole, onFinishFaces, saveBlocked = false }: DfmDirectionEditorProps) {
+  onEditFaces, faceRole, onFinishFaces, saveBlocked = false, modified }: DfmDirectionEditorProps) {
   const direction = parseDirectionVector(draft.text)
   const unknownDirection = draft.scope.mode === 'local' && draft.text.trim() === ''
   const missing = formingPlanMissing({ ...draft.scope, mechanism_kind: draft.mechanismKind, draw_direction: direction })
@@ -38,6 +39,7 @@ export function DfmDirectionEditor({ draft, busy, error, onChange, onCancel, onS
       <h2 className="mb-2 font-medium text-amber-100">
         {draft.scope.mode === 'main' ? '主出模方向' : `${draft.scope.forming_scope_id} 局部成型方案`}
       </h2>
+      {modified !== undefined && <p className="mb-2 text-amber-100" role="status">{modified ? '已修改，尚未保存' : '未修改；确认方案只记录审核状态'}</p>}
       {draft.scope.mode === 'local' && (
         <div className="mb-2 grid gap-2">
           {(['undercut', 'forming'] as const).map(role => (

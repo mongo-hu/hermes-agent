@@ -1,0 +1,21 @@
+/* Rev9 distributions: zoom keeps the measured page slot; colors reuse the approved tokens. */
+svg[data-distribution]{touch-action:pan-y;user-select:none}
+.distribution-zoomed{cursor:grab}
+.distribution-dragging{cursor:grabbing}
+.distribution-point,.distribution-bar{fill:var(--chart-mark);stroke:var(--page,#fff);stroke-width:1.6}
+.distribution-point-label{fill:var(--on-ink,#fff);font:600 11px var(--num)}
+.distribution-count{fill:var(--chart-mark);font:600 11px var(--num)}
+.distribution-limit{fill:var(--chart-tick);font:11px var(--num)}
+.distribution-tick,.distribution-edge,.distribution-empty{fill:var(--chart-tick-soft);font:11px var(--num)}
+.distribution-control{opacity:0;pointer-events:none;transition:opacity var(--duration-xs) var(--ease-out)}
+svg[data-distribution]:hover .distribution-control.hint,.distribution-control.on{opacity:1}
+.distribution-control.on{pointer-events:auto;cursor:pointer}
+.distribution-control-text{fill:var(--ink2);font:11px var(--sans)}
+.distribution-has-zoomed .distribution-control.hint{display:none}
+.distribution-mark{cursor:pointer}
+.distribution-mark.rv-highlight .distribution-bar,.distribution-mark.rv-highlight .distribution-point,.dot.f.rv-highlight>rect{stroke:var(--accent);stroke-width:2.6}
+.dot.f.rv-highlight>rect:not([fill="transparent"]),html[data-theme=dark] .rp .dot.f.rv-highlight>rect:not([fill="transparent"]){fill:var(--accent)}
+.distribution-busy .distribution-marks{pointer-events:none}
+.distribution-busy .dot{pointer-events:none}
+@media print{.distribution-control{display:none!important}}
+@media(prefers-reduced-motion:reduce){.distribution-control{transition:none}}

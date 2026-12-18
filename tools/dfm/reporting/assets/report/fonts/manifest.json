@@ -1,0 +1,118 @@
+{
+  "format": "dfm-report-static-fonts/v1",
+  "source_commit": "83c62e30d87daa70216dab6b984d00d20d96d585",
+  "fonttools": "4.60.1",
+  "brotli": "1.1.0",
+  "source_transformed_tables": [],
+  "charset": {
+    "file": "level1-3500.txt",
+    "sha256": "be6a1aa43b1cf5234b42c8187ca6d568c54ff5cda9c44600ce653a4b20d8dc9d"
+  },
+  "licenses": {
+    "notosanssc-OFL.txt": "1c05c68c34f9708415aada51f17e1b0092d2cea709bf4a94cd38114f9e73d7d9",
+    "outfit-OFL.txt": "c676351bf8576b9aba743cd5eaa8c0e7ee0d51f805d720447b4df4ddb6a2e416",
+    "barlow-OFL.txt": "186d750eb496a4c17a76385f82be6aea2ac1cf2de074a811d63786cf374ea73f"
+  },
+  "files": [
+    {
+      "family": "Noto Sans SC",
+      "weight": 400,
+      "file": "noto-sans-sc-400.woff2",
+      "bytes": 4950320,
+      "sha256": "feb227aa3d0d3a6512ecc766757749f40605a57b11abcbcc78842729ee34d242",
+      "source_sha256": "a3041811a78c361b1de50f953c805e0244951c21c5bd412f7232ef0d899af0da",
+      "version": "Version 2.004-H2;hotconv 1.0.118;makeotfexe 2.5.65603",
+      "postscript_name": "NotoSansSC-Regular"
+    },
+    {
+      "family": "Noto Sans SC",
+      "weight": 500,
+      "file": "noto-sans-sc-500.woff2",
+      "bytes": 5002304,
+      "sha256": "3b951d74596263ef5ef2c02969a859bbc8eed27ce7c6a9aa412af9d792a93494",
+      "source_sha256": "a3041811a78c361b1de50f953c805e0244951c21c5bd412f7232ef0d899af0da",
+      "version": "Version 2.004-H2;hotconv 1.0.118;makeotfexe 2.5.65603",
+      "postscript_name": "NotoSansSC-Medium"
+    },
+    {
+      "family": "Noto Sans SC",
+      "weight": 700,
+      "file": "noto-sans-sc-700.woff2",
+      "bytes": 5042516,
+      "sha256": "202b89fc66f75bbb45171df41bacd8fca6d9e754d42a82104f956a39c738bea8",
+      "source_sha256": "a3041811a78c361b1de50f953c805e0244951c21c5bd412f7232ef0d899af0da",
+      "version": "Version 2.004-H2;hotconv 1.0.118;makeotfexe 2.5.65603",
+      "postscript_name": "NotoSansSC-Bold"
+    },
+    {
+      "family": "Outfit",
+      "weight": 300,
+      "file": "outfit-300.woff2",
+      "bytes": 23188,
+      "sha256": "708599ada105dd5c3b58b485c424de0ad0f2433d14fc9c0913983d9b2502f96b",
+      "source_sha256": "fc7287273e66929776e2ba54f144fe699080bec29f61bf649d70d871468aeade",
+      "version": "Version 1.100;gftools[0.9.27]",
+      "postscript_name": "Outfit-Light"
+    },
+    {
+      "family": "Outfit",
+      "weight": 400,
+      "file": "outfit-400.woff2",
+      "bytes": 23392,
+      "sha256": "9fd0f3ce0519a593977df3e6bf41a65477e888d81f4ed6a649d73698573494fb",
+      "source_sha256": "fc7287273e66929776e2ba54f144fe699080bec29f61bf649d70d871468aeade",
+      "version": "Version 1.100;gftools[0.9.27]",
+      "postscript_name": "Outfit-Regular"
+    },
+    {
+      "family": "Outfit",
+      "weight": 500,
+      "file": "outfit-500.woff2",
+      "bytes": 22644,
+      "sha256": "94dd51d02ec632eca5ed241b2b01e3a772321b8fb7178ec8083878a5f4021443",
+      "source_sha256": "fc7287273e66929776e2ba54f144fe699080bec29f61bf649d70d871468aeade",
+      "version": "Version 1.100;gftools[0.9.27]",
+      "postscript_name": "Outfit-Medium"
+    },
+    {
+      "family": "Outfit",
+      "weight": 600,
+      "file": "outfit-600.woff2",
+      "bytes": 23492,
+      "sha256": "ee218495e3d2e3ffa0864cdd41ccd2fba65a6ced2519d144f793e2887280fc26",
+      "source_sha256": "fc7287273e66929776e2ba54f144fe699080bec29f61bf649d70d871468aeade",
+      "version": "Version 1.100;gftools[0.9.27]",
+      "postscript_name": "Outfit-SemiBold"
+    },
+    {
+      "family": "Barlow",
+      "weight": 400,
+      "file": "barlow-400.woff2",
+      "bytes": 43208,
+      "sha256": "619c6eec0de1b0113b17e09c28bfa9f645ac7811f1158de88d80c212b7cad7d4",
+      "source_sha256": "95aa02c7c43096e0dd44d787ba6216864a67157e402adab59b35572e0c1577ea",
+      "version": "Version 1.408",
+      "postscript_name": "Barlow-Regular"
+    },
+    {
+      "family": "Barlow",
+      "weight": 500,
+      "file": "barlow-500.woff2",
+      "bytes": 43116,
+      "sha256": "001670835494b45eb4518722aa815f6a42c17f13dbe161c6d769ae6df3cf6d36",
+      "source_sha256": "f8906f762cb73dca441da034bc363b2d8e2e68bc10d5c05e58717646c20cc4b4",
+      "version": "Version 1.408",
+      "postscript_name": "Barlow-Medium"
+    },
+    {
+      "family": "Barlow",
+      "weight": 600,
+      "file": "barlow-600.woff2",
+      "bytes": 44588,
+      "sha256": "c7af9285af86a85fc158d078ebf06662a4927cd209da5f4411c440e27f79b678",
+      "source_sha256": "86577cb32f8abe3673db53ca0f4221e6856751a4f6730c867e00f720f8bb1fc5",
+      "version": "Version 1.408",
+      "postscript_name": "Barlow-SemiBold"
+    }
+  ]
+}

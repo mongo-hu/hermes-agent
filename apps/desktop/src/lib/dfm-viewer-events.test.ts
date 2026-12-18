@@ -1,11 +1,14 @@
 import { describe, expect, it } from 'vitest'
 
 import {
+  dfmFactReportFromToolProgress,
   dfmHtmlReportPathFromToolComplete,
   dfmHtmlReportFromToolComplete,
   dfmHtmlReportFromSessionMessages,
+  dfmReportProgressFromToolEvent,
   dfmViewerTargetFromSessionMessages,
-  dfmViewerTargetFromToolComplete
+  dfmViewerTargetFromToolComplete,
+  formatDfmReportStage
 } from './dfm-viewer-events'
 
 describe('owned DFM reports', () => {
@@ -359,6 +362,47 @@ describe('DFM analysis failures', () => {
     }
   })
 
+  it('clears a stale failure on the same preview after a successful start without a manifest', () => {
+    const previous = { ...preview, runId: 'preview_1', failure: error }
+    const args = { action: 'start', project_id: 'dfm_1' }
+    const result = { ok: true, project_id: 'dfm_1', run: { run_id: 'run_1', status: 'queued', error: null } }
+    const event = { name: 'dfm_analysis', args, result }
+
+    expect(dfmViewerTargetFromToolComplete(event, previous)).toEqual({ ...preview, runId: 'preview_1' })
+    expect(previous.failure).toEqual(error)
+    expect(dfmViewerTargetFromToolComplete(event, preview)).toBeNull()
+    expect(dfmViewerTargetFromToolComplete({ ...event, args: { ...args, action: 'status' } }, previous)).toBeNull()
+    expect(dfmViewerTargetFromToolComplete({ ...event, args: { ...args, project_id: 'other' } }, previous)).toBeNull()
+    for (const status of ['blocked', 'cancelled']) {
+      const run = { ...result.run, status }
+      expect(dfmViewerTargetFromToolComplete({ ...event, result: { ...result, run } }, previous)).toBeNull()
+    }
+    const run = { ...result.run, status: 'failed', error }
+    expect(dfmViewerTargetFromToolComplete({ ...event, result: { ...result, run } }, previous)?.failure).toEqual(error)
+  })
+
+  it('replays status failure followed by a ready plan without replacing the discovery model', () => {
+    const plan = { plan_id: 'p', status: 'ready' }
+    const result = { ok: true, project_id: 'dfm_1', plan }
+    const discovery = { ...preview, status: 'discovery' as const, revision: 7 }
+    const failed = { ...discovery, failure: error }
+    expect(dfmViewerTargetFromToolComplete({
+      name: 'dfm_analysis', args: { action: 'plan' }, result: { ...result, plan: { ...plan, status: 'waiting_input' } }
+    }, failed)).toBeNull()
+    expect(dfmViewerTargetFromSessionMessages([
+      { role: 'tool', tool_name: 'dfm_analysis', content: {
+        phase: 'discovery', project_id: 'dfm_1', revision: 7, viewer_manifest: preview.manifestPath
+      } },
+      { role: 'assistant', content: null, tool_calls: [
+        { id: 'before', function: { name: 'dfm_analysis', arguments: '{"project_id":"dfm_1","action":"status"}' } },
+        { id: 'after', function: { name: 'dfm_analysis', arguments: '{"project_id":"dfm_1","action":"plan"}' } }
+      ] },
+      { role: 'tool', tool_call_id: 'before', tool_name: 'dfm_analysis',
+        content: { ok: false, error: { code: 'run_not_found', message: 'No run.' } } },
+      { role: 'tool', tool_call_id: 'after', tool_name: 'dfm_analysis', content: JSON.stringify(result) }
+    ])).toEqual(discovery)
+  })
+
   it('clears the failure when a later discovery succeeds', () => {
     const target = dfmViewerTargetFromToolComplete(
       {
@@ -416,4 +460,53 @@ describe('DFM analysis failures', () => {
       )?.failure?.message
     ).toBe('Worker stopped.')
   })
+})
+
+describe('DFM report progress and early fact preview events', () => {
+  it('maps report sub-stages to Chinese status labels', () => {
+    expect(formatDfmReportStage('report_projecting')).toBe('整理工程事实')
+    expect(formatDfmReportStage('report_evidence')).toBe('渲染定位证据图')
+    expect(formatDfmReportStage('report_rendering')).toBe('分页排版与生成事实版')
+    expect(formatDfmReportStage('report_fact_ready')).toBe('事实版已就绪')
+    expect(formatDfmReportStage('report_editing')).toBe('生成 AI 解读中')
+    expect(formatDfmReportStage('report_finalizing')).toBe('封装最终报告与 PDF')
+  })
+
+  it('extracts progress and early fact report target from background progress events', () => {
+    const ev = {
+      name: 'dfm_analysis',
+      project_id: 'dfm_1',
+      run_id: 'run_9',
+      status: 'reporting',
+      stage: 'report_fact_ready',
+      percent: 97,
+      report_fact_html: 'D:/proj/runs/run_9/artifacts/report_candidates/abc/report.html'
+    }
+    const prog = dfmReportProgressFromToolEvent(ev)
+    expect(prog).toEqual({
+      projectId: 'dfm_1',
+      runId: 'run_9',
+      status: 'reporting',
+      stage: 'report_fact_ready',
+      percent: 97
+    })
+    expect(dfmFactReportFromToolProgress(ev)).toEqual({
+      path: 'D:/proj/runs/run_9/artifacts/report_candidates/abc/report.html',
+      projectId: 'dfm_1',
+      runId: 'run_9',
+      isFactPreview: true
+    })
+  })
+})
+
+it('keeps a failed DFM run terminal and shows only its forwarded timeout message', () => {
+  const previous = { manifestPath: 'C:/part/dfm_viewer.json', projectId: 'p', status: 'preview' as const }
+  const message = '几何测量等待超时（时限 900 秒），本次任务已停止。最后进度：薄钢截面测量。'
+  const payload = { name: 'dfm_analysis', project_id: 'p', run_id: 'r', status: 'failed', stage: 'failed',
+    preview: message, text: message, message }
+  expect(dfmViewerTargetFromToolComplete(payload, previous)?.failure?.message).toBe(message)
+  expect(dfmReportProgressFromToolEvent(payload)?.status).toBe('failed')
+  expect(dfmViewerTargetFromToolComplete({ ...payload, project_id: 'other' }, previous)).toBeNull()
+  expect(dfmViewerTargetFromToolComplete({ ...payload, message: undefined }, previous)?.failure?.message)
+    .toBe('分析未完成，请查看对话中的错误详情。')
 })

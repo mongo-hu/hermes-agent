@@ -1,12 +1,23 @@
 # Hermes：Geometric 契约接入与模型会话管理
 
-> 当前接入 Worker **3.4.2** / `dfm.geometry/v2` / bundle **2.13.0**，包含九类识别、外部缝隙六个 G 和孔/槽自身六个 G。实际运行包身份和验收见[薄钢核对清单](dfm-thin-steel-rule-alignment.md)。环境升级见[部署指南](dfm-deployment-environment.md#34-已有-windows-环境升级)。
+> 当前随仓 Worker **3.4.2** / `dfm.geometry/v2` / bundle **2.14.0** 使用纯 OCCT 后端。圆孔和槽的孔芯测量仍可用。下文旧构建的一般孔扩展指标、`measurement_mode=material_bottom` 和默认方案计算所需的 `review_approvals` 均未在此构建中声明。环境升级见[部署指南](dfm-deployment-environment.md#34-已有-windows-环境升级)。
+
+旧规则使用 `G_HOLLOW_BOSS_HOLE_BOTTOM_FILLET_R` 时，Hermes 优先使用同名能力。若 Worker 仅提供 `G_HOLLOW_BOSS_FILLET_BOTTOM_R`，且明确支持 `fillet_location=hole_bottom`，Hermes 会带上该参数请求孔底内圆角。缺少此选项时报告能力不足，避免误用外根部圆角。
 
 更新：2026-12-03。目标方案为“一轮识别、统一快照、面归属索引、按组确认后计算”。总体流程见[DFM 主流程](dfm-main-workflow-explained.md)，本篇负责 Hermes 的调用、缓存、确认和计划实现。
 
 引擎 1.12.0 / bundle 2.3.0 的旧联调记录保留在第 10 节，1.13.x 的单轮改造记录保留在第 11 节，第 14、15 节记录后续能力和编排演变。历史通过记录只适用于对应构建；当前包、外部安装和开发构建分别核验，不能仅由相同引擎版本号推定能力相同。正式规则消费范围见[发布与消费核对](dfm-rule-catalog-database-design.md#9-实现核对与迁移边界)。
 
 [开发导航](README.md)
+
+### 大模型批次消费与进度（2026-12-16）
+
+- 一个计划冻结各 Worker 快照完整的 `snapshot_review_approvals` 台账，各批次传递同一份确认信息。片段仍只记录自身依赖，用于局部失效；不能把单片段的局部确认集合当作整个模型的确认状态。
+- 只有快照、上下文及冻结确认台账一致的任务可以合批。批内完成百分比映射到该批在总计划中的范围，避免首批完成就显示整个计算已到 70%。
+- 规则评估在单次冻结输入内索引指标、上下文、计划片段和测量实例；跨评估不复用查询索引。特征归属、来源片段、缺失值、外观规则与聚合条件仍按原规则校验。
+- Worker 的阶段、内部 `phase` 和心跳保留在后端日志。薄钢扫描额外记录已处理面片对数及当前两面编号；全局扫描超时必须作为计算失败消费，不能因 HTML 可生成就视为完整验收。
+- Worker 的薄钢扫描按快照复用成功或超时状态，避免后续批次重复启动同一次已超时扫描；取消后允许重试，未完成值不能伪装成成功结果。算法筛选与缓存细节由 Worker 仓库的 `docs/gap-width-analysis-design.md` 维护。
+- Worker 内部最多并行求解 8 个薄钢面片对，主线程统一发布进度并按固定顺序合并。2026-12-16 起，`geometrics.compute` 和 `fields.prepare` 采用可取消、无固定时间截止的执行策略；Hermes 同样不对这两类 Job 使用 `job_timeout_seconds` 自动取消。用户取消仍生效，状态查询、续租和进度持续运行。指标等待中的暂时性状态查询/续租超时会重试，不重新提交计算；Worker 崩溃、断开及真实计算失败仍正常报告。其他几何任务继续使用原等待预算。
 
 ## 1. Hermes 的职责与改造范围
 
@@ -97,6 +108,39 @@ Worker 的 `quality.core_region` 映射为展示 `physical_region_id`，`core_se
 `core_section.section_policy` 区分底部有效截面和补充截面，`section_projection_mm` 记录截取位置。真实槽深不减去截面避让容差；槽底圆角以实际相切证据确定有效侧壁起点。Worker 的算法版本为 hole-core/2，物理区域身份格式仍为 hole-core/1，不新增公开 G 或另一套本体编号。
 
 曲面、斜底或预算不足时，Worker 保留已验证局部数值，并另返回 `_coverage` 实例的三个 unsupported 行。Hermes 保留这些未完成判定，不能仅因其余局部通过就把整个特征写成合格。自动三元组校验同时检查核心区域、测量线与方向一致，槽宽值须与真实测量线长度对应。
+
+### 一般孔指标按加强筋通用链路接入（2026-12-11）
+
+本节区分消费端适配、调试 Worker 和正式随仓运行包；不能把调试模型出值视为正式规则已发布。
+
+沿用加强筋的处理方式：Worker 注册 G 并计算几何；Hermes 从实时 capabilities 建立绑定，按审核后的规则编制计划，保存完整结果与证据，再执行规则和生成报告。不在 Python 重写孔几何算法，不添加 Worker 私有算子映射，不修改本地只读规则副本。
+
+| 调试 Worker 的 G | 测量对象／接入要求 |
+| --- | --- |
+| `G_HOLE_BOTTOM_THK` | 排除孔底过渡圆角后的底厚；与正式孔芯薄钢三元组使用同一 ID，合并实现必须保留三元组实例和证据契约 |
+| `G_HOLE_DRAFT` | 孔壁有符号拔模角；孔轴及可用倒扣退出方向由 Worker 解析，消费端遵循实时 `direction_modes`，不强制注入主方向 |
+| `G_HOLE_WALL_REF_THK` | 孔邻近主体壁参考厚度；复用参考 G 的计划及结果链路，不在展示抽样中重新统计 |
+| `G_HOLE_SPACING_MIN` | 当前调试实现为孔轴横截面的材料净距；正式发布前核对审核后的工程定义，不能仅按名称认定等同于整件投影外轮廓距离 |
+| `G_HOLE_TO_HOLE_MIN` | 当前快照中独立孔之间的最小净距；完整清单依赖服从 capability，不额外继承筋交汇指标的清单条件 |
+| `G_HOLE_DIA` | 孔最小直径／净宽；不自动别名为正式薄钢 `G_HOLE_DIA_MIN` 或 `G_SLOT_WID_MIN`，三者口径及实例配对分别验收 |
+
+上述通用孔 G 声明 `feature_kind="*"`、`applicable_feature_kinds=["round_hole","irregular_hole"]`。`geometry_binding_index()` 保留并校验列表；`LocalOntologyStore.geometric_scope_specs()` 和操作数编译都核对发布 Check 的全部适用类别。未声明列表的旧通配能力继续兼容；显式空列表、重复、非字符串和与固定类别冲突的列表报协议声明错误，不能丢弃后扩大适用范围。
+
+`geometry/capability_scope.py` 共用这一解释。`automatic_results.py` 允许显式包含圆孔类别的共享底厚能力，但仍要求完整孔芯三元组、相同测量实例、真实见证线、有限值、单位及通孔零底厚证据。一般孔的单条底厚结果不能冒充自动薄钢结果；普通 G 仍使用原逐项结果保存和规则路径。
+
+Desktop 沿用原审核及报告入口。调试网页此前添加的孔壁／孔底／参考面按钮和六项指标卡片已按用户要求撤销，不向正式 Desktop 新增这些控件。实际状态、近似性、覆盖范围和证据原样归档，不以固定零值补齐失败结果。
+
+本次消费端验证：`test_process_adapters.py`、`test_catalog_alignment.py` 共 155 项通过；`test_automatic_geometric_results.py` 27 项通过。新增 `test_hole_metrics_e2e.py` 经真实 Hermes stdio 客户端访问调试 Worker，圆盲孔、圆通孔 2 项通过，覆盖无需外部方向、底厚／孔径解析值、数值证据和重复计算。测试统一使用 `scripts/run_tests.sh`，真实 Worker 由 `DFM_GEOMETRY_E2E_EXECUTABLE` 显式选择。旧 Worker 未声明一般孔指标时该新增联调跳过，跳过不代表已实现。使用现有随仓 Worker 重跑正式圆孔／槽的盲孔和通孔规则、缓存及报告链路，`test_hole_core_e2e.py -k native_hole_core_rules_and_report` 4 项通过；本轮合计 188 项通过。
+
+**运行包已迁入（2026-12-11）。** 合并源码提交 `4347900` 的完整 59 文件运行包已同步至 `dfm-geometry-exe/windows-x64`，EXE、DLL、Schema 和许可证逐文件 SHA-256 一致；实时 capabilities 与随包快照一致。Worker 仍为 `3.4.2`、bundle `2.13.0`，当前构建指纹为 `7ea2f3228e142b9488ac104f1a3472dd341371a0e1d98926bb4f0fd56d30e296`，EXE SHA-256 为 `ccd75625fe1b275a8ca561629fffb9936d5fdcc8baa1b5ee54dd14e1c84359d9`。此前缺少的 `G_HOLE_DIA_MIN`、`G_HOLE_HEIGHT`、`G_SLOT_WID_MIN`、`G_SLOT_HEIGHT`、`G_SLOT_BOTTOM_THK` 均已保留，当前共声明 55 项受支持 G。
+
+共享 `G_HOLE_BOTTOM_THK` 仅注册一次：圆孔省略 `measurement_mode` 或指定 `hole_core` 时保留正式孔芯三元组、实例 ID 与 `core_region/core_section` 证据；`measurement_mode=material_bottom` 执行一般孔材料底厚算法。异形孔默认仍为一般孔底厚，正式槽芯使用 `G_SLOT_BOTTOM_THK`。两种模式按上下文隔离缓存。发布一般孔材料底厚规则时，应通过已有操作数 `measurement_context` 明确选择 `material_bottom`，不能改变正式孔芯规则的默认值，也不修改本地只读规则包。
+
+远端合并还将旧凸台孔底圆角 ID `G_HOLLOW_BOSS_HOLE_BOTTOM_FILLET_R` 统一为 `G_HOLLOW_BOSS_FILLET_BOTTOM_R` 加 `fillet_location=hole_bottom`；现有消费端优先直传已声明的上下文，保留旧 Worker 的专用 ID 兼容分支。功能口径保留，不将旧 ID 缺失误计为孔芯能力丢失。
+
+本次完整候选包验收：Hermes 194 项通过（能力适配、规则范围、自动结果配对、一般孔和孔芯真实 STEP／规则／报告）；Worker 会话契约 22 项通过。迁入后又从随仓路径复测一般孔与孔芯 12 项通过，这 12 项包含在上述 194 项中，不重复累计。原生合并验证 36 个孔测试、1387 条断言的记录见 Worker 仓库；本轮未重复进行任意模型精度认证。
+
+旧包已完整备份至 `C:/Users/admin/Documents/Codex/2026-12-07/thread-01a239ed-aefb-7530-a114-299b83359892-2/work/worker-before-migration-20261211`。本次更新随仓包及接入测试，没有强制停止或重启用户后台、清除项目、迁移人工修订或修改既有报告；正在运行的后台须正常重启后重新加载消费端代码。旧构建快照遵循现有同构建恢复约束，含人工修订的项目不能直接删除恢复记录。
 
 ### 2.1 文档和接口如何维护
 
@@ -192,7 +236,23 @@ RPC 即“远程过程调用”：Hermes 把方法名和参数交给另一个进
 
 ### 4.3 修订、方向确认与任务失效
 
-用户接受或修改候选方案，仍通过 forming_scopes.revise 提交新快照。inferred 方向转为 user_confirmed、candidate 转为 confirmed 属于计算语义变化，不能只在 Hermes 改确认标记。未改变 Worker 对象的纯审核元数据可保留原 Worker 快照。
+接受默认结果只更新 Hermes 的审核记录，不调用 Worker 修订、不创建几何快照、不重建 Viewer。结构、属性和完整出模方案可以在同一次确认中提交；缺少成型面、机构或有效方向的方案仍拒绝确认。原快照保留识别来源和候选状态，Desktop、计划编译依据审核记录投影“已确认”状态。
+
+计算时，计划片段固定其依赖的 `review_approvals`，随 `geometrics.compute` 传入 `forming_scope_ids` 和 `annotation_ids`。这些 ID 只表示采纳当前不可变快照已有的方案，不携带选面、方向或规则。Worker 验证对象身份及完整性后建立私有计算视图，保留原快照 ID 和几何对象，复用该视图执行后续批次；未带审核记录的请求仍按原规则阻塞。能力字段 `review_approvals: true` 表示支持此路径。实际修改选面、方向、机构或属性值，继续使用原修订接口、恢复日志和依赖失效机制。
+
+计划另存 `snapshot_review_approvals[snapshot_id]`，固定该快照全部已采纳的完整方案。所有批次统一使用这份记录，包括普通拔模、首次 `model_scan` 和最后一批 `finalize_phase`，让 Worker 复用同一计算视图。例如孔径只依赖 MAIN，但模型出模归属还需要已采纳的 25 个局部退出机构，不能只传 MAIN。片段自己的 `review_approvals` 继续记录局部依赖，用于失效判断；同一快照的片段不因依赖范围不同而拆成许多小作业。执行中不读取项目后来新增的确认，避免改变冻结计划的含义。
+
+指标计算的总进度按已完成计划片段占本次就绪片段的比例映射到 0～70%。单个 G、成型域或批次内部的 100% 只更新当前阶段，不表示整次分析已完成 70%；批次完成后才累计总进度，后续规则判定与报告阶段继续推进。
+
+编辑状态与审核状态分开。Desktop 用当前草稿与打开时的内容比较，显示“未修改／已修改”；前端发送实际变化字段，Hermes 再校验差异，忽略选面顺序并归一化方向。未变化的编辑直接结束；首次接受候选必须保存审核记录，但无需修改 Worker 原对象。实际结构修订保留 `diagnostics.revision_source=user_confirmed`，供特征卡片显示“人工修改”，不能用它替代审核状态。
+
+Desktop 确认请求使用 `compact: true`，响应 `review_update` 只返回已确认组 ID 和待确认数量。前端更新状态并复用原有几何数组；快照确已变化时才读取完整审核上下文。服务端以现有 journal 的字段补丁提交组状态、确认时间及特征状态，不序列化整组几何；恢复时保留原选面、顺序及历史。必要的检查点压缩仍可能写出完整项目文件。
+
+批量确认与几何编辑分别校验。确认请求必须明确列出 `review_group_ids`；若排队期间快照已更新，Hermes 仅在原快照可追溯、模型和拓扑一致、所选组内容未变化且没有重新创建时，接续到当前快照。另一请求已经接受同一成型方案、只改变确认状态和方向来源时，该项视为已完成，不重复提交 Worker。选面、方向、属性值等审核内容改变，或组经历修改后恢复原值，仍返回 `geometry_edit_conflict`，要求刷新后重新确认；几何编辑不走此接续逻辑。
+
+同一快照和同一组列表的并发确认共享正在执行的请求，不因进度写入导致的项目修订号变化重复执行。安全接续成功时，确认响应和审核上下文携带 `review_rebased: true`，Desktop 提示“所选内容未改变，已同步到当前审核版本并完成确认”。该字段仅用于 Hermes 与 Desktop，Worker 契约保持不变。
+
+补充信息经规范化后若与同作用范围下最新已确认用户输入相同，且没有待处理的同项观察／澄清，不新增事实、不使计划失效。真正变化的输入继续按依赖更新计划。默认确认、相同输入保存和真实修订的部署与验收说明见[部署文档](dfm-deployment-environment.md#无变化保存与计算批次开销2026-12-15)。
 
 Feature、属性、范围和参考配对的修订先由 Worker 校验；正向记录、关系和 face_membership_index 一致后一起发布。Hermes 随后提交同版几何投影、审核记录和依赖失效，再应答已保存。
 
@@ -248,7 +308,7 @@ Check实例同时绑定Feature、Check、适用成型context与规则版本，�
 
 | 状态层 | 状态/含义 |
 | --- | --- |
-| Hermes 分组/任务 | `waiting_input/pending_review/ready/running/completed/needs_attention/stale/cancelled` |
+| Hermes 分组/任务 | `waiting_input/pending_review/ready/running/completed/needs_attention/unavailable/stale/cancelled` |
 | Worker 识别覆盖 | `complete/partial/failed`，另保留具体目标、有效范围和未处理范围 |
 | Worker 逐 G 结果 | `ok/unsupported/not_applicable/missing_context/ambiguous_scope/failed` |
 
@@ -563,6 +623,12 @@ Worker 缓存淘汰只意味着可能重算。Hermes 必须保留本次所有已
 ### 10.7 等待不等于完成
 
 执行器每完成一批就提交原始制品引用、已执行片段 ID 和可确定的规则结论，立即发布问题及初步定位。还有待审核或缺输入片段时，Run 保持 running，stage 为 waiting_review 或 waiting_input；执行线程退出等待，不轮询、不占用计算槽，也不生成最终报告。缺少规则适用事实的检查以 pending_inputs 保留到计划，不能丢成“不适用”。
+
+2026-12-14：明确区分缺少业务输入与算法识别覆盖不足。若 G 声明的 `requires_complete_inventory` 不满足，其片段冻结为 `unavailable`，保留完整 Feature/G/context、规则引用和 `incomplete_inventory` 原因；`coverage_gaps` 同时记录受影响的 `rule_binding_refs`、`check_ids`、`feature_refs`。这些片段不提交 Worker、不占等待队列，评估为 indeterminate，不能消费其他快照或缓存中的数值而变成通过。独立 ready 指标完成后可生成风险报告，覆盖状态保留 partial，并列出未评估项。若全部适用指标均不可计算，返回 `unsupported_checks / recognition_coverage_incomplete`，不启动空任务。重新识别补齐覆盖后，以新片段替代原 unavailable 片段，历史状态不改写。真正缺少方向、业务条件或人工审核的片段仍等待用户；有效采样值的可用性规则不变。
+
+运行状态使用 `ManifestStore.update_run` 提交单个 Run 的恢复增量；执行过程只读取当前输入、特征与审核保存屏障，最终报告读取完整项目。规则匹配缓存仅在一次评估调用内有效，不保存跨轮次判定缓存。新的测量或确认修改触发下一次评估时必须重新匹配。恢复日志、修订校验、失败保存屏障及 unavailable 语义均保留。实现与分项性能记录见[部署环境说明](dfm-deployment-environment.md#大项目的状态读写与规则评估2026-12-14)。
+
+报告中的 `triangle_ranges`、共享标量资源和图片预览属于 Hermes 的网页展示数据，不增加 Worker 会话字段，也不改写原始几何制品。范围索引还原全部三角形，标量显示保留原最小有限样本值；全量采样明细留在原始文件，以 SHA-256 对应溯源。批量渲染、内存界限和预览策略见部署环境说明的“批量证据图与离线网页”。
 
 pending_inputs 保留 clarification_id、fact_name、check_id、feature_id 及问题内容；completed_fragment_refs 放在 Run 执行记录，不能通过修改旧 Plan 片段来记录完成。自动推进只操作当前 JobManager 拥有的 Run，不接管其它 Hermes 进程的任务。
 
@@ -978,6 +1044,7 @@ Desktop 沿用 `POST /api/dfm/projects/{project_id}/discovery/review/direction`�
 - 外观 G 的 `quality.appearance_class` 为 `appearance/non_appearance`，两类选面集合使用不同的稳定实例 ID；只有明确的 `measurement_not_applicable: appearance_scope_empty` 才跳过该空类别。非空选面无法测量仍不可判定。过渡 G 的同一实例只有支持面分类一致时才返回类别，混合或缺少支持面以 `appearance_classification_reason` 说明原因；Hermes 不猜测优先类别。带门槛的分类优先读取门槛 G 的同实例结果，不能因下游长度缺失阻止已知 false 门槛跳过。
 - 特征覆盖的身份是 `(feature_kind, forming_scope_id, context)`。不同成型域不能被当成重复覆盖，域 ID 必须从 Worker 保留到发现快照。
 - RPC 读取线程仅解析、分发应答，并为每个正在等待的 job 保存一个最新状态槽；不调用业务回调、不写项目清单。等待 job 的业务线程消费状态，进度最多每 0.5 秒交付一次，静止时每 5 秒保活，终态始终交付。取消、错误、产物和完成结果不作为可丢弃进度处理。
+- 计算请求按 Feature/context 分组后以软预算分批，复用同一模型快照和基础场；普通 G 先于外部薄钢 G，最后一批才声明 `finalize_phase=true`。实时进度保存为小型 `progress.json`，不推进业务 revision；结果和生命周期仍提交项目恢复日志。预算与部署见[部署文档](dfm-deployment-environment.md#大模型计算的预算与进度2026-12-10)。
 - 非法后端配置在加载边界拒绝。doctor 的能力盘点与“配置的后端是否就绪”分开；默认配置的探测结果不能证明非法配置可用。桌面保留失败项目的模型并显示失败原因，重新打开会话仍从工具记录恢复此状态。
 
 8-8.stp 隔离实测使用原附件和当前安装 Worker：发现 485 个特征、9 个成型域，保留 8 条独立成型覆盖；已就绪的 4 个分片返回 88 条测量结果，88 个结果 ID 唯一。几何请求约 15.4 秒返回，业务进度日志 16 条；修复前同一模型产生 1254 条进度日志并约 9 分钟后在结果身份校验处失败。
@@ -1013,6 +1080,18 @@ Desktop 沿用 `POST /api/dfm/projects/{project_id}/discovery/review/direction`�
 - 保存失败重试、历史审核组依赖失效、无关任务保留、恢复日志不被失败替换等回归通过。桌面测试截图统一使用 CSS 像素，服务器退出等待覆盖实际连接关闭时限，不修改产品显示或 HTTP 超时配置。
 
 本机日志保存在 Worker 仓库 `out/hermes-plan2-review`，最终后端日志为 `python-tests-final.log`，桌面复测为 `desktop-e2e-recheck.log`。真实拓扑上的 fixture 规则和人工成型候选仅验证软件链路，不表示自动识别能力或工程精度已完成认证。
+
+## 识别覆盖阻塞与 Worker 升级（2026-12-14）
+
+远端接口兼容：保留 `G_HOLLOW_BOSS_HOLE_BOTTOM_FILLET_R`，空 context 仍直接测量孔底内圆角；同时保留 `G_HOLLOW_BOSS_FILLET_BOTTOM_R` 加 `fillet_location=hole_bottom` 的入口。两个入口复用同一原生测量及证据，通孔仍按真实语义返回不适用。随包 Worker 包含 56 项 G，兼容基线固定为远端提交 `3cf6fe26e` 的 43 项公开 G，并保留本地新增能力。接口兼容测试检查旧 ID、单位、作用域和原有 context 属性；不能用新增指标数量抵消删除旧接口。
+
+`incomplete_inventory` 表示算法覆盖不足，不是尚未回答的用户问题。增量计划仍保留可续接的持久化状态；运行与工具摘要将其呈现为 `needs_attention`，附带 `wait_details.blocking_reasons`，不建议继续轮询。真正存在的待答输入仍单独保留。补全覆盖后，可追加替代片段并恢复执行，原片段不改写。
+
+计划重建时，Worker 的 `capability_version` 变化必须使旧片段失效，优先于按属性、方向或特征范围进行的局部复用。不得将旧构建的片段交给新构建执行。
+
+同一特征、G 与成型域可能存在多个上下文片段；重建时每个父片段只能被匹配一次，避免多个新片段反复替代同一旧片段、遗漏其他旧构建片段。
+
+本次 Worker 修复采用 STEP 边与面的已声明 B-Rep 容差校验 pcurve/三维边对应关系，继续验证探测点位于裁剪面内部；没有强制设置完整覆盖，也没有增加模型编号特判。同构建恢复校验继续严格执行。旧构建项目只有在独立重放、逐步比较确认特征和人工修订保持一致、完整备份后，才可执行有证据的维护迁移；持久化快照使用逻辑 ID，不使用临时会话句柄。
 
 ## 倒扣区域置信度（2026-11-16）
 

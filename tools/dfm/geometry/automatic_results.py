@@ -6,6 +6,7 @@ import re
 import json
 
 from ..errors import DFMError
+from .capability_scope import geometric_feature_kinds
 from .result_identity import measurement_instance_id
 
 
@@ -50,7 +51,8 @@ def validate_automatic_results(
         if geometric_bindings is not None:
             declaration = geometric_bindings.get(row["geometric_id"])
             if (not isinstance(declaration, Mapping) or declaration.get("support_status") != "supported"
-                or declaration.get("feature_kind") != kind or declaration.get("dimension") != "length"
+                or kind not in (geometric_feature_kinds(declaration) or ())
+                or declaration.get("dimension") != "length"
                 or declaration.get("canonical_unit") != "mm"):
                 invalid()
         provenance, evidence, quality = row["provenance"], row["evidence"], row["quality"]

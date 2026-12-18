@@ -6,6 +6,18 @@ import { resolveReviewDisplayRefs } from './dfm-viewer-geometry'
 
 afterEach(cleanup)
 
+it('labels an unchanged edit separately from a pending modification', () => {
+  const props = { identity: 'a', value: 'appearance', values: ['appearance'], faceCount: 1,
+    busy: false, onValue: vi.fn(), onSave: vi.fn(), onCancel: vi.fn() }
+  const view = render(<DfmAnnotationEditor {...props} modified={false} />)
+  expect(screen.getByRole('status').textContent).toContain('未修改')
+  fireEvent.click(screen.getByRole('button', { name: '完成（未修改）' }))
+  expect(props.onSave).toHaveBeenCalledOnce()
+  view.rerender(<DfmAnnotationEditor {...props} modified />)
+  expect(screen.getByRole('status').textContent).toContain('已修改')
+  expect(screen.getByRole('button', { name: '保存属性' })).toBeTruthy()
+})
+
 it('requires selected faces and a supported value before saving', () => {
   const onValue = vi.fn(),
     onSave = vi.fn(),

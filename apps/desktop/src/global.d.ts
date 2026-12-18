@@ -85,6 +85,7 @@ declare global {
       openExternal: (url: string) => Promise<void>
       openPreviewInBrowser?: (url: string) => Promise<void>
       savePreviewFile?: (target: string) => Promise<boolean>
+      exportReportPdf?: (target: string, options?: { dark?: boolean; printBackground?: boolean }) => Promise<boolean>
       fetchLinkTitle: (url: string) => Promise<string>
       sanitizeWorkspaceCwd: (cwd?: null | string) => Promise<{ cwd: string; sanitized: boolean }>
       settings: {

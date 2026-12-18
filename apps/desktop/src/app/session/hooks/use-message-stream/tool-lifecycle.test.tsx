@@ -5,7 +5,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
 
 import type { ClientSessionState } from '@/app/types'
 import { createClientSessionState } from '@/lib/chat-runtime'
-import { $dfmViewerTargets, clearDfmViewers, showDfmViewer } from '@/store/dfm-viewer'
+import { $dfmViewerTargets, $dismissedDfmViewers, clearDfmViewers, dismissDfmViewer, showDfmViewer } from '@/store/dfm-viewer'
 import type { RpcEvent } from '@/types/hermes'
 
 import { useMessageStream } from './index'
@@ -75,6 +75,28 @@ describe('desktop tool lifecycle', () => {
 
     expect(toolParts).toHaveLength(1)
     expect(toolParts?.[0]).toMatchObject({ toolCallId: 'call-1', result: { feature_counts: { main_wall: 1 } } })
+  })
+
+  it('clears the preview error after planning without reopening a dismissed viewer', async () => {
+    render(<Harness />)
+    await waitFor(() => expect(handleEvent).not.toBeNull())
+    const preview = { manifestPath: 'C:/preview.json', projectId: 'dfm_1', status: 'preview' as const }
+    const failure = { code: 'run_not_found', message: 'Start an analysis first.' }
+    showDfmViewer(sessionId, { ...preview, failure }, { activate: false })
+    dismissDfmViewer(sessionId)
+    act(() => {
+      handleEvent!({
+        payload: {
+          name: 'dfm_analysis', tool_id: 'plan',
+          args: { project_id: 'dfm_1', action: 'plan' },
+          result: { ok: true, project_id: 'dfm_1', plan: { plan_id: 'p', status: 'ready' } }
+        },
+        session_id: sessionId,
+        type: 'tool.complete'
+      })
+    })
+    expect($dfmViewerTargets.get()[sessionId]).toEqual(preview)
+    expect($dismissedDfmViewers.get()[sessionId]).toBe(true)
   })
 
   it('advances the in-place Discovery manifest revision after its bound confirmation', async () => {

@@ -151,7 +151,7 @@ def test_context_survives_discovery_binding_and_worker_request_partition():
     process = ProcessPlan("injection", "test", "test", "test", compiled.rules, [], {"step"},
                           rule_bindings=compiled.rule_bindings, binding_selectors=compiled.binding_selectors)
     bound = DFMService._bind_geometric_scope(runtime, process,
-        SimpleNamespace(features=[feature], capabilities={}),
+        SimpleNamespace(features=[feature], capabilities={}, review_groups=[]),
         SimpleNamespace(feature_refs=["boss-1"], worker_snapshot_id="snapshot", forming_scopes=[]))
     assert len(bound.rule_bindings) == 2
     assert {row.comparison_operand_alias: row.context for row in bound.rule_bindings} == {

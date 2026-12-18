@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from copy import copy, deepcopy
+from concurrent.futures import Future
 import hashlib
 from itertools import product
 import json
@@ -50,6 +51,7 @@ from .contracts import (
     RunStatus,
 )
 from .discovery import DiscoveryEngine, discovery_context_identity
+from .review_approvals import forming_proposal_complete, reviewed_forming_scopes, worker_review_approvals
 from .errors import DFMError, ReviewSaveError
 from .feature_recognition.occt_cpp import build_occt_feature_recognition_provider
 from .feature_recognition.base import reconcile_worker_features
@@ -59,6 +61,11 @@ from .feature_exclusions import (
 )
 from .ontology import BackgroundOntologySync, LocalOntologyStore, OntologySynchronizer
 from .ontology.catalog_contract import catalog_feature_kind
+from .report_catalog import require_report_support, select_report_metadata
+from .reporting.presentation_sources import freeze_report_presentation_sources
+from .reporting.display_name import validate_report_display_name, validate_frozen_display_name
+from .reporting.report_sources import freeze_report_discovery_sources
+from .runtime.plan_wait import plan_wait_details
 from .project.inputs import InputRegistrar
 from .project.manifest import ManifestStore
 from .project.geometry_edits import GeometryEdit, geometry_identity
@@ -70,6 +77,7 @@ from .project.review_barrier import (
 from .review_state import review_state
 from .project.workspace import DFMWorkspace
 from .processes.registry import ProcessAdapterRegistry, build_default_process_registry
+from .processes.feature_scoped_plan import compile_feature_scoped_plan
 from .processes.occt_injection import (
     compile_occt_injection_plan,
     geometry_binding_index,
@@ -210,11 +218,14 @@ class DFMService:
     ) -> None:
         self.config = config or load_dfm_config()
         self._workflow_lock = threading.RLock()
+        self._review_requests_lock = threading.Lock()
+        self._review_project_locks: dict[str, Any] = {}
+        self._review_requests: dict[tuple[str, str], tuple[int, Future]] = {}
         self.workspace = workspace or DFMWorkspace()
         self.geometry_sessions = GeometrySessionPool(
             discover_geometry_executable(self.config.geometry_executable) or "",
-            request_timeout_seconds=self.config.geometry_timeout_seconds,
-            job_timeout_seconds=self.config.geometry_timeout_seconds,
+            request_timeout_seconds=self.config.geometry_request_timeout_seconds,
+            job_timeout_seconds=self.config.geometry_job_timeout_seconds,
             poll_interval_seconds=self.config.geometry_job_poll_interval_ms / 1000,
             idle_timeout_seconds=self.config.geometry_session_idle_timeout_seconds,
             max_sessions=self.config.geometry_session_max_processes,
@@ -1496,7 +1507,7 @@ class DFMService:
                 "forming_scope_id", "kind", "mode", "draw_direction", "coordinate_system",
                 "direction_source", "geometry_refs")})
         if scopes:
-            self._revise_forming_scopes(project_id, scopes, manifest.revision, snapshot.snapshot_id)
+            self._revise_forming_scopes(project_id, scopes, manifest.revision, snapshot.snapshot_id, _accept_default=False)
             return self._store(project_id).load()
         return manifest
 
@@ -1695,6 +1706,10 @@ class DFMService:
                            pending_removal_group=None, *, resume_workflow=True):
         manifest = self._store(project_id).load()
         review_identity = self._review_edit_identity(manifest, expected_snapshot_id)
+        if isinstance(expected_revision, bool) or not isinstance(expected_revision, int):
+            raise DFMError("manifest_revision_required", "Attribute editing requires the current project revision.")
+        if review_identity is None and expected_revision != manifest.revision:
+            raise DFMError("manifest_conflict", "Reload the current geometry before editing.")
         snapshot = self._latest_discovery_snapshot(manifest)
         if snapshot is None or not snapshot.worker_snapshot_id:
             raise DFMError("discovery_required", "Discover the model before editing surface attributes.")
@@ -1702,6 +1717,30 @@ class DFMService:
             or not isinstance(retire_ids, list) or any(not isinstance(identity, str) for identity in retire_ids)
             or (not annotations and not retire_ids)):
             raise DFMError("annotation_revision_invalid", "Supply annotation changes or retired IDs.")
+        allowed = {"annotation_id", "kind", "value", "geometry_refs", "properties"}
+        identities = [row.get("annotation_id") for row in annotations]
+        if (any(set(row) - allowed for row in annotations)
+            or any(not isinstance(identity, str) or not identity for identity in identities)
+            or len(set(identities)) != len(identities)):
+            raise DFMError("annotation_revision_invalid", "Supply unique annotation IDs and declared attribute fields.")
+        previous = {row["annotation_id"]: row for row in snapshot.annotations if row.get("status") != "stale"}
+        changes = []
+        for patch in annotations:
+            original = previous.get(patch["annotation_id"])
+            # An ID-only patch accepts a recognizer proposal; it is still required
+            # by appearance-dependent Worker calculations. An equal explicit edit
+            # merely closes the editor and must not implicitly approve a proposal.
+            approval = len(patch) == 1 and original and original.get("source") not in {"user", "user_confirmed"}
+            if original is None or approval or any(
+                not self._review_field_equal(key, original.get(key), value)
+                for key, value in patch.items() if key != "annotation_id"
+            ):
+                changes.append(patch if original is None or approval else {
+                    key: value for key, value in patch.items()
+                    if key == "annotation_id" or not self._review_field_equal(key, original.get(key), value)})
+        annotations = changes
+        if not annotations and not retire_ids:
+            return {**self._review_context(project_id), "unchanged": True}
         inputs = [item for item in self._active_inputs(manifest) if item.kind == "step"]
         if len(inputs) != 1:
             raise DFMError("input_selection_invalid", "Attribute editing requires one active STEP model.")
@@ -1727,6 +1766,21 @@ class DFMService:
         if resume_workflow and self._has_annotation_consumers(self._store(project_id).load(), changed_kinds):
             return self._after_workflow_update(project_id, response)
         return response
+
+    @staticmethod
+    def _review_field_equal(key, before, after):
+        if key in {"geometry_refs", "undercut_geometry_refs"}:
+            if not isinstance(before, list) or not isinstance(after, list):
+                return before == after
+            return sorted(json.dumps(ref, sort_keys=True) for ref in before) == sorted(
+                json.dumps(ref, sort_keys=True) for ref in after)
+        return before == after
+
+    @staticmethod
+    def _forming_proposal_equal(before, after):
+        # Confirmation metadata does not change the proposed geometry or direction.
+        return all(DFMService._review_field_equal(key, before.get(key), value)
+                   for key, value in after.items() if key not in {"direction_source", "status"})
 
     @staticmethod
     def _scope_content_sha256(scope: dict[str, Any]) -> str:
@@ -2187,7 +2241,8 @@ class DFMService:
                        coordinate_system="model", status="candidate")
         record = self._forming_scope_record(payload, snapshot.snapshot_id)
         original_record = self._forming_scope_record(original, snapshot.snapshot_id)
-        if self._forming_scope_review_payload(record) == self._forming_scope_review_payload(original_record):
+        if self._forming_proposal_equal(self._forming_scope_review_payload(original_record),
+                                        self._forming_scope_review_payload(record)):
             return {"ok": True, "project_id": project_id, "status": "forming_direction_unchanged",
                     "revision": manifest.revision, "snapshot": snapshot.to_dict(), "unchanged": True}
         edit, result = self._prepare_geometry_edit(project_id, manifest, inputs[0].sha256, expected_revision,
@@ -2207,7 +2262,7 @@ class DFMService:
 
     def _revise_forming_scopes(
         self, project_id: str, raw_scopes: object, expected_revision: object = None,
-        expected_snapshot_id: object = None,
+        expected_snapshot_id: object = None, *, _accept_default=True,
     ) -> dict[str, Any]:
         if not isinstance(raw_scopes, list) or not raw_scopes:
             raise DFMError(
@@ -2222,7 +2277,9 @@ class DFMService:
             "direction_source", "geometry_refs", "undercut_geometry_refs",
             "mechanism_kind", "candidate_solutions",
         }
-        if any(set(item) - allowed or not item.get("forming_scope_id") for item in scopes):
+        if (any(set(item) - allowed or not isinstance(item.get("forming_scope_id"), str)
+                or not item["forming_scope_id"] for item in scopes)
+            or len({item["forming_scope_id"] for item in scopes}) != len(scopes)):
             raise DFMError("forming_scope_invalid", "A forming proposal contains undeclared fields or lacks its ID.")
         manifest = self._store(project_id).load()
         review_identity = self._review_edit_identity(manifest, expected_snapshot_id)
@@ -2263,6 +2320,13 @@ class DFMService:
                                {"forming_scope_id": scope_id, "review_group_kind": expected_kind})
             hydrated.append(scope)
         scopes = hydrated
+        if _accept_default and all(self._forming_proposal_equal(previous_scopes[scope["forming_scope_id"]], scope) for scope in scopes):
+            ids = {scope["forming_scope_id"] for scope in scopes}
+            selected = [group.review_group_id for group in manifest.review_groups
+                        if group.kind in {"forming_scope", "product_forming"}
+                        and group.status in {"confirmed", "pending_review"} and ids.intersection(group.target_refs)]
+            result = self._confirm_discovery(project_id, expected_revision, selected, expected_snapshot_id)
+            return {**result, "status": "forming_direction_unchanged", "snapshot": discovery_snapshot.to_dict()}
         inputs = [item for item in self._active_inputs(manifest) if item.kind == "step"]
         if len(inputs) != 1:
             raise DFMError(
@@ -2282,19 +2346,21 @@ class DFMService:
                 "geometry_snapshot_missing",
                 "Forming-scope revision requires a live Discovery snapshot.",
             )
-        # Reconfirming an unchanged approved local plan must not invalidate its results.
-        # A candidate still needs a real confirmation, even when all fields are unchanged.
-        if len(scopes) == 1 and scopes[0]["mode"] == "local":
-            scope = scopes[0]
-            previous = previous_scopes[scope["forming_scope_id"]]
-            if (previous.get("status") == "confirmed"
-                and any(item.kind == "forming_scope" and item.status == "confirmed"
-                        and scope["forming_scope_id"] in item.target_refs
-                        and item.snapshot_id == discovery_snapshot.snapshot_id for item in manifest.review_groups)
-                and self._forming_scope_review_payload(self._forming_scope_record(scope, discovery_snapshot.snapshot_id))
-                    == self._forming_scope_review_payload(self._forming_scope_record(previous, discovery_snapshot.snapshot_id))):
-                return {"ok": True, "project_id": project_id, "status": "forming_direction_unchanged",
-                        "revision": manifest.revision, "snapshot": discovery_snapshot.to_dict(), "unchanged": True}
+        # Reconcile fingerprints before trusting prior approvals. No change to an
+        # approved main/local proposal requires a new snapshot or invalidation.
+        current_groups = forming_scope_review_groups(
+            [self._forming_scope_record(row, discovery_snapshot.snapshot_id) for row in previous_scopes.values()],
+            manifest.review_groups, snapshot_id=discovery_snapshot.snapshot_id, created_at=_utc_now())
+        def approved_unchanged(scope):
+            original = previous_scopes[scope["forming_scope_id"]]
+            return (original.get("status") == "confirmed"
+                and self._forming_proposal_equal(original, scope)
+                and any(group.status == "confirmed" and scope["forming_scope_id"] in group.target_refs
+                        and group.kind in {"product_forming", "forming_scope"} for group in current_groups))
+        scopes = [scope for scope in scopes if not approved_unchanged(scope)]
+        if not scopes:
+            return {"ok": True, "project_id": project_id, "status": "forming_direction_unchanged",
+                    "revision": manifest.revision, "snapshot": discovery_snapshot.to_dict(), "unchanged": True}
         current_snapshot = self._latest_discovery_snapshot(manifest)
         previous = {item["forming_scope_id"]: item for item in current_snapshot.forming_scopes} if current_snapshot else {}
         changed_main = [scope for scope in scopes if scope["mode"] == "main"
@@ -2317,10 +2383,15 @@ class DFMService:
                 self._fail_geometry_edit(project_id, edit, exc)
                 raise ReviewSaveError.from_error(exc, edit.edit_id) from exc
             self._adopt_committed_geometry(project_id, input_record.sha256)
-            return self._revise_forming_scopes(project_id, [scope], persisted.revision, snapshot.snapshot_id)
+            return self._revise_forming_scopes(project_id, [scope], persisted.revision, snapshot.snapshot_id, _accept_default=False)
         edit, result = self._prepare_geometry_edit(project_id, manifest, input_record.sha256,
             manifest.revision if expected_revision is None else expected_revision, "forming_scopes.revise",
-            {"snapshot_id": logical_snapshot_id, "scopes": [{**scope, "status": "confirmed"} for scope in scopes]},
+            {"snapshot_id": logical_snapshot_id, "scopes": [
+                {"forming_scope_id": scope["forming_scope_id"], "status": "confirmed", "direction_source": "user_confirmed",
+                 **{key: value for key, value in scope.items()
+                    if key not in {"forming_scope_id", "direction_source"}
+                    and not self._review_field_equal(key, previous_scopes[scope["forming_scope_id"]].get(key), value)}}
+                for scope in scopes]},
             expected_identity=review_identity[1] if review_identity else None)
         scope_ids = {str(item["forming_scope_id"]) for item in scopes}
         try:
@@ -2351,15 +2422,69 @@ class DFMService:
             "next_action": "plan",
         }
 
+    def _rebase_unchanged_confirmation(self, manifest, expected_snapshot_id, requested_ids, current_groups, *, current_snapshot=None):
+        """Rebase explicit content approvals, never geometry edits or unseen proposals."""
+        if expected_snapshot_id is None:
+            return requested_ids, False
+        current = current_snapshot if current_snapshot is not None else self._latest_discovery_snapshot(manifest)
+        if current and current.snapshot_id == expected_snapshot_id:
+            return requested_ids, False
+        conflict = DFMError("geometry_edit_conflict", "The reviewed snapshot changed; reload the current state.",
+            {"expected_snapshot_id": expected_snapshot_id, "current_snapshot_id": current.snapshot_id if current else None,
+             "next_action": "refresh_review"})
+        order = {item.snapshot_id: index for index, item in enumerate(manifest.discovery_snapshots)}
+        old_index = order.get(expected_snapshot_id) if isinstance(expected_snapshot_id, str) else None
+        if current is None or current.snapshot_id not in order or old_index is None or not requested_ids:
+            raise conflict
+        previous = manifest.discovery_snapshots[old_index]
+        if (previous.status != "frozen" or previous.input_hashes != current.input_hashes
+            or previous.topology_snapshot_id != current.topology_snapshot_id or previous.process != current.process):
+            raise conflict
+        normalized = set()
+        aliases = 0
+        old_scopes = {row["forming_scope_id"]: self._forming_scope_record(row, previous.snapshot_id)
+                      for row in previous.forming_scopes}
+        old_groups = {group.review_group_id: group for group in forming_scope_review_groups(
+            list(old_scopes.values()), [], snapshot_id=previous.snapshot_id, created_at=previous.created_at)}
+        current_scopes = {row["forming_scope_id"]: row for row in current.forming_scopes}
+        for identity in requested_ids:
+            group = current_groups.get(identity)
+            if group and group.status in {"pending_review", "confirmed"}:
+                # Stable group IDs are content fingerprints. A group created after
+                # the reviewed snapshot (including an A->B->A revision) is unseen.
+                if not group.content_sha256 or order.get(group.snapshot_id, old_index + 1) > old_index:
+                    raise conflict
+                normalized.add(identity)
+                continue
+            old_group = old_groups.get(identity)
+            if old_group and len(old_group.target_refs) == 1:
+                scope_id = old_group.target_refs[0]
+                scope = current_scopes.get(scope_id)
+                accepted = next((item for item in current_groups.values()
+                    if item.kind == old_group.kind and item.target_refs == [scope_id] and item.status == "confirmed"), None)
+                if (scope and scope.get("status") == "confirmed" and accepted
+                    and self._forming_proposal_equal(self._forming_scope_review_payload(old_scopes[scope_id]),
+                        self._forming_scope_review_payload(self._forming_scope_record(scope, current.snapshot_id)))):
+                    # Another request already accepted the same proposal; changing
+                    # inferred -> user_confirmed gives it a new group fingerprint.
+                    normalized.add(accepted.review_group_id)
+                    aliases += 1
+                    continue
+            raise conflict
+        _LOG.info("DFM review confirm project=%s stage=rebase_unchanged_snapshot from=%s to=%s groups=%s accepted_aliases=%s",
+                  manifest.project_id, expected_snapshot_id, current.snapshot_id, len(normalized), aliases)
+        return normalized, True
+
     def _confirm_discovery(
         self,
         project_id: str,
         expected_revision: object,
         raw_review_group_ids: object = None,
         expected_snapshot_id: object = None,
+        compact: bool = False,
     ) -> dict[str, Any]:
-        if geometry_backend_analyzer_key(self.config.geometry_backend) == "occt_cpp":
-            self._ensure_occt_geometry_capability(project_id)
+        # Accepting a displayed proposal changes the review ledger only. Geometry
+        # changes use the separate revise APIs; no Worker/session is needed here.
         if expected_revision is not None and (
             isinstance(expected_revision, bool)
             or not isinstance(expected_revision, int)
@@ -2370,15 +2495,6 @@ class DFMService:
             )
         store = self._store(project_id)
         manifest = store.load()
-        review_identity = self._review_edit_identity(manifest, expected_snapshot_id)
-        revision = (
-            expected_revision
-            if isinstance(expected_revision, int)
-            else manifest.revision
-        )
-        if review_identity is None and revision != manifest.revision:
-            raise DFMError("manifest_conflict", "Reload the current review before confirming.",
-                           {"expected": revision, "actual": manifest.revision})
         review = manifest.capabilities.get("discovery_review", {})
         if raw_review_group_ids is not None and (
             not isinstance(raw_review_group_ids, list)
@@ -2398,6 +2514,20 @@ class DFMService:
             if item.status == "pending_review"
         }
         current_groups = {item.review_group_id: item for item in discovered.review_groups}
+        requested_group_ids, rebased = self._rebase_unchanged_confirmation(
+            manifest, expected_snapshot_id, requested_group_ids, current_groups, current_snapshot=snapshot)
+        if rebased:
+            expected_snapshot_id = snapshot.snapshot_id
+            expected_revision = manifest.revision
+        review_identity = self._review_edit_identity(manifest, expected_snapshot_id)
+        revision = expected_revision if isinstance(expected_revision, int) else manifest.revision
+        if review_identity is None and revision != manifest.revision:
+            raise DFMError("manifest_conflict", "Reload the current review before confirming.",
+                           {"expected": revision, "actual": manifest.revision})
+
+        def confirmation_result(response):
+            return {**response, "review_rebased": True} if rebased else response
+
         if requested_group_ids:
             invalid = {identity for identity in requested_group_ids
                        if identity not in current_groups
@@ -2408,7 +2538,7 @@ class DFMService:
             requested_group_ids -= {identity for identity, group in current_groups.items()
                                     if group.status == "confirmed"}
             if not requested_group_ids:
-                return {**self._confirmation_response(manifest), "unchanged": True}
+                return confirmation_result({**self._confirmation_response(manifest, compact=compact), "unchanged": True})
         if not requested_group_ids:
             requested_group_ids = {
                 item.review_group_id
@@ -2417,7 +2547,7 @@ class DFMService:
             }
         if not requested_group_ids:
             if review.get("status") == "confirmed":
-                return {**self._confirmation_response(manifest), "unchanged": True}
+                return confirmation_result({**self._confirmation_response(manifest, compact=compact), "unchanged": True})
             raise DFMError(
                 "discovery_review_closed", "Discovery is not awaiting confirmation."
             )
@@ -2430,122 +2560,48 @@ class DFMService:
             )
         product_groups = {identity for identity in requested_group_ids
                           if pending_groups[identity].kind in {"product_forming", "forming_scope"}}
-        if product_groups:
-            scope_ids = {target for identity in product_groups for target in pending_groups[identity].target_refs}
-            selected_scopes = [{key: value for key, value in scope.items() if key in {
-                "forming_scope_id", "kind", "mode", "draw_direction", "coordinate_system", "direction_source",
-                "geometry_refs", "undercut_geometry_refs", "mechanism_kind", "candidate_solutions"
-            }} for scope in snapshot.forming_scopes if scope["forming_scope_id"] in scope_ids]
-            result = self._revise_forming_scopes(project_id, selected_scopes, revision, expected_snapshot_id)
-            remaining = requested_group_ids - product_groups
-            if remaining:
-                return self._confirm_discovery(project_id, result["revision"], sorted(remaining),
-                    result["snapshot"]["snapshot_id"] if review_identity else None)
-            context = self._review_context(project_id)
-            return {**context, "status": "forming_scopes_confirmed", "next_action": "plan"}
-        appearance = [row for row in snapshot.annotations
-                      if row.get("kind") == "appearance" and row.get("status", "active") == "active"]
-        if any(row.get("source") == "recognizer" for row in appearance):
-            # Both classes form one model-wide partition. Commit the original IDs
-            # together once each displayed group has been accepted by the user.
-            accepted_ids = {target for group in current_groups.values()
-                            if group.kind == "surface_attribute" and (
-                                group.status == "confirmed" or group.review_group_id in requested_group_ids)
-                            for target in group.target_refs}
-            if all(row["annotation_id"] in accepted_ids for row in appearance):
-                result = self._revise_annotations(
-                    project_id, [{"annotation_id": row["annotation_id"]} for row in appearance], [],
-                    revision, expected_snapshot_id, resume_workflow=False,
-                )
-                return self._confirm_discovery(project_id, result["revision"], sorted(requested_group_ids),
-                                               result["snapshot_id"] if review_identity else None)
+        scope_ids = {target for identity in product_groups for target in pending_groups[identity].target_refs}
+        for scope in snapshot.forming_scopes:
+            if scope["forming_scope_id"] not in scope_ids:
+                continue
+            if not forming_proposal_complete(scope):
+                raise DFMError("forming_scope_incomplete", "Complete the forming faces, mechanism and exit direction before accepting this proposal.",
+                               {"forming_scope_id": scope["forming_scope_id"]})
         confirmed_at = _utc_now()
-        confirmed_targets = {
-            target
-            for group_id in requested_group_ids
-            if pending_groups[group_id].kind != "surface_attribute"
-            for target in pending_groups[group_id].target_refs
-        }
-        confirmed_groups = [
-            replace(
-                item,
-                status="confirmed",
-                confirmed_at=confirmed_at,
-            )
-            if item.review_group_id in requested_group_ids
-            else item
-            for item in discovered.review_groups
-        ]
-        def apply(current: ProjectManifest) -> ProjectManifest:
-            source = discovered
-            groups_to_save = confirmed_groups
-            if review_identity:
-                if geometry_identity(current, review_identity[0]) != review_identity[1]:
-                    raise DFMError("geometry_edit_conflict", "The reviewed geometry changed before confirmation.")
-                live_groups = {item.review_group_id: item for item in current.review_groups}
-                if any(identity not in live_groups or live_groups[identity].status != "pending_review"
-                       or live_groups[identity].content_sha256 != pending_groups[identity].content_sha256
-                       for identity in requested_group_ids):
-                    raise DFMError("review_group_stale", "A selected review group changed before confirmation.")
-                source = current
-                groups_to_save = [replace(item, status="confirmed", confirmed_at=confirmed_at)
-                                  if item.review_group_id in requested_group_ids else item
-                                  for item in source.review_groups]
-            pending_structure = any(item.kind == "ordinary_structure" and item.status == "pending_review"
-                                    for item in groups_to_save)
-            capabilities = dict(source.capabilities)
-            capabilities["discovery_review"] = {
-                **dict(source.capabilities.get("discovery_review", review)),
-                "status": (
-                    "pending" if pending_structure else "confirmed"
-                ),
-                "snapshot_id": snapshot.snapshot_id,
-                "confirmed_at": (
-                    None if pending_structure else confirmed_at
-                ),
-            }
-            return replace(
-                current,
-                features=[
-                    replace(item, status="confirmed")
-                    if item.feature_id in confirmed_targets
-                    else item
-                    for item in source.features
-                ],
-                regions=source.regions,
-                observations=source.observations,
-                fusion_links=source.fusion_links,
-                discovery_snapshots=source.discovery_snapshots,
-                artifacts=source.artifacts,
-                review_groups=groups_to_save,
-                capabilities=capabilities,
-                updated_at=_utc_now(),
-            )
+        def guard_confirmation(current):
+            if review_identity and geometry_identity(current, review_identity[0]) != review_identity[1]:
+                raise DFMError("geometry_edit_conflict", "The reviewed geometry changed before confirmation.")
+        confirmed = store.confirm_review_groups(
+            {identity: pending_groups[identity].content_sha256 for identity in requested_group_ids},
+            confirmed_at, snapshot.snapshot_id, expected_revision=revision if review_identity is None else None,
+            guard=guard_confirmation)
+        confirmed = self._ensure_clarifications(project_id, phase="analysis", manifest=confirmed)
+        return confirmation_result(self._confirmation_response(confirmed, compact=compact))
 
-        confirmed = store.update(apply, expected_revision=revision if review_identity is None else None)
-        confirmed = self._ensure_clarifications(project_id, phase="analysis")
-        return self._confirmation_response(confirmed)
-
-    def _confirmation_response(self, confirmed: ProjectManifest) -> dict[str, Any]:
+    def _confirmation_response(self, confirmed: ProjectManifest, *, compact=False) -> dict[str, Any]:
         project_id = confirmed.project_id
         started = time.monotonic()
-        _LOG.info("DFM review save project=%s stage=update_viewer revision=%s", project_id, confirmed.revision)
+        _LOG.info("DFM review save project=%s stage=build_confirmation_receipt revision=%s", project_id, confirmed.revision)
         snapshot = self._latest_discovery_snapshot(confirmed)
         pending_groups = [item for item in confirmed.review_groups if item.status == "pending_review"]
         pending_objects = any(item.kind in {"ordinary_structure", "surface_attribute"} for item in pending_groups)
         pending_forming = any(item.kind in {"forming_scope", "product_forming"} for item in pending_groups)
+        if compact:
+            return {"ok": True, "project_id": project_id, "revision": confirmed.revision,
+                    "snapshot_id": snapshot.snapshot_id, "worker_snapshot_id": snapshot.worker_snapshot_id,
+                    "review_update": {"confirmed_review_group_ids": [group.review_group_id for group in confirmed.review_groups
+                                      if group.status == "confirmed"], "pending_count": len(pending_groups)}}
         open_clarifications = self._open_clarifications(confirmed, phase="analysis")
-        viewer_path = materialize_discovery_viewer_manifest(
-            self.workspace.project_dir(project_id), confirmed,
-            review_status="pending" if pending_groups else "confirmed",
-        )
-        _LOG.info("DFM review save project=%s stage=viewer_ready elapsed=%.1fs", project_id, time.monotonic() - started)
+        # Approval did not change a face, mesh or geometry snapshot. Preserve the
+        # existing Viewer artifact instead of rebuilding it for every acceptance.
+        viewer_path = None
+        _LOG.info("DFM review save project=%s stage=review_response_ready elapsed=%.1fs", project_id, time.monotonic() - started)
         return {
             "ok": True, "project_id": project_id, "phase": "discovery",
             "status": ("discovery_review_required" if pending_objects else
                        "forming_scope_review_required" if pending_forming else "discovery_confirmed"),
             "snapshot": snapshot.to_dict(), "annotations": snapshot.annotations,
-            "relationships": snapshot.relationships, "forming_scopes": snapshot.forming_scopes,
+            "relationships": snapshot.relationships, "forming_scopes": reviewed_forming_scopes(snapshot, confirmed.review_groups),
             "revision": confirmed.revision, "viewer_manifest": str(viewer_path) if viewer_path else None,
             "review_groups": [item.to_dict() for item in pending_groups],
             "requires_user_response": bool(pending_groups or open_clarifications),
@@ -2567,7 +2623,7 @@ class DFMService:
             "phase": "discovery",
             "annotations": snapshot.annotations,
             "relationships": snapshot.relationships,
-            "forming_scopes": snapshot.forming_scopes,
+            "forming_scopes": reviewed_forming_scopes(snapshot, manifest.review_groups),
             "plan": discovery_plan.to_dict(),
             "snapshot": snapshot.to_dict(),
             "features": [
@@ -2701,7 +2757,9 @@ class DFMService:
 
     def _review_context(self, project_id: str, *, manifest: ProjectManifest | None = None) -> dict[str, Any]:
         """Read current reviewable state without starting algorithms or changing it."""
-        manifest = manifest if manifest is not None else self._store(project_id).load()
+        if manifest is None:
+            return self._store(project_id)._read_projection(
+                lambda current: self._review_context(project_id, manifest=current))
         snapshot = self._latest_discovery_snapshot(manifest)
         if snapshot is None:
             raise DFMError("discovery_required", "Feature discovery must finish before review.")
@@ -2709,12 +2767,12 @@ class DFMService:
         groups = [item for item in self._structure_review_groups(manifest, snapshot) if item.status != "stale"]
         return {
             "ok": True, "project_id": project_id, "revision": manifest.revision,
-            "edit_timeout_ms": (self.config.geometry_timeout_seconds + 60) * 1000,
+            "edit_timeout_ms": (self.config.geometry_job_timeout_seconds + 60) * 1000,
             "snapshot_id": snapshot.snapshot_id, "worker_snapshot_id": snapshot.worker_snapshot_id,
             "features": [item.to_dict() for item in active_features(manifest, active)],
             "annotations": snapshot.annotations, "relationships": snapshot.relationships,
             "annotation_kinds": manifest.capabilities.get("geometry_discovery", {}).get("annotation_kinds", []),
-            "forming_scopes": snapshot.forming_scopes,
+            "forming_scopes": reviewed_forming_scopes(snapshot, groups),
             "review_groups": [item.to_dict() for item in groups],
             "review_save_failure": review_save_failure_context(manifest, groups),
         }
@@ -3421,6 +3479,29 @@ class DFMService:
         """Return UI metadata for one pending ontology-driven question."""
         return self.clarification_metadata_batch(project_id, [fact_name])[fact_name]
 
+    def analysis_clarification_context(self, project_id: str) -> dict[str, Any] | None:
+        """Read a fresh batch form without reconciling or writing project state."""
+        from tools.clarify_tool import _dfm_analysis_batch_context
+
+        manifest = self._store(project_id).load()
+        if self._open_clarifications(manifest, phase="discovery"):
+            return None
+        snapshot = self._latest_discovery_snapshot(manifest)
+        if snapshot is None:
+            return None
+        context = _dfm_analysis_batch_context(self, project_id, {
+            "process": manifest.process,
+            "open_clarifications": [
+                item.to_dict() for item in self._open_clarifications(manifest, phase="analysis")
+            ],
+        })
+        if context is not None and (
+            context.get("revision") != manifest.revision
+            or context.get("snapshot_id") != snapshot.snapshot_id
+        ):
+            raise DFMError("manifest_conflict", "DFM review changed while refreshing the form.")
+        return context
+
     def clarification_metadata_batch(self, project_id: str, fact_names: list[str]) -> dict[str, dict[str, Any]]:
         """Read one committed revision for the entire question batch."""
         if not fact_names:
@@ -3575,9 +3656,13 @@ class DFMService:
         return store.update(reconcile)
 
     def _ensure_clarifications(
-        self, project_id: str, *, phase: str = "all"
+        self, project_id: str, *, phase: str = "all", manifest: ProjectManifest | None = None
     ) -> ProjectManifest:
         store = self._store(project_id)
+        current = manifest if manifest is not None else store.load()
+        known = {item.clarification_id for item in current.clarifications}
+        if all(item.clarification_id in known for item in self._open_clarifications(current, phase=phase)):
+            return current
 
         def ensure(current: ProjectManifest) -> ProjectManifest:
             pending = self._open_clarifications(current, phase=phase)
@@ -3671,12 +3756,19 @@ class DFMService:
         process_plan,
         manifest,
         snapshot,
+        *,
+        primary_feature_refs=None,
     ):
         """Bind public G operands to immutable Worker feature identities."""
 
         # A rule without a matching Factor branch is a coverage gap only when
         # its published Feature actually exists in this discovery scope.
         available = active_features(manifest, snapshot.feature_refs)
+        primary_features = available if primary_feature_refs is None else [
+            feature for feature in available if feature.feature_id in primary_feature_refs
+        ]
+        features_by_id = {feature.feature_id: feature for feature in available}
+        snapshot_feature_refs = set(snapshot.feature_refs)
         scoped_skips = []
         for skipped in process_plan.skipped_checks:
             context = self.ontology_store.check_context(skipped.check_id)
@@ -3686,7 +3778,7 @@ class DFMService:
                 for relation in context["relations"]
                 if relation["predicate"] == "APPLIES_TO_FEATURE"
             }
-            feature_refs = sorted(feature.feature_id for feature in available if feature.kind in kinds)
+            feature_refs = sorted(feature.feature_id for feature in primary_features if feature.kind in kinds)
             if feature_refs:
                 scoped_skips.append(replace(skipped, details={
                     **skipped.details, "feature_refs": feature_refs,
@@ -3721,7 +3813,7 @@ class DFMService:
             )
             latest_scopes = {
                 str(raw["forming_scope_id"]): self._forming_scope_record(raw, snapshot.worker_snapshot_id)
-                for raw in snapshot.forming_scopes
+                for raw in reviewed_forming_scopes(snapshot, manifest.review_groups)
             }
             confirmed_scopes = [
                 item
@@ -3785,20 +3877,24 @@ class DFMService:
                         choice["feature_role"] = (selector or {}).get("feature_role", "body")
                 return matching or [fixed]
 
-            def candidates(selector):
+            candidate_cache = {}
+
+            def candidates(selector, *, primary=False):
                 feature_kind = str(selector.get("feature_kind") or "")
-                return [
-                    item
-                    for item in available
-                    if (not feature_kind or item.kind == feature_kind
-                        or (feature_kind == "*" and item.kind in selector.get("feature_kinds", [])))
-                ]
+                key = (primary, feature_kind, tuple(selector.get("feature_kinds", [])))
+                if key not in candidate_cache:
+                    candidate_cache[key] = [
+                        item for item in (primary_features if primary else available)
+                        if (not feature_kind or item.kind == feature_kind
+                            or (feature_kind == "*" and item.kind in key[2]))
+                    ]
+                return candidate_cache[key]
 
             def relationship_refs(feature):
                 refs: set[str] = set()
 
                 def collect(value):
-                    if isinstance(value, str) and value in snapshot.feature_refs:
+                    if isinstance(value, str) and value in snapshot_feature_refs:
                         refs.add(value)
                     elif isinstance(value, dict):
                         for nested in value.values():
@@ -3821,12 +3917,12 @@ class DFMService:
                     binding.binding_id, {}
                 )
                 primary_candidates = candidates(
-                    selector_map.get(binding.operand_alias, {})
+                    selector_map.get(binding.operand_alias, {}), primary=True,
                 )
                 for primary in primary_candidates:
                     selected_additional = []
                     complete = True
-                    related = relationship_refs(primary)
+                    related = relationship_refs(primary) if binding.additional_operands else ()
                     for operand in binding.additional_operands:
                         operand_candidates = candidates(
                             selector_map.get(operand.alias, {})
@@ -3875,11 +3971,7 @@ class DFMService:
                         *[
                             context_choices(
                                 operand.geometric_id,
-                                next(
-                                    item
-                                    for item in available
-                                    if item.feature_id == operand.feature_refs[0]
-                                ),
+                                features_by_id[operand.feature_refs[0]],
                                 selector_map.get(operand.alias, {}),
                             )
                             for operand in selected_additional
@@ -4035,6 +4127,8 @@ class DFMService:
         project_id: str,
         run_id: str,
         wait_seconds: object = 0,
+        *,
+        on_update: Callable[[RunRecord], None] | None = None,
     ) -> dict[str, Any]:
         """Return the complete deterministic Runtime when Agent editing can begin."""
 
@@ -4056,6 +4150,7 @@ class DFMService:
             run = self.jobs.status(project_id, run_id)
             if run.status not in {RunStatus.QUEUED, RunStatus.RUNNING}:
                 break
+            self.jobs.require_report_support(run)
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 return {
@@ -4112,6 +4207,23 @@ class DFMService:
                 {"run_id": run_id, "status": run.status.value},
             )
 
+        self.jobs.require_report_support(run)
+        if (run.plan_snapshot or {}).get("report_metadata") is not None:
+            self.jobs.start_report(project_id, run_id, on_update=on_update)
+            while True:
+                context = self.jobs.report_interpretation_context(project_id, run_id)
+                current = self.jobs.status(project_id, run_id)
+                if context is not None:
+                    return {"ok": True, "project_id": project_id, "ready": True, "complete": False,
+                            "next_action": "render_html", "interpretation_context": context["context"],
+                            "remaining_seconds": context["remaining_seconds"],
+                            "run": self._report_run_dict(current)}
+                if current.status is not RunStatus.REPORTING or time.monotonic() >= deadline:
+                    complete = current.status is not RunStatus.REPORTING
+                    return {"ok": True, "project_id": project_id, "ready": False, "complete": complete,
+                            "next_action": "result" if current.status is RunStatus.SUCCEEDED else "status" if complete else "report_context",
+                            "run": self._report_run_dict(current)}
+                time.sleep(min(0.05, max(0, deadline - time.monotonic())))
         runtime_artifact = next(
             (
                 item
@@ -4181,6 +4293,16 @@ class DFMService:
                 "complete": True,
                 "next_action": "result",
             }
+        self.jobs.require_report_support(run)
+        if (run.plan_snapshot or {}).get("report_metadata") is not None:
+            accepted = self.jobs.submit_report_interpretation(
+                project_id, run_id, llm_content, on_update=on_update
+            )
+            current = self.jobs.status(project_id, run_id)
+            return {"ok": True, "project_id": project_id, "accepted": accepted,
+                    "complete": current.status is not RunStatus.REPORTING,
+                    "next_action": "result" if current.status is RunStatus.SUCCEEDED else "status",
+                    "run": self._report_run_dict(current)}
         if run.status not in {
             RunStatus.REPORTING,
             RunStatus.SUCCEEDED,
@@ -4333,8 +4455,10 @@ class DFMService:
         self,
         project_id: str,
         params: dict[str, Any],
-    ) -> Callable[[RunRecord], None]:
+    ) -> Callable[[RunRecord], None] | None:
         progress_callback = params.get("_tool_progress_callback")
+        if not callable(progress_callback):
+            return None
         tool_call_id = str(params.get("_tool_call_id") or "")
 
         def on_update(updated: RunRecord) -> None:
@@ -4363,6 +4487,14 @@ class DFMService:
                 ),
                 None,
             )
+            fact_html_report = next(
+                (
+                    item
+                    for item in reversed(updated.artifacts)
+                    if item.kind == "report_fact_html"
+                ),
+                None,
+            )
             latest_text = (
                 f", latest {latest.kind}: {latest.relative_path}"
                 if latest is not None
@@ -4372,6 +4504,14 @@ class DFMService:
                 f"DFM {updated.status.value}: {updated.stage or 'working'} "
                 f"({updated.progress_percent}%, {len(updated.artifacts)} artifacts{latest_text})"
             )
+            timeout = {}
+            if updated.status is RunStatus.FAILED and updated.error:
+                code = updated.error.get("code")
+                message = updated.error.get("message")
+                if (code in ("geometry_operation_timeout", "report_fact_timeout")
+                        and isinstance(message, str) and message.strip()):
+                    preview = message
+                    timeout = {"dfm_timeout_code": code}
             try:
                 progress_callback(
                     "background.tool.complete"
@@ -4409,12 +4549,229 @@ class DFMService:
                         if html_report is not None
                         else None
                     ),
+                    report_fact_html=(
+                        str(
+                            (
+                                self.workspace.project_dir(project_id)
+                                / fact_html_report.relative_path
+                            ).resolve()
+                        )
+                        if fact_html_report is not None
+                        else None
+                    ),
                     is_error=updated.status in {RunStatus.FAILED, RunStatus.BLOCKED},
+                    **timeout,
                 )
             except Exception:
                 return
 
         return on_update
+
+    def _prepare_confirmed_fact(self, manifest: ProjectManifest, params: dict[str, Any], cache=None) -> FactRecord:
+        """Use the same validation for individual and atomic form answers."""
+        cache = {} if cache is None else cache
+        def cached(key, build):
+            if key not in cache:
+                cache[key] = build()
+            return cache[key]
+        name, check_id, referenced_feature_id = self._fact_scope_reference(
+            str(params.get("fact_name") or "")
+        )
+        explicit_feature_id = str(params.get("feature_id") or "").strip() or None
+        if (
+            explicit_feature_id
+            and referenced_feature_id
+            and explicit_feature_id != referenced_feature_id
+        ):
+            raise DFMError(
+                "fact_invalid",
+                "feature_id conflicts with the scoped fact reference.",
+            )
+        feature_id = explicit_feature_id or referenced_feature_id
+        if not name:
+            raise DFMError("fact_invalid", "fact_name is required.")
+
+        raw_value = params.get("fact_value")
+        normalized_value = self._normalize_fact_value(name, raw_value)
+        if name == "process":
+            if check_id or feature_id:
+                raise DFMError(
+                    "fact_invalid",
+                    "process cannot be Check- or Feature-scoped.",
+                )
+            self.process_registry.get(normalized_value)
+        else:
+            process = str(manifest.process or self.config.default_process)
+            snapshot = next(
+                (
+                    item
+                    for item in reversed(manifest.discovery_snapshots)
+                    if item.status == "frozen"
+                ),
+                None,
+            )
+            if check_id and (
+                name not in self._CHECK_SCOPED_FACTS.get(process, ())
+                or snapshot is None
+                or check_id
+                not in cached(("checks", process), lambda: self._applicable_analysis_check_ids(manifest, snapshot))
+            ):
+                raise DFMError(
+                    "fact_invalid",
+                    "This factor is not required by the discovered Check.",
+                    {"fact_name": name, "check_id": check_id},
+                )
+            if feature_id:
+                requirement = next(
+                    (
+                        item
+                        for item in cached(("requirements", process),
+                            lambda: self.process_registry.get(process).fact_requirements())
+                        if self._canonical_fact_name(item.name) == name
+                    ),
+                    None,
+                )
+                feature_ref = f"{name}@{check_id}" if check_id else name
+                allowed_feature_ids = cached(("features", feature_ref),
+                    lambda: self.clarification_feature_refs(manifest.project_id, feature_ref, manifest=manifest))
+                if (
+                    requirement is None
+                    or requirement.impact_scope != "特征实例级"
+                    or feature_id not in allowed_feature_ids
+                ):
+                    raise DFMError(
+                        "fact_invalid",
+                        "This factor is not required by the discovered Feature instance.",
+                        {"fact_name": name, "feature_id": feature_id},
+                    )
+            choices = (
+                ()
+                if name == "pull_dir"
+                else cached(("choices", process, name, check_id), lambda: self.clarification_choices(
+                    process, f"{name}@{check_id}" if check_id else name
+                ))
+            )
+            if check_id and not choices:
+                raise DFMError(
+                    "fact_invalid",
+                    "The discovered Check has no published choices for this factor.",
+                    {"fact_name": name, "check_id": check_id},
+                )
+            if choices:
+                if isinstance(normalized_value, str):
+                    normalized_value = normalized_value.strip()
+                if normalized_value not in choices:
+                    raise DFMError(
+                        "fact_invalid",
+                        "Fact value is not a published option for this factor.",
+                        {
+                            "fact_name": name,
+                            "value": raw_value,
+                            "allowed_values": list(choices),
+                        },
+                    )
+
+        fact = FactRecord(
+            f"fact_{uuid4().hex[:16]}",
+            name,
+            normalized_value,
+            "user",
+            "confirmed",
+            check_id=check_id,
+            feature_id=feature_id,
+        )
+
+        return fact
+
+    def _apply_confirmed_facts(self, current: ProjectManifest, facts: list[FactRecord]) -> ProjectManifest:
+        plans = []
+        for plan in current.plans:
+            affected_ids = []
+            invalidated_by = None
+            for fact in facts:
+                affected = self._affected_operations_for_fact(plan, fact.name)
+                geometric_affected = bool(plan.plan_fragments) and (
+                    fact.name in {"process", "model_units"}
+                    or any(fact.name in binding.required_fact_names for binding in plan.rule_bindings
+                           if isinstance(binding, GeometricRuleBinding)))
+                if affected or geometric_affected:
+                    affected_ids.extend(affected)
+                    invalidated_by = f"fact:{fact.name}"
+            plans.append(replace(plan, status="invalidated", invalidated_by=invalidated_by,
+                                 affected_operation_ids=list(dict.fromkeys(affected_ids)))
+                         if invalidated_by else plan)
+        observations = current.observations
+        clarifications = current.clarifications
+        process, process_source, domain = current.process, current.process_source, current.domain
+        for fact in facts:
+            observations = [replace(item, status="confirmed_by_user")
+                if fact.check_id is None and fact.feature_id is None
+                and self._observation_factor_name(item) == fact.name and item.value == fact.value
+                and item.status in {"candidate", "needs_confirmation", "conflict"} else item
+                for item in observations]
+            clarifications = [replace(item, status="answered", answer=fact.value)
+                if item.clarification_id == self._clarification_id(fact.name, check_id=fact.check_id,
+                                                                  feature_id=fact.feature_id) else item
+                for item in clarifications]
+            if fact.name == "process":
+                process, process_source = fact.value, "user_confirmed"
+                domain = "injection_molding" if fact.value == "injection" else "die_casting" if fact.value == "die_casting" else domain
+        return replace(current, facts=[*current.facts, *facts], observations=observations,
+                       process=process, process_source=process_source, domain=domain,
+                       clarifications=clarifications, plans=plans, updated_at=_utc_now())
+
+    def _confirmed_fact_response(self, manifest: ProjectManifest, fact: FactRecord) -> dict[str, Any]:
+        if self._open_clarifications(manifest, phase="discovery"):
+            next_action = "clarify"
+        elif fact.name in self._DISCOVERY_FACT_NAMES or not any(
+                item.status == "frozen" for item in manifest.discovery_snapshots):
+            next_action = "discover"
+        elif self._open_clarifications(manifest, phase="analysis"):
+            next_action = "clarify"
+        else:
+            next_action = "plan"
+        return {"ok": True, "project_id": manifest.project_id, "fact": fact.to_dict(),
+                "revision": manifest.revision, "next_action": next_action}
+
+    def confirm_analysis_facts(self, project_id: str, answers: list[dict[str, Any]], *,
+                               expected_snapshot_id: str, expected_revision: int) -> dict[str, Any]:
+        """Commit one accepted analysis form; no public tool or storage contract added."""
+        if (not isinstance(answers, list) or not answers or type(expected_revision) is not int
+                or not isinstance(expected_snapshot_id, str) or not expected_snapshot_id):
+            raise DFMError("fact_invalid", "An analysis batch requires answers and its accepted review identity.")
+        if any(not isinstance(row, dict) or not isinstance(row.get("fact_name"), str)
+               or not row["fact_name"] for row in answers):
+            raise DFMError("fact_invalid", "Every batch answer requires a fact name.")
+        references = [self._fact_scope_reference(row["fact_name"]) for row in answers]
+        if len(set(references)) != len(references):
+            raise DFMError("fact_invalid", "Duplicate batch answers are not allowed.")
+        store = self._store(project_id)
+        def check_identity(current):
+            require_saved_review(current)
+            snapshot = self._latest_discovery_snapshot(current)
+            if (current.revision != expected_revision or snapshot is None
+                    or snapshot.snapshot_id != expected_snapshot_id):
+                raise DFMError("manifest_conflict", "The analysis form snapshot changed; refresh it.")
+            if any(group.status == "pending_review" for group in current.review_groups):
+                raise DFMError("review_group_stale", "Finish the current review before submitting analysis answers.")
+        current = store.load()
+        check_identity(current)
+        expected = {self._fact_scope_reference(row.clarification_id.removeprefix("clarification_"))
+                    for row in self._open_clarifications(current, phase="analysis")}
+        if set(references) != expected:
+            raise DFMError("fact_invalid", "Answer exactly the current analysis questions; refresh the form.")
+        cache = {}
+        for row in answers:
+            self._prepare_confirmed_fact(current, row, cache)
+        # Keep the accepted form's stricter scope/completeness checks, while
+        # using the team's single durable batch commit. Its revision CAS also
+        # rejects any edit made after these read-only checks.
+        return self.confirm_clarification_batch(
+            project_id,
+            [{"fact_name": row["fact_name"], "value": row["fact_value"]} for row in answers],
+            expected_snapshot_id=expected_snapshot_id,
+            expected_revision=expected_revision,
+        )
 
     def project(self, action: str, **params: Any) -> dict[str, Any]:
         if action == "ontology_status":
@@ -4496,200 +4853,32 @@ class DFMService:
                 ),
             }
         if action == "confirm_fact":
-            name, check_id, referenced_feature_id = self._fact_scope_reference(
-                str(params.get("fact_name") or "")
-            )
-            explicit_feature_id = str(params.get("feature_id") or "").strip() or None
-            if (
-                explicit_feature_id
-                and referenced_feature_id
-                and explicit_feature_id != referenced_feature_id
-            ):
-                raise DFMError(
-                    "fact_invalid",
-                    "feature_id conflicts with the scoped fact reference.",
-                )
-            feature_id = explicit_feature_id or referenced_feature_id
-            if not name:
-                raise DFMError("fact_invalid", "fact_name is required.")
+            store = self._store(project_id)
+            manifest = store.load()
+            fact = self._prepare_confirmed_fact(manifest, params)
+            name, check_id, feature_id = fact.name, fact.check_id, fact.feature_id
+            normalized_value = fact.value
+            previous = next((item for item in reversed(manifest.facts)
+                             if item.name == name and item.check_id == check_id and item.feature_id == feature_id), None)
+            clarification_id = self._clarification_id(name, check_id=check_id, feature_id=feature_id)
+            unchanged = (previous is not None and previous.status == "confirmed" and previous.source == "user"
+                and previous.value == normalized_value
+                and (name != "process" or manifest.process == normalized_value)
+                and not any(item.clarification_id == clarification_id and item.status != "answered"
+                            for item in manifest.clarifications)
+                and not any(check_id is None and feature_id is None and self._observation_factor_name(item) == name
+                            and item.value == normalized_value and item.status in {"candidate", "needs_confirmation", "conflict"}
+                            for item in manifest.observations))
+            if unchanged:
+                next_action = ("clarify" if self._open_clarifications(manifest, phase="discovery") else
+                    "discover" if name in self._DISCOVERY_FACT_NAMES or not any(item.status == "frozen" for item in manifest.discovery_snapshots) else
+                    "clarify" if self._open_clarifications(manifest, phase="analysis") else "plan")
+                return {"ok": True, "project_id": project_id, "fact": previous.to_dict(),
+                        "revision": manifest.revision, "next_action": next_action, "unchanged": True}
 
-            raw_value = params.get("fact_value")
-            normalized_value = self._normalize_fact_value(name, raw_value)
-            if name == "process":
-                if check_id or feature_id:
-                    raise DFMError(
-                        "fact_invalid",
-                        "process cannot be Check- or Feature-scoped.",
-                    )
-                self.process_registry.get(normalized_value)
-            else:
-                manifest = self._store(project_id).load()
-                process = str(manifest.process or self.config.default_process)
-                snapshot = next(
-                    (
-                        item
-                        for item in reversed(manifest.discovery_snapshots)
-                        if item.status == "frozen"
-                    ),
-                    None,
-                )
-                if check_id and (
-                    name not in self._CHECK_SCOPED_FACTS.get(process, ())
-                    or snapshot is None
-                    or check_id
-                    not in self._applicable_analysis_check_ids(manifest, snapshot)
-                ):
-                    raise DFMError(
-                        "fact_invalid",
-                        "This factor is not required by the discovered Check.",
-                        {"fact_name": name, "check_id": check_id},
-                    )
-                if feature_id:
-                    requirement = next(
-                        (
-                            item
-                            for item in self.process_registry.get(
-                                process
-                            ).fact_requirements()
-                            if self._canonical_fact_name(item.name) == name
-                        ),
-                        None,
-                    )
-                    feature_ref = f"{name}@{check_id}" if check_id else name
-                    allowed_feature_ids = self.clarification_feature_refs(
-                        project_id, feature_ref
-                    )
-                    if (
-                        requirement is None
-                        or requirement.impact_scope != "特征实例级"
-                        or feature_id not in allowed_feature_ids
-                    ):
-                        raise DFMError(
-                            "fact_invalid",
-                            "This factor is not required by the discovered Feature instance.",
-                            {"fact_name": name, "feature_id": feature_id},
-                        )
-                choices = (
-                    ()
-                    if name == "pull_dir"
-                    else self.clarification_choices(
-                        process, f"{name}@{check_id}" if check_id else name
-                    )
-                )
-                if check_id and not choices:
-                    raise DFMError(
-                        "fact_invalid",
-                        "The discovered Check has no published choices for this factor.",
-                        {"fact_name": name, "check_id": check_id},
-                    )
-                if choices:
-                    if isinstance(normalized_value, str):
-                        normalized_value = normalized_value.strip()
-                    if normalized_value not in choices:
-                        raise DFMError(
-                            "fact_invalid",
-                            "Fact value is not a published option for this factor.",
-                            {
-                                "fact_name": name,
-                                "value": raw_value,
-                                "allowed_values": list(choices),
-                            },
-                        )
-
-            fact = FactRecord(
-                f"fact_{uuid4().hex[:16]}",
-                name,
-                normalized_value,
-                "user",
-                "confirmed",
-                check_id=check_id,
-                feature_id=feature_id,
-            )
-
-            def confirm(current: ProjectManifest) -> ProjectManifest:
-                plans = []
-                for plan in current.plans:
-                    affected = self._affected_operations_for_fact(plan, name)
-                    geometric_affected = bool(plan.plan_fragments) and (
-                        name in {"process", "model_units"}
-                        or any(
-                            name in binding.required_fact_names
-                            for binding in plan.rule_bindings
-                            if isinstance(binding, GeometricRuleBinding)
-                        )
-                    )
-                    plans.append(
-                        replace(
-                            plan,
-                            status="invalidated",
-                            invalidated_by=f"fact:{name}",
-                            affected_operation_ids=affected,
-                        )
-                        if affected or geometric_affected
-                        else plan
-                    )
-                return replace(
-                    current,
-                    facts=[*current.facts, fact],
-                    observations=[
-                        replace(item, status="confirmed_by_user")
-                        if check_id is None
-                        and feature_id is None
-                        and self._observation_factor_name(item) == name
-                        and item.value == normalized_value
-                        and item.status
-                        in {"candidate", "needs_confirmation", "conflict"}
-                        else item
-                        for item in current.observations
-                    ],
-                    process=normalized_value if name == "process" else current.process,
-                    process_source=(
-                        "user_confirmed"
-                        if name == "process"
-                        else current.process_source
-                    ),
-                    domain=(
-                        "injection_molding"
-                        if name == "process" and normalized_value == "injection"
-                        else "die_casting"
-                        if name == "process" and normalized_value == "die_casting"
-                        else current.domain
-                    ),
-                    clarifications=[
-                        replace(item, status="answered", answer=fact.value)
-                        if item.clarification_id
-                        == self._clarification_id(
-                            name,
-                            check_id=check_id,
-                            feature_id=feature_id,
-                        )
-                        else item
-                        for item in current.clarifications
-                    ],
-                    plans=plans,
-                    updated_at=_utc_now(),
-                )
-
-            manifest = self._store(project_id).update(confirm)
-            pending_startup = self._open_clarifications(manifest, phase="discovery")
-            if pending_startup:
-                next_action = "clarify"
-            elif name in self._DISCOVERY_FACT_NAMES or not any(
-                item.status == "frozen" for item in manifest.discovery_snapshots
-            ):
-                next_action = "discover"
-            elif self._open_clarifications(manifest, phase="analysis"):
-                next_action = "clarify"
-            else:
-                next_action = "plan"
-            response = {
-                "ok": True,
-                "project_id": project_id,
-                "fact": fact.to_dict(),
-                "revision": manifest.revision,
-                "next_action": next_action,
-            }
-            return self._after_workflow_update(project_id, response) if name not in self._DISCOVERY_FACT_NAMES else response
+            manifest = store.update(lambda current: self._apply_confirmed_facts(current, [fact]))
+            response = self._confirmed_fact_response(manifest, fact)
+            return self._after_workflow_update(project_id, response) if fact.name not in self._DISCOVERY_FACT_NAMES else response
         if action == "status":
             manifest = self._reconcile_clarifications(project_id)
             context = self._context(manifest)
@@ -4710,6 +4899,11 @@ class DFMService:
         """Recheck an explicitly started Run after human input, without LLM routing."""
         if response.get("unchanged"):
             return response
+        if not self._store(project_id)._read_projection(lambda current: any(
+            run.status in {RunStatus.QUEUED, RunStatus.RUNNING} and run.runtime_id == self.jobs.runtime_id
+            and run.plan_snapshot and (run.plan_snapshot.get("plan_fragments") or run.plan_snapshot.get("pending_inputs"))
+            for run in current.runs)):
+            return response
         continued = []
         with self._workflow_lock:
             manifest = self._store(project_id).load()
@@ -4729,6 +4923,7 @@ class DFMService:
                         current = self.jobs.status(project_id, run.run_id)
                         if current.status not in {RunStatus.QUEUED, RunStatus.RUNNING} or current.stage == "sealing":
                             break
+                        self.jobs.require_report_support(current)
                         planned = self.analysis("plan", project_id=project_id, base_plan_id=current.plan_id,
                                                 analyzer_key=current.analyzer_key)
                         if "plan" not in planned:
@@ -4754,11 +4949,81 @@ class DFMService:
 
     def analysis(self, action: str, **params: Any) -> dict[str, Any]:
         project_id = params.get("project_id") or ""
+        if action not in EDIT_ACTIONS or not project_id:
+            return self._analysis_checked(action, **params)
+        # Agent and Desktop can submit the same review concurrently. Share only
+        # an in-flight result, never a cached verdict after the project changes.
+        signature_params = dict(params)
+        groups = signature_params.get("review_group_ids")
+        if isinstance(groups, list) and all(isinstance(value, str) for value in groups):
+            signature_params["review_group_ids"] = sorted(groups)
+        if (action == "confirm_discovery" and isinstance(params.get("expected_snapshot_id"), str)
+            and params["expected_snapshot_id"] and type(params.get("expected_revision")) is int):
+            # The semantic snapshot, rather than progress-only project revisions,
+            # pins this approval. Distinct edits and snapshots keep distinct keys.
+            signature_params.pop("expected_revision", None)
+        signature = action + ":" + json.dumps(signature_params, sort_keys=True, default=repr)
+        key = (project_id, signature)
+        thread_id = threading.get_ident()
+        with self._review_requests_lock:
+            existing = self._review_requests.get(key)
+            reentrant = existing is not None and existing[0] == thread_id
+            if existing is not None:
+                future = existing[1]
+                owner = reentrant
+            else:
+                future = Future()
+                self._review_requests[key] = (thread_id, future)
+                owner = True
+            project_lock = self._review_project_locks.setdefault(project_id, threading.RLock())
+        if reentrant:
+            with project_lock:
+                return self._analysis_checked(action, **params)
+        if not owner:
+            _LOG.info("DFM review save project=%s action=%s stage=join_inflight", project_id, action)
+            return deepcopy(future.result())
+        try:
+            # Different edits must read/validate the state after earlier edits
+            # commit, while unrelated projects retain their own concurrency.
+            with project_lock:
+                response = self._analysis_checked(action, **params)
+            future.set_result(deepcopy(response))
+            return response
+        except BaseException as error:
+            future.set_exception(error)
+            raise
+        finally:
+            with self._review_requests_lock:
+                if self._review_requests.get(key, (None, None))[1] is future:
+                    self._review_requests.pop(key, None)
+
+    def _analysis_checked(self, action: str, **params: Any) -> dict[str, Any]:
+        project_id = params.get("project_id") or ""
         guarded = action in EDIT_ACTIONS or action in {"plan", "start", "report_context", "render_html"}
         if not guarded or not project_id:
             return self._analysis(action, **params)
         store = self._store(project_id)
-        manifest = reconcile_legacy_confirmation_failure(store)
+        # Refuse only the selected plan/run, before clarification reconciliation
+        # or review recovery can write a successor. Other plans remain usable.
+        selected_plans = store._read_projection(lambda current: {"plans": [
+            replace(plan, plan_fragments=[], rule_bindings=[], operations=[], regions=[], rules={})
+            for plan in current.plans
+        ]})["plans"]
+        selected_plan_id = params.get("plan_id") if action == "start" else params.get("base_plan_id") if action == "plan" else None
+        if selected_plan_id:
+            selected_plan = next((item for item in selected_plans if item.plan_id == selected_plan_id), None)
+            if selected_plan is not None:
+                self.jobs.require_plan_report_support(selected_plan)
+        if action in {"report_context", "render_html"}:
+            selected_run_id = store._read_projection(lambda current: {
+                "run_id": self._resolve_run_id(current, params.get("run_id"), action),
+            })["run_id"]
+            selected_run = self.jobs.status(project_id, selected_run_id)
+            if not (selected_run.status is RunStatus.SUCCEEDED and any(
+                item.kind == "report_html" for item in selected_run.artifacts
+            )):
+                self.jobs.require_report_support(selected_run)
+        manifest = reconcile_legacy_confirmation_failure(store, summary_only=True)
         identity = save_identity(action, params, manifest)
         barrier = manifest.capabilities.get("review_save_failure")
         retry = is_save_retry(barrier, identity, manifest)
@@ -4851,19 +5116,24 @@ class DFMService:
         if action == "confirm_discovery":
             raw_ids = params.get("review_group_ids")
             selected = set(raw_ids) if isinstance(raw_ids, list) and all(isinstance(value, str) for value in raw_ids) else set()
-            before = self._store(project_id).load()
-            groups = {row.review_group_id: row for row in before.review_groups}
-            attributes_only = bool(selected) and all(identity in groups and groups[identity].kind == "surface_attribute" for identity in selected)
-            snapshot = self._latest_discovery_snapshot(before)
-            annotation_ids = {ref for identity in selected if identity in groups for ref in groups[identity].target_refs}
-            annotation_kinds = {row["kind"] for row in snapshot.annotations if row.get("annotation_id") in annotation_ids} if snapshot else set()
+            def annotation_dependencies(current):
+                groups = {row.review_group_id: row for row in current.review_groups}
+                attributes_only = bool(selected) and all(identity in groups and groups[identity].kind == "surface_attribute" for identity in selected)
+                if not attributes_only:
+                    return {"attributes_only": False, "consumers": True}
+                snapshot = self._latest_discovery_snapshot(current)
+                annotation_ids = {ref for identity in selected for ref in groups[identity].target_refs}
+                kinds = {row["kind"] for row in snapshot.annotations if row.get("annotation_id") in annotation_ids} if snapshot else set()
+                return {"attributes_only": True, "consumers": self._has_annotation_consumers(current, kinds)}
+            dependencies = self._store(project_id)._read_projection(annotation_dependencies)
             result = self._confirm_discovery(
                 project_id,
                 params.get("expected_revision"),
                 params.get("review_group_ids"),
                 params.get("expected_snapshot_id"),
+                compact=params.get("compact", False),
             )
-            return result if attributes_only and not self._has_annotation_consumers(before, annotation_kinds) else self._after_workflow_update(project_id, result)
+            return result if dependencies["attributes_only"] and not dependencies["consumers"] else self._after_workflow_update(project_id, result)
         if action == "drawing_context":
             return self._drawing_context(
                 project_id,
@@ -5247,9 +5517,9 @@ class DFMService:
                             fact.value
                         )
 
-                def compile_with_scope(check_facts):
+                def compile_template(check_facts):
                     scoped_kwargs = {"scoped_facts": check_facts} if check_facts else {}
-                    compiled = (
+                    return (
                         compile_occt_injection_plan(
                             adapter,
                             context,
@@ -5262,108 +5532,18 @@ class DFMService:
                         if process == "injection"
                         else adapter.compile(context, raw_parameters)
                     )
-                    return self._bind_geometric_scope(
-                        compiled,
-                        manifest,
-                        discovery_snapshot,
-                    )
 
-                process_plan = compile_with_scope(scoped_facts)
-                feature_facts = [
-                    fact
-                    for fact in manifest.facts
-                    if fact.status == "confirmed" and fact.feature_id is not None
-                ]
-                if feature_facts:
-                    checks_by_feature: dict[str, set[str]] = {}
-                    for target in self._geometric_analysis_scopes(
-                        manifest, discovery_snapshot
-                    ):
-                        feature = target.get("feature")
-                        feature_id = str(getattr(feature, "feature_id", "") or "")
-                        if not feature_id:
-                            continue
-                        checks = checks_by_feature.setdefault(feature_id, set())
-                        checks.add(str(target["check_id"]))
-
-                    plans_by_feature = {}
-                    for feature_id in dict.fromkeys(
-                        str(fact.feature_id) for fact in feature_facts
-                    ):
-                        feature_scope = {
-                            check_id: dict(values)
-                            for check_id, values in scoped_facts.items()
-                        }
-                        for fact in feature_facts:
-                            if fact.feature_id != feature_id:
-                                continue
-                            check_ids = (
-                                {fact.check_id}
-                                if fact.check_id
-                                else checks_by_feature.get(feature_id, set())
-                            )
-                            for check_id in check_ids:
-                                feature_scope.setdefault(check_id, {})[fact.name] = (
-                                    fact.value
-                                )
-                        plans_by_feature[feature_id] = compile_with_scope(feature_scope)
-
-                    bindings = [
-                        binding
-                        for binding in process_plan.rule_bindings
-                        if not set(binding.feature_refs).intersection(plans_by_feature)
-                    ]
-                    for feature_id, feature_plan in plans_by_feature.items():
-                        bindings.extend(
-                            binding
-                            for binding in feature_plan.rule_bindings
-                            if feature_id in binding.feature_refs
-                        )
-
-                    referenced_operation_ids = {
-                        operand.operation_id
-                        for binding in bindings
-                        for operand in binding.measurement_operands()
-                        if not isinstance(operand, GeometricRuleOperand)
-                    }
-                    all_plans = [process_plan, *plans_by_feature.values()]
-                    operations_by_id = {
-                        operation.operation_id: operation
-                        for plan in all_plans
-                        for operation in plan.operations
-                        if not operation.metric_ids
-                        or operation.operation_id in referenced_operation_ids
-                    }
-                    rule_ids = {binding.rule_id for binding in bindings}
-                    rules = {
-                        rule_id: rule
-                        for plan in all_plans
-                        for rule_id, rule in plan.rules.items()
-                        if rule_id in rule_ids
-                    }
-                    process_plan = replace(
-                        process_plan,
-                        rule_bindings=bindings,
-                        skipped_checks=[
-                            replace(skipped, details={**skipped.details, "feature_refs": refs})
-                            for plan, allowed in [
-                                (process_plan, set(discovery_snapshot.feature_refs) - set(plans_by_feature)),
-                                *((plan, {feature_id}) for feature_id, plan in plans_by_feature.items()),
-                            ]
-                            for skipped in plan.skipped_checks
-                            if (refs := sorted(set(skipped.details.get("feature_refs", [])) & allowed))
-                        ],
-                        operations=(
-                            []
-                            if any(
-                                isinstance(operand, GeometricRuleOperand)
-                                for binding in bindings
-                                for operand in binding.measurement_operands()
-                            )
-                            else list(operations_by_id.values())
-                        ),
-                        rules=rules,
-                    )
+                _LOG.info("DFM plan compilation started project=%s features=%d facts=%d",
+                          project_id, len(discovery_snapshot.feature_refs), len(manifest.facts))
+                planning_started = time.monotonic()
+                process_plan = compile_feature_scoped_plan(
+                    manifest, discovery_snapshot, scoped_facts,
+                    compile_template=compile_template,
+                    bind_scope=self._bind_geometric_scope,
+                    analysis_scopes=self._geometric_analysis_scopes,
+                )
+                _LOG.info("DFM plan compilation completed project=%s bindings=%d elapsed=%.2fs",
+                          project_id, len(process_plan.rule_bindings), time.monotonic() - planning_started)
                 excluded_ids = set().union(*(excluded_feature_ids(manifest, digest)
                     for digest in discovery_snapshot.input_hashes.values()))
                 exclusion_replan = any(fragment_uses_excluded_feature(fragment, excluded_ids)
@@ -5491,12 +5671,16 @@ class DFMService:
                 blocking_by_group: dict[
                     tuple[str, str, str, str, str], list[dict[str, Any]]
                 ] = {}
+                inventory_gaps = {}
                 features_by_id = {item.feature_id: item for item in active_features(manifest, discovery_snapshot.feature_refs)}
                 active_groups = [
                     item
                     for item in self._structure_review_groups(manifest, discovery_snapshot)
                     if item.status in {"pending_review", "confirmed"}
                 ]
+                plan_scopes = reviewed_forming_scopes(discovery_snapshot, active_groups)
+                review_approvals = worker_review_approvals(discovery_snapshot, active_groups)
+                approval_groups_by_id = {group.review_group_id: group for group in active_groups}
                 relationship_index = {}
                 for relationship in discovery_snapshot.relationships:
                     key = (relationship.get("from_ref"), relationship.get("type"))
@@ -5537,7 +5721,7 @@ class DFMService:
                                                if item.kind == "surface_attribute" and annotation_ids.intersection(item.target_refs))
                         required_kinds = ({"forming_scope"}
                                           if scope_id and any(raw.get("forming_scope_id") == scope_id and raw.get("mode") == "local"
-                                                              for raw in discovery_snapshot.forming_scopes)
+                                                              for raw in plan_scopes)
                                           else {"product_forming"} if scope_id else set())
                         required_groups.extend(item for item in active_groups
                                                if item.kind in required_kinds and scope_id in item.target_refs)
@@ -5550,9 +5734,9 @@ class DFMService:
                         # Every main-direction draft depends on resolved local ownership.
                         if uses_model_directions or ("forming_scope_id" in required_context and any(
                             raw.get("forming_scope_id") == scope_id and raw.get("mode") == "main"
-                            for raw in discovery_snapshot.forming_scopes
+                            for raw in plan_scopes
                         )):
-                            local_ids = {raw["forming_scope_id"] for raw in discovery_snapshot.forming_scopes
+                            local_ids = {raw["forming_scope_id"] for raw in plan_scopes
                                 if raw.get("mode") == "local" and raw.get("status") != "stale"
                                 and ((uses_model_directions and whole_appearance)
                                      or any((ref.get("kind"), ref.get("index")) in own_faces for ref in [
@@ -5594,6 +5778,7 @@ class DFMService:
                         )
                         review_refs.update(group.review_group_id for group in reference_reviews)
                         blocking_reasons.extend(reference_blockers)
+                        incomplete_inventory = False
                         for inventory_kind in declaration.get("requires_complete_inventory", []):
                             inventory_context = (
                                 {"forming_scope_id": scope_id} if scope_id else {}
@@ -5608,35 +5793,41 @@ class DFMService:
                                 None,
                             )
                             if coverage is None or coverage.get("status") != "complete":
-                                gap = {
-                                    "feature_kind": inventory_kind,
-                                    "context": inventory_context,
-                                    "geometric_id": operand.geometric_id,
-                                    "status": (
-                                        coverage.get("status")
-                                        if isinstance(coverage, dict)
-                                        else "missing"
-                                    ),
-                                    "unresolved_geometry_ref": (
-                                        coverage.get("unresolved_geometry_ref")
-                                        if isinstance(coverage, dict)
-                                        else None
-                                    ),
-                                }
-                                if gap not in coverage_gaps:
+                                gap_key = (inventory_kind, scope_id, operand.geometric_id)
+                                gap = inventory_gaps.get(gap_key)
+                                if gap is None:
+                                    gap = {
+                                        "reason": "incomplete_inventory",
+                                        "feature_kind": inventory_kind,
+                                        "context": inventory_context,
+                                        "geometric_id": operand.geometric_id,
+                                        "status": coverage.get("status") if isinstance(coverage, dict) else "missing",
+                                        "unresolved_geometry_ref": coverage.get("unresolved_geometry_ref") if isinstance(coverage, dict) else None,
+                                        "rule_binding_refs": [], "check_ids": [], "feature_refs": [],
+                                    }
+                                    inventory_gaps[gap_key] = gap
                                     coverage_gaps.append(gap)
+                                for key, value in (("rule_binding_refs", binding.binding_id),
+                                                   ("check_ids", binding.check_id),
+                                                   ("feature_refs", feature.feature_id)):
+                                    if value and value not in gap[key]:
+                                        gap[key].append(value)
+                                incomplete_inventory = True
                                 blocking_reasons.append({
-                                    "code": "incomplete_inventory",
-                                    **gap,
+                                    "code": "incomplete_inventory", "feature_kind": inventory_kind,
+                                    "context": inventory_context, "geometric_id": operand.geometric_id,
+                                    "status": gap["status"], "unresolved_geometry_ref": gap["unresolved_geometry_ref"],
                                 })
                         fragment_status = (
-                            "pending_review"
+                            "unavailable"
+                            if incomplete_inventory
+                            else "pending_review"
                             if any(
                                 item["code"] == "pending_review"
                                 for item in blocking_reasons
                             )
                             else "needs_attention"
-                            if any(item["code"] in {"missing_reference_relationship", "ambiguous_reference_relationship", "invalid_reference_relationship"}
+                            if any(item["code"] in {"incomplete_inventory", "missing_reference_relationship", "ambiguous_reference_relationship", "invalid_reference_relationship"}
                                    for item in blocking_reasons)
                             else "waiting_input"
                             if blocking_reasons
@@ -5716,6 +5907,10 @@ class DFMService:
                             or fact.feature_id in grouped_feature_ids
                         )
                     )
+                    approval_targets = {ref for identity in review_refs_by_group.get(group_key, set())
+                                        for ref in approval_groups_by_id[identity].target_refs}
+                    fragment_approvals = {kind: [identity for identity in identities if identity in approval_targets]
+                                          for kind, identities in review_approvals.items()}
                     fragment_identity = {
                         "status": fragment_status,
                         "snapshot_id": discovery_snapshot.worker_snapshot_id,
@@ -5731,6 +5926,7 @@ class DFMService:
                         "blocking_reasons": blocking_by_group.get(group_key, []),
                         "reference_dependencies": sorted(reference_dependencies_by_group.get(group_key, []),
                                                          key=lambda row: json.dumps(row, sort_keys=True)),
+                        "review_approvals": {kind: ids for kind, ids in fragment_approvals.items() if ids},
                         "items": [item.to_dict() for item in items],
                         "ontology_snapshot_sha256": (
                             process_plan.ontology_snapshot_sha256
@@ -5765,6 +5961,7 @@ class DFMService:
                                 "blocking_reasons"
                             ],
                             reference_dependencies=fragment_identity["reference_dependencies"],
+                            review_approvals=fragment_identity["review_approvals"],
                         )
                     )
                 if parent_plan is not None and parent_plan.plan_fragments:
@@ -5785,6 +5982,8 @@ class DFMService:
                         }
 
                     def fragment_was_affected(fragment, replacement):
+                        if fragment.capability_version != replacement.capability_version:
+                            return True
                         reason = str(parent_plan.invalidated_by or "")
                         if reason.startswith("annotation:"):
                             kinds = set(reason.removeprefix("annotation:").split(","))
@@ -5813,16 +6012,20 @@ class DFMService:
                         return True
 
                     appended_fragments: list[PlanFragmentRecord] = []
+                    matched_parent_ids: set[str] = set()
                     for fragment in plan_fragments:
                         new_keys = fragment_keys(fragment)
                         superseded = next(
                             (
                                 item
                                 for item in active_parent_fragments
-                                if fragment_keys(item).intersection(new_keys)
+                                if item.fragment_id not in matched_parent_ids
+                                and fragment_keys(item).intersection(new_keys)
                             ),
                             None,
                         )
+                        if superseded is not None:
+                            matched_parent_ids.add(superseded.fragment_id)
                         if superseded is not None and (
                             superseded.dependency_fingerprint
                             == fragment.dependency_fingerprint
@@ -5895,6 +6098,34 @@ class DFMService:
                             )
                         merged_rules[rule_id] = rule
                     process_plan = replace(process_plan, rules=merged_rules)
+            report_metadata = select_report_metadata(
+                process_plan.report_catalog if process_plan else None,
+                snapshot_id=process_plan.ontology_snapshot_id if process_plan else "",
+                snapshot_sha256=process_plan.ontology_snapshot_sha256 if process_plan else "",
+                enabled=self.config.report_enabled,
+                parent_plan=parent_plan,
+            )
+            if report_metadata is not None:
+                if parent_plan is None:
+                    report_metadata["display_name"] = validate_report_display_name(
+                        params.get("report_display_name"),
+                        cover_fields={
+                            "analysis_date": now[:10],
+                            "ruleset": report_metadata["source"]["rule_set_version"],
+                        },
+                    )
+                else:
+                    validate_frozen_display_name(report_metadata.get("display_name"))
+
+            if (geometric_plan and coverage_gaps and not open_clarifications
+                and not any(fragment.status != "unavailable" for fragment in plan_fragments)):
+                return {
+                    "ok": True, "project_id": project_id, "status": "unsupported_checks",
+                    "phase": "analysis", "requires_user_response": False, "next_action": "complete",
+                    "reason_code": "recognition_coverage_incomplete", "coverage_gaps": coverage_gaps,
+                    "message": "Recognition coverage is incomplete for the applicable geometry; "
+                               "no executable metric tasks remain. These Checks are unevaluated, not passed.",
+                }
             plan = PlanRecord(
                 f"plan_{uuid4().hex[:16]}",
                 manifest.input_mode or str(analyzer_key),
@@ -5913,6 +6144,7 @@ class DFMService:
                 ontology_snapshot_sha256=(
                     process_plan.ontology_snapshot_sha256 if process_plan else ""
                 ),
+                report_metadata=report_metadata,
                 input_ids=[item.input_id for item in active_inputs],
                 input_hashes={item.input_id: item.sha256 for item in active_inputs},
                 rules=process_plan.rules if process_plan else {},
@@ -5929,6 +6161,10 @@ class DFMService:
                     if item.region_id in discovery_snapshot.region_refs
                 ],
                 plan_fragments=plan_fragments,
+                snapshot_review_approvals={
+                    **(parent_plan.snapshot_review_approvals if parent_plan else {}),
+                    discovery_snapshot.worker_snapshot_id: review_approvals,
+                } if geometric_plan else {},
                 coverage_gaps=coverage_gaps,
                 pending_inputs=[{
                     **item.to_dict(),
@@ -5937,6 +6173,19 @@ class DFMService:
                     ))),
                 } for item in open_clarifications] if geometric_plan else [],
             )
+            if report_metadata is not None:
+                plan = replace(plan, report_metadata={
+                    **report_metadata,
+                    "discovery_sources": freeze_report_discovery_sources(
+                        manifest, plan, parent_plan=parent_plan,
+                    ),
+                })
+                plan = replace(plan, report_metadata={
+                    **plan.report_metadata,
+                    "presentation_sources": freeze_report_presentation_sources(
+                        manifest, plan, parent_plan=parent_plan,
+                    ),
+                })
             capability = analyzer.capability(self._context(manifest, plan))
             plan = replace(
                 plan,
@@ -5978,6 +6227,11 @@ class DFMService:
                     "next_action": "clarify" if plan.pending_inputs else "confirm_discovery",
                     "clarifications": plan.pending_inputs,
                 })
+            if plan.status == "waiting_input":
+                waiting = plan_wait_details(plan)
+                if waiting["stage"] == "needs_attention":
+                    response.update({"status": "needs_attention", "requires_user_response": waiting["requires_user_response"],
+                                     "next_action": "review_context", "wait_details": waiting})
             return response
         if action == "start":
             plan_id = str(params.get("plan_id") or "").strip()
@@ -6009,13 +6263,17 @@ class DFMService:
                     },
                 )
             if plan.status == "waiting_input":
+                waiting = plan_wait_details(plan)
                 raise DFMError(
                     "plan_not_ready",
                     "The selected plan has no runnable Geometric fragment.",
                     {
                         "plan_id": plan.plan_id,
                         "status": plan.status,
-                        "next_action": "clarify" if plan.pending_inputs else "confirm_discovery",
+                        "next_action": "clarify" if plan.pending_inputs else (
+                            "review_context" if waiting["stage"] == "needs_attention" else "confirm_discovery"
+                        ),
+                        "wait_details": waiting,
                         "pending_inputs": plan.pending_inputs,
                     },
                 )
@@ -6065,6 +6323,7 @@ class DFMService:
                 project_id,
                 run_id,
                 params.get("wait_seconds", 0),
+                on_update=self._tool_progress_listener(project_id, params),
             )
         if action == "render_html":
             return self._render_html(
@@ -6091,6 +6350,13 @@ class DFMService:
 
     def _run_dict(self, project_id: str, run: RunRecord) -> dict[str, Any]:
         payload = run.to_dict()
+        if run.status is RunStatus.RUNNING and run.plan_snapshot and run.stage in {
+            "waiting_input", "waiting_review", "needs_attention"
+        }:
+            # Also explain old parked runs without rewriting their immutable plan.
+            waiting = plan_wait_details(PlanRecord.from_dict(run.plan_snapshot))
+            payload["stage"] = waiting["stage"]
+            payload["wait_details"] = waiting
         project_dir = self.workspace.project_dir(project_id)
         payload["artifacts"] = [
             {

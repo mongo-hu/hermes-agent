@@ -282,7 +282,14 @@ def _plan_tool_summary(result: dict) -> dict:
     # Retain service control state independently of the compact plan data.
     # waiting_input is resumable, not a terminal "stop" result.
     pending = plan.get("pending_inputs", [])
-    if plan["status"] == "waiting_input":
+    if result.get("status") == "needs_attention" and not pending:
+        summary.update({
+            "status": "needs_attention", "requires_user_response": False,
+            "next_action": "review_context", "next_call": None,
+            "continuation_required": False,
+            "wait_details": result.get("wait_details", {}),
+        })
+    elif plan["status"] == "waiting_input":
         summary.update({
             "status": result.get("status", "clarification_required" if pending else "discovery_review_required"),
             "phase": "analysis", "requires_user_response": True,
@@ -308,7 +315,9 @@ def _run_tool_summary(result: dict, action: str) -> dict:
         next_action = "complete" if action == "result" else "result"
     elif status in {"failed", "blocked", "cancelled"}:
         next_action = "complete"
-    elif run.get("analyzer_key") in {"occt_cpp", "step"}:
+    elif run.get("stage") == "needs_attention":
+        next_action = "review_context"
+    elif run.get("analyzer_key") in {"occt_cpp", "step"} and run.get("stage") != "report_finalizing":
         next_action = "report_context"
     else:
         next_action = "status"
@@ -319,7 +328,7 @@ def _run_tool_summary(result: dict, action: str) -> dict:
             key: run[key]
             for key in (
                 "run_id", "plan_id", "analyzer_key", "status", "stage",
-                "progress_percent", "error",
+                "progress_percent", "error", "wait_details",
             )
             if key in run
         } | {
@@ -448,7 +457,7 @@ def _call(kind: str, args: dict, **context) -> str:
             working_dir = resolve_task_overrides(context.get("task_id")).get("cwd")
             if working_dir:
                 params["working_dir"] = working_dir
-        if kind == "analysis" and args.get("action") in {"start", "render_html"}:
+        if kind == "analysis" and args.get("action") in {"start", "report_context", "render_html"}:
             params["_tool_progress_callback"] = context.get("tool_progress_callback")
             params["_tool_call_id"] = context.get("tool_call_id")
         if kind == "analysis" and args.get("action") == "review_context":
@@ -559,6 +568,10 @@ DFM_ANALYSIS_SCHEMA = {
             "plan_id": {
                 "type": "string",
                 "description": "Plan ID returned by action=plan. Required when action=start; always pass that exact ID and never infer a different plan.",
+            },
+            "report_display_name": {
+                "type": "string",
+                "description": "For action=plan: human-readable part name for the report cover, distinct from the input filename. The service measures it before creating the plan. If rejected, ask the user to adjust it and retry plan; never truncate or substitute an overlong user name. Omitted names use a neutral report label.",
             },
             "run_id": {
                 "type": "string",
@@ -831,6 +844,32 @@ DFM_ANALYSIS_SCHEMA = {
         },
         "required": ["action", "project_id"],
     },
+}
+
+_REPORT_INTERPRETATION_PARAGRAPH = {
+    "type": "object", "additionalProperties": False,
+    "properties": {"text": {"type": "string", "minLength": 1, "maxLength": 1200},
+                   "evidence_issue_numbers": {"type": "array", "items": {"type": "integer", "minimum": 1}}},
+    "required": ["text", "evidence_issue_numbers"],
+}
+_REPORT_INTERPRETATION_SCHEMA = {
+    "type": "object", "additionalProperties": False,
+    "properties": {
+        "schema_version": {"type": "string", "const": "dfm-html-llm/v2"},
+        "status": {"type": "string", "enum": ["generated", "failed"]},
+        "categories": {"type": "array", "items": {
+            "type": "object", "additionalProperties": False,
+            "properties": {"category_number": {"type": "integer", "minimum": 1},
+                           "paragraphs": {"type": "array", "maxItems": 3, "items": _REPORT_INTERPRETATION_PARAGRAPH}},
+            "required": ["category_number", "paragraphs"]}},
+        "summary": {"type": "array", "maxItems": 3, "items": _REPORT_INTERPRETATION_PARAGRAPH},
+    },
+    "required": ["schema_version", "status", "categories", "summary"],
+}
+_legacy_report_content = DFM_ANALYSIS_SCHEMA["parameters"]["properties"]["llm_content"]
+DFM_ANALYSIS_SCHEMA["parameters"]["properties"]["llm_content"] = {
+    "description": "Use the version requested by report_context. v2 only explains frozen facts with plain-text category/overall paragraphs; never supplies facts, decisions, layout or manual notes. status=failed immediately delivers facts.",
+    "anyOf": [_legacy_report_content, _REPORT_INTERPRETATION_SCHEMA],
 }
 
 registry.register(

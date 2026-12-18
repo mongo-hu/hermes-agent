@@ -492,7 +492,7 @@ def wall_geometric_capability(kind="main_wall"):
     }
 
 
-@pytest.mark.parametrize("kind,worker_kind", [("wall", "main_wall"), ("hollow_boss", "hollow_boss")])
+@pytest.mark.parametrize("kind,worker_kind", [("wall", "main_wall"), ("hollow_boss", "hollow_boss"), ("pillar", "solid_boss")])
 def test_legacy_schema4_preserves_publication_and_compiles_with_v2_capability(tmp_path, kind, worker_kind):
     value = legacy_schema4_payload(kind)
     original = deepcopy(value)
@@ -547,25 +547,27 @@ def test_legacy_schema4_rejects_partial_or_unknown_property_profiles(tmp_path, c
     assert store.identity() == original
 
 
-def test_current_wall_kind_uses_runtime_inventory_without_rewriting_publication(tmp_path):
+@pytest.mark.parametrize("published,worker", [("wall", "main_wall"), ("pillar", "solid_boss")])
+def test_current_feature_kind_uses_runtime_inventory_without_rewriting_publication(tmp_path, published, worker):
     value = grouped_payload()
     for concept in value["concepts"]:
         if concept["concept_type"] == "feature_type":
-            concept["properties_json"] = {"feature_kind": "wall"}
+            concept["properties_json"] = {"feature_kind": published}
     value = rehash(value)
     original = deepcopy(value)
     store = LocalOntologyStore(tmp_path / "current-wall.sqlite3")
     store.install_package(value)
-    store.configure_geometric_bindings(wall_geometric_capability())
+    store.configure_geometric_bindings(wall_geometric_capability(worker))
     compiled = store.compile("injection", {"material": "ABS"}, operations())
     assert compiled.rule_bindings
     assert not compiled.skipped_checks
-    assert store.geometric_scope_specs("injection")[0]["feature_kind"] == "main_wall"
+    assert store.geometric_scope_specs("injection")[0]["feature_kind"] == worker
+    assert store.geometric_scope_specs("injection")[0]["feature_kinds"] == [worker]
     assert compiled.identity.content_sha256 == original["content_sha256"]
     context = store.check_context(value["rules"][0]["check_id"])
     for relation in context["relations"]:
         if relation["predicate"] == "APPLIES_TO_FEATURE":
-            assert relation["object"]["properties_json"] == {"feature_kind": "wall"}
+            assert relation["object"]["properties_json"] == {"feature_kind": published}
     assert value == original
 
 
@@ -1357,3 +1359,29 @@ def test_schema5_operand_minimum_bundle_version_and_measurement_context():
     assert not unsupported.rule_bindings
     assert unsupported.skipped_checks[0].reason == "geometric_context_unsupported"
 
+
+
+@pytest.mark.parametrize("kind", ["round_hole", "irregular_hole"])
+def test_restricted_wildcard_compiles_each_supported_hole_kind(kind):
+    store = LocalOntologyStore.from_package(legacy_schema4_payload(kind))
+    bindings = wall_geometric_capability("*")
+    bindings["G_WALL_THK_MIN"]["applicable_feature_kinds"] = ["round_hole", "irregular_hole"]
+    store.configure_geometric_bindings(bindings)
+    compiled = store.compile("injection", {"material": "ABS"}, operations())
+    selector = next(iter(compiled.binding_selectors.values()))["actual"]
+    assert selector["feature_kinds"] == [kind]
+    assert selector["direction_modes"] == ["none"]
+    assert store.geometric_scope_specs("injection")[0]["feature_kinds"] == [kind]
+
+
+@pytest.mark.parametrize("entry", ["compile", "geometric_scope_specs"])
+def test_restricted_wildcard_rejects_unrelated_published_feature(entry):
+    store = LocalOntologyStore.from_package(legacy_schema4_payload("hollow_boss"))
+    bindings = wall_geometric_capability("*")
+    bindings["G_WALL_THK_MIN"]["applicable_feature_kinds"] = ["round_hole", "irregular_hole"]
+    store.configure_geometric_bindings(bindings)
+    with pytest.raises(DFMError, match="disagree on feature kind"):
+        if entry == "compile":
+            store.compile("injection", {"material": "ABS"}, operations())
+        else:
+            store.geometric_scope_specs("injection")

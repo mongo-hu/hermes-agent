@@ -1,0 +1,1199 @@
+{
+  "source_commit": "3cf6fe26e468f5e89d1ad9a5abfec446e013009d",
+  "feature_kinds": [
+    "blend",
+    "chamfer",
+    "hollow_boss",
+    "irregular_hole",
+    "main_wall",
+    "pad",
+    "rib",
+    "round_hole",
+    "snap_fit",
+    "solid_boss",
+    "isolated"
+  ],
+  "geometrics": [
+    {
+      "geometric_id": "G_HOLE_BOTTOM_THK",
+      "feature_kind": "round_hole",
+      "dimension": "length",
+      "canonical_unit": "mm",
+      "scope_modes": [
+        "feature"
+      ],
+      "context_schema": {
+        "additionalProperties": false,
+        "type": "object"
+      }
+    },
+    {
+      "geometric_id": "G_HOLE_DIA_MIN",
+      "feature_kind": "round_hole",
+      "dimension": "length",
+      "canonical_unit": "mm",
+      "scope_modes": [
+        "feature"
+      ],
+      "context_schema": {
+        "additionalProperties": false,
+        "type": "object"
+      }
+    },
+    {
+      "geometric_id": "G_HOLE_HEIGHT",
+      "feature_kind": "round_hole",
+      "dimension": "length",
+      "canonical_unit": "mm",
+      "scope_modes": [
+        "feature"
+      ],
+      "context_schema": {
+        "additionalProperties": false,
+        "type": "object"
+      }
+    },
+    {
+      "geometric_id": "G_HOLLOW_BOSS_BOTTOM_REF_THK",
+      "feature_kind": "hollow_boss",
+      "dimension": "length",
+      "canonical_unit": "mm",
+      "scope_modes": [
+        "feature"
+      ],
+      "context_schema": {
+        "additionalProperties": false,
+        "type": "object"
+      }
+    },
+    {
+      "geometric_id": "G_HOLLOW_BOSS_BOTTOM_THK",
+      "feature_kind": "hollow_boss",
+      "dimension": "length",
+      "canonical_unit": "mm",
+      "scope_modes": [
+        "feature"
+      ],
+      "context_schema": {
+        "additionalProperties": false,
+        "type": "object"
+      }
+    },
+    {
+      "geometric_id": "G_HOLLOW_BOSS_CORE_DEPTH",
+      "feature_kind": "hollow_boss",
+      "dimension": "length",
+      "canonical_unit": "mm",
+      "scope_modes": [
+        "feature"
+      ],
+      "context_schema": {
+        "additionalProperties": false,
+        "type": "object"
+      }
+    },
+    {
+      "geometric_id": "G_HOLLOW_BOSS_DRAFT_IN",
+      "feature_kind": "hollow_boss",
+      "dimension": "angle",
+      "canonical_unit": "degree",
+      "scope_modes": [
+        "feature"
+      ],
+      "context_schema": {
+        "additionalProperties": false,
+        "properties": {
+          "coordinate_system": {
+            "const": "model"
+          },
+          "direction_source": {
+            "const": "user_confirmed"
+          },
+          "draw_direction": {
+            "items": {
+              "type": "number"
+            },
+            "maxItems": 3,
+            "minItems": 3,
+            "type": "array"
+          },
+          "forming_scope_id": {
+            "minLength": 1,
+            "type": "string"
+          }
+        },
+        "required": [
+          "forming_scope_id",
+          "draw_direction",
+          "coordinate_system",
+          "direction_source"
+        ],
+        "type": "object"
+      }
+    },
+    {
+      "geometric_id": "G_HOLLOW_BOSS_DRAFT_OUT",
+      "feature_kind": "hollow_boss",
+      "dimension": "angle",
+      "canonical_unit": "degree",
+      "scope_modes": [
+        "feature"
+      ],
+      "context_schema": {
+        "additionalProperties": false,
+        "properties": {
+          "coordinate_system": {
+            "const": "model"
+          },
+          "direction_source": {
+            "const": "user_confirmed"
+          },
+          "draw_direction": {
+            "items": {
+              "type": "number"
+            },
+            "maxItems": 3,
+            "minItems": 3,
+            "type": "array"
+          },
+          "forming_scope_id": {
+            "minLength": 1,
+            "type": "string"
+          }
+        },
+        "required": [
+          "forming_scope_id",
+          "draw_direction",
+          "coordinate_system",
+          "direction_source"
+        ],
+        "type": "object"
+      }
+    },
+    {
+      "geometric_id": "G_HOLLOW_BOSS_FILLET_BOTTOM_R",
+      "feature_kind": "hollow_boss",
+      "dimension": "length",
+      "canonical_unit": "mm",
+      "scope_modes": [
+        "feature"
+      ],
+      "context_schema": {
+        "additionalProperties": false,
+        "properties": {
+          "fillet_location": {
+            "enum": [
+              "outer_root",
+              "hole_bottom"
+            ],
+            "type": "string"
+          }
+        },
+        "type": "object"
+      }
+    },
+    {
+      "geometric_id": "G_HOLLOW_BOSS_FILLET_REF_THK",
+      "feature_kind": "hollow_boss",
+      "dimension": "length",
+      "canonical_unit": "mm",
+      "scope_modes": [
+        "feature"
+      ],
+      "context_schema": {
+        "additionalProperties": false,
+        "type": "object"
+      }
+    },
+    {
+      "geometric_id": "G_HOLLOW_BOSS_FILLET_TOP_R",
+      "feature_kind": "hollow_boss",
+      "dimension": "length",
+      "canonical_unit": "mm",
+      "scope_modes": [
+        "feature"
+      ],
+      "context_schema": {
+        "additionalProperties": false,
+        "type": "object"
+      }
+    },
+    {
+      "geometric_id": "G_HOLLOW_BOSS_HOLE_BOTTOM_FILLET_R",
+      "feature_kind": "hollow_boss",
+      "dimension": "length",
+      "canonical_unit": "mm",
+      "scope_modes": [
+        "feature"
+      ],
+      "context_schema": {
+        "additionalProperties": false,
+        "type": "object"
+      }
+    },
+    {
+      "geometric_id": "G_HOLLOW_BOSS_HOLE_DEPTH",
+      "feature_kind": "hollow_boss",
+      "dimension": "length",
+      "canonical_unit": "mm",
+      "scope_modes": [
+        "feature"
+      ],
+      "context_schema": {
+        "additionalProperties": false,
+        "type": "object"
+      }
+    },
+    {
+      "geometric_id": "G_HOLLOW_BOSS_HOLE_DIA",
+      "feature_kind": "hollow_boss",
+      "dimension": "length",
+      "canonical_unit": "mm",
+      "scope_modes": [
+        "feature"
+      ],
+      "context_schema": {
+        "additionalProperties": false,
+        "type": "object"
+      }
+    },
+    {
+      "geometric_id": "G_HOLLOW_BOSS_SPACING_HEIGHT",
+      "feature_kind": "hollow_boss",
+      "dimension": "length",
+      "canonical_unit": "mm",
+      "scope_modes": [
+        "feature"
+      ],
+      "context_schema": {
+        "additionalProperties": false,
+        "type": "object"
+      }
+    },
+    {
+      "geometric_id": "G_HOLLOW_BOSS_SPACING_WID",
+      "feature_kind": "hollow_boss",
+      "dimension": "length",
+      "canonical_unit": "mm",
+      "scope_modes": [
+        "feature"
+      ],
+      "context_schema": {
+        "additionalProperties": false,
+        "type": "object"
+      }
+    },
+    {
+      "geometric_id": "G_HOLLOW_BOSS_WALL_REF_THK",
+      "feature_kind": "hollow_boss",
+      "dimension": "length",
+      "canonical_unit": "mm",
+      "scope_modes": [
+        "feature"
+      ],
+      "context_schema": {
+        "additionalProperties": false,
+        "type": "object"
+      }
+    },
+    {
+      "geometric_id": "G_HOLLOW_BOSS_WALL_THK_MAX",
+      "feature_kind": "hollow_boss",
+      "dimension": "length",
+      "canonical_unit": "mm",
+      "scope_modes": [
+        "feature"
+      ],
+      "context_schema": {
+        "additionalProperties": false,
+        "type": "object"
+      }
+    },
+    {
+      "geometric_id": "G_RIB_CORNER_ANGLE",
+      "feature_kind": "rib",
+      "dimension": "angle",
+      "canonical_unit": "degree",
+      "scope_modes": [
+        "feature"
+      ],
+      "context_schema": {
+        "additionalProperties": false,
+        "type": "object"
+      }
+    },
+    {
+      "geometric_id": "G_RIB_CROSS_COUNT",
+      "feature_kind": "rib",
+      "dimension": "count",
+      "canonical_unit": "count",
+      "scope_modes": [
+        "feature"
+      ],
+      "context_schema": {
+        "additionalProperties": false,
+        "type": "object"
+      }
+    },
+    {
+      "geometric_id": "G_RIB_DRAFT",
+      "feature_kind": "rib",
+      "dimension": "angle",
+      "canonical_unit": "degree",
+      "scope_modes": [
+        "feature"
+      ],
+      "context_schema": {
+        "additionalProperties": false,
+        "properties": {
+          "coordinate_system": {
+            "const": "model"
+          },
+          "direction_source": {
+            "const": "user_confirmed"
+          },
+          "draw_direction": {
+            "items": {
+              "type": "number"
+            },
+            "maxItems": 3,
+            "minItems": 3,
+            "type": "array"
+          },
+          "forming_scope_id": {
+            "minLength": 1,
+            "type": "string"
+          }
+        },
+        "type": "object"
+      }
+    },
+    {
+      "geometric_id": "G_RIB_HEIGHT",
+      "feature_kind": "rib",
+      "dimension": "length",
+      "canonical_unit": "mm",
+      "scope_modes": [
+        "feature"
+      ],
+      "context_schema": {
+        "additionalProperties": false,
+        "type": "object"
+      }
+    },
+    {
+      "geometric_id": "G_RIB_ROOT_FILLET_R",
+      "feature_kind": "rib",
+      "dimension": "length",
+      "canonical_unit": "mm",
+      "scope_modes": [
+        "feature"
+      ],
+      "context_schema": {
+        "additionalProperties": false,
+        "type": "object"
+      }
+    },
+    {
+      "geometric_id": "G_RIB_ROOT_THK",
+      "feature_kind": "rib",
+      "dimension": "length",
+      "canonical_unit": "mm",
+      "scope_modes": [
+        "feature"
+      ],
+      "context_schema": {
+        "additionalProperties": false,
+        "type": "object"
+      }
+    },
+    {
+      "geometric_id": "G_RIB_SPACING_HEIGHT",
+      "feature_kind": "rib",
+      "dimension": "length",
+      "canonical_unit": "mm",
+      "scope_modes": [
+        "feature"
+      ],
+      "context_schema": {
+        "additionalProperties": false,
+        "type": "object"
+      }
+    },
+    {
+      "geometric_id": "G_RIB_SPACING_WID",
+      "feature_kind": "rib",
+      "dimension": "length",
+      "canonical_unit": "mm",
+      "scope_modes": [
+        "feature"
+      ],
+      "context_schema": {
+        "additionalProperties": false,
+        "type": "object"
+      }
+    },
+    {
+      "geometric_id": "G_RIB_WALL_REF_THK",
+      "feature_kind": "rib",
+      "dimension": "length",
+      "canonical_unit": "mm",
+      "scope_modes": [
+        "feature"
+      ],
+      "context_schema": {
+        "additionalProperties": false,
+        "type": "object"
+      }
+    },
+    {
+      "geometric_id": "G_SCOPE_DRAFT_MIN",
+      "feature_kind": "*",
+      "dimension": "angle",
+      "canonical_unit": "degree",
+      "scope_modes": [
+        "intersection"
+      ],
+      "context_schema": {
+        "additionalProperties": false,
+        "properties": {
+          "coordinate_system": {
+            "const": "model"
+          },
+          "direction_source": {
+            "const": "user_confirmed"
+          },
+          "draw_direction": {
+            "items": {
+              "type": "number"
+            },
+            "maxItems": 3,
+            "minItems": 3,
+            "type": "array"
+          },
+          "feature_role": {
+            "minLength": 1,
+            "type": "string"
+          },
+          "forming_scope_id": {
+            "minLength": 1,
+            "type": "string"
+          }
+        },
+        "required": [
+          "forming_scope_id",
+          "draw_direction",
+          "coordinate_system",
+          "direction_source",
+          "feature_role"
+        ],
+        "type": "object"
+      }
+    },
+    {
+      "geometric_id": "G_SLOT_BOTTOM_THK",
+      "feature_kind": "irregular_hole",
+      "dimension": "length",
+      "canonical_unit": "mm",
+      "scope_modes": [
+        "feature"
+      ],
+      "context_schema": {
+        "additionalProperties": false,
+        "properties": {
+          "coordinate_system": {
+            "const": "model"
+          },
+          "direction_source": {
+            "const": "user_confirmed"
+          },
+          "draw_direction": {
+            "items": {
+              "type": "number"
+            },
+            "maxItems": 3,
+            "minItems": 3,
+            "type": "array"
+          },
+          "forming_scope_id": {
+            "minLength": 1,
+            "type": "string"
+          }
+        },
+        "required": [
+          "forming_scope_id",
+          "draw_direction",
+          "coordinate_system",
+          "direction_source"
+        ],
+        "type": "object"
+      }
+    },
+    {
+      "geometric_id": "G_SLOT_HEIGHT",
+      "feature_kind": "irregular_hole",
+      "dimension": "length",
+      "canonical_unit": "mm",
+      "scope_modes": [
+        "feature"
+      ],
+      "context_schema": {
+        "additionalProperties": false,
+        "properties": {
+          "coordinate_system": {
+            "const": "model"
+          },
+          "direction_source": {
+            "const": "user_confirmed"
+          },
+          "draw_direction": {
+            "items": {
+              "type": "number"
+            },
+            "maxItems": 3,
+            "minItems": 3,
+            "type": "array"
+          },
+          "forming_scope_id": {
+            "minLength": 1,
+            "type": "string"
+          }
+        },
+        "required": [
+          "forming_scope_id",
+          "draw_direction",
+          "coordinate_system",
+          "direction_source"
+        ],
+        "type": "object"
+      }
+    },
+    {
+      "geometric_id": "G_SLOT_WID_MIN",
+      "feature_kind": "irregular_hole",
+      "dimension": "length",
+      "canonical_unit": "mm",
+      "scope_modes": [
+        "feature"
+      ],
+      "context_schema": {
+        "additionalProperties": false,
+        "properties": {
+          "coordinate_system": {
+            "const": "model"
+          },
+          "direction_source": {
+            "const": "user_confirmed"
+          },
+          "draw_direction": {
+            "items": {
+              "type": "number"
+            },
+            "maxItems": 3,
+            "minItems": 3,
+            "type": "array"
+          },
+          "forming_scope_id": {
+            "minLength": 1,
+            "type": "string"
+          }
+        },
+        "required": [
+          "forming_scope_id",
+          "draw_direction",
+          "coordinate_system",
+          "direction_source"
+        ],
+        "type": "object"
+      }
+    },
+    {
+      "geometric_id": "G_WALL_CORNER_ANGLE",
+      "feature_kind": "main_wall",
+      "dimension": "angle",
+      "canonical_unit": "degree",
+      "scope_modes": [
+        "feature"
+      ],
+      "context_schema": {
+        "additionalProperties": false,
+        "type": "object"
+      }
+    },
+    {
+      "geometric_id": "G_WALL_FILLET_REF_T",
+      "feature_kind": "main_wall",
+      "dimension": "length",
+      "canonical_unit": "mm",
+      "scope_modes": [
+        "feature"
+      ],
+      "context_schema": {
+        "additionalProperties": false,
+        "properties": {
+          "appearance_delta_threshold_mm": {
+            "default": 0.2,
+            "maximum": 1000000.0,
+            "minimum": 0.0,
+            "type": "number"
+          },
+          "boundary_width_ratio": {
+            "default": 1.0,
+            "maximum": 1.0,
+            "minimum": 0.5,
+            "type": "number"
+          },
+          "convergence_tolerance_mm": {
+            "exclusiveMinimum": 0.0,
+            "type": "number"
+          },
+          "length_absolute_tolerance_mm": {
+            "default": 0.01,
+            "maximum": 1.0,
+            "minimum": 1e-05,
+            "type": "number"
+          },
+          "length_relative_tolerance": {
+            "default": 0.01,
+            "maximum": 0.05,
+            "minimum": 0.0001,
+            "type": "number"
+          },
+          "mesh_deflection_mm": {
+            "exclusiveMinimum": 0.0,
+            "type": "number"
+          },
+          "nominal_relative_tolerance": {
+            "default": 0.075,
+            "maximum": 0.1,
+            "minimum": 0.05,
+            "type": "number"
+          },
+          "nominal_thickness_mm": {
+            "default": 0.0,
+            "maximum": 1000000.0,
+            "minimum": 0.0,
+            "type": "number"
+          },
+          "non_appearance_delta_threshold_mm": {
+            "default": 0.5,
+            "maximum": 1000000.0,
+            "minimum": 0.0,
+            "type": "number"
+          },
+          "sample_spacing_mm": {
+            "exclusiveMinimum": 0.0,
+            "type": "number"
+          }
+        },
+        "type": "object"
+      }
+    },
+    {
+      "geometric_id": "G_WALL_IN_DRAFT",
+      "feature_kind": "main_wall",
+      "dimension": "angle",
+      "canonical_unit": "degree",
+      "scope_modes": [
+        "feature"
+      ],
+      "context_schema": {
+        "additionalProperties": false,
+        "properties": {
+          "coordinate_system": {
+            "const": "model"
+          },
+          "direction_source": {
+            "const": "user_confirmed"
+          },
+          "draw_direction": {
+            "items": {
+              "type": "number"
+            },
+            "maxItems": 3,
+            "minItems": 3,
+            "type": "array"
+          },
+          "forming_scope_id": {
+            "minLength": 1,
+            "type": "string"
+          }
+        },
+        "type": "object"
+      }
+    },
+    {
+      "geometric_id": "G_WALL_IN_FILLET_R",
+      "feature_kind": "main_wall",
+      "dimension": "length",
+      "canonical_unit": "mm",
+      "scope_modes": [
+        "feature"
+      ],
+      "context_schema": {
+        "additionalProperties": false,
+        "properties": {
+          "appearance_delta_threshold_mm": {
+            "default": 0.2,
+            "maximum": 1000000.0,
+            "minimum": 0.0,
+            "type": "number"
+          },
+          "boundary_width_ratio": {
+            "default": 1.0,
+            "maximum": 1.0,
+            "minimum": 0.5,
+            "type": "number"
+          },
+          "convergence_tolerance_mm": {
+            "exclusiveMinimum": 0.0,
+            "type": "number"
+          },
+          "length_absolute_tolerance_mm": {
+            "default": 0.01,
+            "maximum": 1.0,
+            "minimum": 1e-05,
+            "type": "number"
+          },
+          "length_relative_tolerance": {
+            "default": 0.01,
+            "maximum": 0.05,
+            "minimum": 0.0001,
+            "type": "number"
+          },
+          "mesh_deflection_mm": {
+            "exclusiveMinimum": 0.0,
+            "type": "number"
+          },
+          "nominal_relative_tolerance": {
+            "default": 0.075,
+            "maximum": 0.1,
+            "minimum": 0.05,
+            "type": "number"
+          },
+          "nominal_thickness_mm": {
+            "default": 0.0,
+            "maximum": 1000000.0,
+            "minimum": 0.0,
+            "type": "number"
+          },
+          "non_appearance_delta_threshold_mm": {
+            "default": 0.5,
+            "maximum": 1000000.0,
+            "minimum": 0.0,
+            "type": "number"
+          },
+          "sample_spacing_mm": {
+            "exclusiveMinimum": 0.0,
+            "type": "number"
+          }
+        },
+        "type": "object"
+      }
+    },
+    {
+      "geometric_id": "G_WALL_OUT_DRAFT",
+      "feature_kind": "main_wall",
+      "dimension": "angle",
+      "canonical_unit": "degree",
+      "scope_modes": [
+        "feature"
+      ],
+      "context_schema": {
+        "additionalProperties": false,
+        "properties": {
+          "coordinate_system": {
+            "const": "model"
+          },
+          "direction_source": {
+            "const": "user_confirmed"
+          },
+          "draw_direction": {
+            "items": {
+              "type": "number"
+            },
+            "maxItems": 3,
+            "minItems": 3,
+            "type": "array"
+          },
+          "forming_scope_id": {
+            "minLength": 1,
+            "type": "string"
+          }
+        },
+        "type": "object"
+      }
+    },
+    {
+      "geometric_id": "G_WALL_SPACING_HEIGHT",
+      "feature_kind": "main_wall",
+      "dimension": "length",
+      "canonical_unit": "mm",
+      "scope_modes": [
+        "feature"
+      ],
+      "context_schema": {
+        "additionalProperties": false,
+        "type": "object"
+      }
+    },
+    {
+      "geometric_id": "G_WALL_SPACING_WID",
+      "feature_kind": "main_wall",
+      "dimension": "length",
+      "canonical_unit": "mm",
+      "scope_modes": [
+        "feature"
+      ],
+      "context_schema": {
+        "additionalProperties": false,
+        "type": "object"
+      }
+    },
+    {
+      "geometric_id": "G_WALL_STEP_COUNT",
+      "feature_kind": "main_wall",
+      "dimension": "count",
+      "canonical_unit": "count",
+      "scope_modes": [
+        "feature"
+      ],
+      "context_schema": {
+        "additionalProperties": false,
+        "properties": {
+          "appearance_delta_threshold_mm": {
+            "default": 0.2,
+            "maximum": 1000000.0,
+            "minimum": 0.0,
+            "type": "number"
+          },
+          "boundary_width_ratio": {
+            "default": 1.0,
+            "maximum": 1.0,
+            "minimum": 0.5,
+            "type": "number"
+          },
+          "convergence_tolerance_mm": {
+            "exclusiveMinimum": 0.0,
+            "type": "number"
+          },
+          "length_absolute_tolerance_mm": {
+            "default": 0.01,
+            "maximum": 1.0,
+            "minimum": 1e-05,
+            "type": "number"
+          },
+          "length_relative_tolerance": {
+            "default": 0.01,
+            "maximum": 0.05,
+            "minimum": 0.0001,
+            "type": "number"
+          },
+          "mesh_deflection_mm": {
+            "exclusiveMinimum": 0.0,
+            "type": "number"
+          },
+          "nominal_relative_tolerance": {
+            "default": 0.075,
+            "maximum": 0.1,
+            "minimum": 0.05,
+            "type": "number"
+          },
+          "nominal_thickness_mm": {
+            "default": 0.0,
+            "maximum": 1000000.0,
+            "minimum": 0.0,
+            "type": "number"
+          },
+          "non_appearance_delta_threshold_mm": {
+            "default": 0.5,
+            "maximum": 1000000.0,
+            "minimum": 0.0,
+            "type": "number"
+          },
+          "sample_spacing_mm": {
+            "exclusiveMinimum": 0.0,
+            "type": "number"
+          }
+        },
+        "type": "object"
+      }
+    },
+    {
+      "geometric_id": "G_WALL_TRANS_DT",
+      "feature_kind": "main_wall",
+      "dimension": "length",
+      "canonical_unit": "mm",
+      "scope_modes": [
+        "feature"
+      ],
+      "context_schema": {
+        "additionalProperties": false,
+        "properties": {
+          "appearance_delta_threshold_mm": {
+            "default": 0.2,
+            "maximum": 1000000.0,
+            "minimum": 0.0,
+            "type": "number"
+          },
+          "boundary_width_ratio": {
+            "default": 1.0,
+            "maximum": 1.0,
+            "minimum": 0.5,
+            "type": "number"
+          },
+          "convergence_tolerance_mm": {
+            "exclusiveMinimum": 0.0,
+            "type": "number"
+          },
+          "length_absolute_tolerance_mm": {
+            "default": 0.01,
+            "maximum": 1.0,
+            "minimum": 1e-05,
+            "type": "number"
+          },
+          "length_relative_tolerance": {
+            "default": 0.01,
+            "maximum": 0.05,
+            "minimum": 0.0001,
+            "type": "number"
+          },
+          "mesh_deflection_mm": {
+            "exclusiveMinimum": 0.0,
+            "type": "number"
+          },
+          "nominal_relative_tolerance": {
+            "default": 0.075,
+            "maximum": 0.1,
+            "minimum": 0.05,
+            "type": "number"
+          },
+          "nominal_thickness_mm": {
+            "default": 0.0,
+            "maximum": 1000000.0,
+            "minimum": 0.0,
+            "type": "number"
+          },
+          "non_appearance_delta_threshold_mm": {
+            "default": 0.5,
+            "maximum": 1000000.0,
+            "minimum": 0.0,
+            "type": "number"
+          },
+          "sample_spacing_mm": {
+            "exclusiveMinimum": 0.0,
+            "type": "number"
+          }
+        },
+        "type": "object"
+      }
+    },
+    {
+      "geometric_id": "G_WALL_TRANS_LEN",
+      "feature_kind": "main_wall",
+      "dimension": "length",
+      "canonical_unit": "mm",
+      "scope_modes": [
+        "feature"
+      ],
+      "context_schema": {
+        "additionalProperties": false,
+        "properties": {
+          "appearance_delta_threshold_mm": {
+            "default": 0.2,
+            "maximum": 1000000.0,
+            "minimum": 0.0,
+            "type": "number"
+          },
+          "boundary_width_ratio": {
+            "default": 1.0,
+            "maximum": 1.0,
+            "minimum": 0.5,
+            "type": "number"
+          },
+          "convergence_tolerance_mm": {
+            "exclusiveMinimum": 0.0,
+            "type": "number"
+          },
+          "length_absolute_tolerance_mm": {
+            "default": 0.01,
+            "maximum": 1.0,
+            "minimum": 1e-05,
+            "type": "number"
+          },
+          "length_relative_tolerance": {
+            "default": 0.01,
+            "maximum": 0.05,
+            "minimum": 0.0001,
+            "type": "number"
+          },
+          "mesh_deflection_mm": {
+            "exclusiveMinimum": 0.0,
+            "type": "number"
+          },
+          "nominal_relative_tolerance": {
+            "default": 0.075,
+            "maximum": 0.1,
+            "minimum": 0.05,
+            "type": "number"
+          },
+          "nominal_thickness_mm": {
+            "default": 0.0,
+            "maximum": 1000000.0,
+            "minimum": 0.0,
+            "type": "number"
+          },
+          "non_appearance_delta_threshold_mm": {
+            "default": 0.5,
+            "maximum": 1000000.0,
+            "minimum": 0.0,
+            "type": "number"
+          },
+          "sample_spacing_mm": {
+            "exclusiveMinimum": 0.0,
+            "type": "number"
+          }
+        },
+        "type": "object"
+      }
+    },
+    {
+      "geometric_id": "G_WALL_TRANS_T1",
+      "feature_kind": "main_wall",
+      "dimension": "length",
+      "canonical_unit": "mm",
+      "scope_modes": [
+        "feature"
+      ],
+      "context_schema": {
+        "additionalProperties": false,
+        "properties": {
+          "appearance_delta_threshold_mm": {
+            "default": 0.2,
+            "maximum": 1000000.0,
+            "minimum": 0.0,
+            "type": "number"
+          },
+          "boundary_width_ratio": {
+            "default": 1.0,
+            "maximum": 1.0,
+            "minimum": 0.5,
+            "type": "number"
+          },
+          "convergence_tolerance_mm": {
+            "exclusiveMinimum": 0.0,
+            "type": "number"
+          },
+          "length_absolute_tolerance_mm": {
+            "default": 0.01,
+            "maximum": 1.0,
+            "minimum": 1e-05,
+            "type": "number"
+          },
+          "length_relative_tolerance": {
+            "default": 0.01,
+            "maximum": 0.05,
+            "minimum": 0.0001,
+            "type": "number"
+          },
+          "mesh_deflection_mm": {
+            "exclusiveMinimum": 0.0,
+            "type": "number"
+          },
+          "nominal_relative_tolerance": {
+            "default": 0.075,
+            "maximum": 0.1,
+            "minimum": 0.05,
+            "type": "number"
+          },
+          "nominal_thickness_mm": {
+            "default": 0.0,
+            "maximum": 1000000.0,
+            "minimum": 0.0,
+            "type": "number"
+          },
+          "non_appearance_delta_threshold_mm": {
+            "default": 0.5,
+            "maximum": 1000000.0,
+            "minimum": 0.0,
+            "type": "number"
+          },
+          "sample_spacing_mm": {
+            "exclusiveMinimum": 0.0,
+            "type": "number"
+          }
+        },
+        "type": "object"
+      }
+    },
+    {
+      "geometric_id": "G_WALL_TRANS_T2",
+      "feature_kind": "main_wall",
+      "dimension": "length",
+      "canonical_unit": "mm",
+      "scope_modes": [
+        "feature"
+      ],
+      "context_schema": {
+        "additionalProperties": false,
+        "properties": {
+          "appearance_delta_threshold_mm": {
+            "default": 0.2,
+            "maximum": 1000000.0,
+            "minimum": 0.0,
+            "type": "number"
+          },
+          "boundary_width_ratio": {
+            "default": 1.0,
+            "maximum": 1.0,
+            "minimum": 0.5,
+            "type": "number"
+          },
+          "convergence_tolerance_mm": {
+            "exclusiveMinimum": 0.0,
+            "type": "number"
+          },
+          "length_absolute_tolerance_mm": {
+            "default": 0.01,
+            "maximum": 1.0,
+            "minimum": 1e-05,
+            "type": "number"
+          },
+          "length_relative_tolerance": {
+            "default": 0.01,
+            "maximum": 0.05,
+            "minimum": 0.0001,
+            "type": "number"
+          },
+          "mesh_deflection_mm": {
+            "exclusiveMinimum": 0.0,
+            "type": "number"
+          },
+          "nominal_relative_tolerance": {
+            "default": 0.075,
+            "maximum": 0.1,
+            "minimum": 0.05,
+            "type": "number"
+          },
+          "nominal_thickness_mm": {
+            "default": 0.0,
+            "maximum": 1000000.0,
+            "minimum": 0.0,
+            "type": "number"
+          },
+          "non_appearance_delta_threshold_mm": {
+            "default": 0.5,
+            "maximum": 1000000.0,
+            "minimum": 0.0,
+            "type": "number"
+          },
+          "sample_spacing_mm": {
+            "exclusiveMinimum": 0.0,
+            "type": "number"
+          }
+        },
+        "type": "object"
+      }
+    }
+  ]
+}

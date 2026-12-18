@@ -62,6 +62,9 @@ class DFMConfig:
     ontology_pinned_snapshot_id: str = ""
     geometry_executable: str = ""
     geometry_timeout_seconds: int = 900
+    geometry_request_timeout_seconds: int = 120
+    geometry_job_timeout_seconds: int = 3600
+    geometry_batch_max_requests: int = 64
     geometry_session_lease_seconds: int = 900
     geometry_session_idle_timeout_seconds: int = 1800
     geometry_session_max_processes: int = 2
@@ -69,6 +72,9 @@ class DFMConfig:
     geometry_job_poll_interval_ms: int = 100
     drawing_enabled: bool = True
     geometry_backend: str = GEOMETRY_BACKEND_OCCT_CPP_EXTERNAL
+    report_enabled: bool = False
+    report_ai_enabled: bool = True
+    report_ai_budget_seconds: int = 180
 
     @property
     def geometry_analyzer_key(self) -> str:
@@ -118,6 +124,15 @@ def load_dfm_config(config: Mapping[str, Any] | None = None) -> DFMConfig:
     drawing_enabled = _nested(
         config, "dfm", "drawing", "enabled", default=defaults.drawing_enabled
     )
+    report_config = _nested(config, "dfm", "report", default={})
+    if not isinstance(report_config, Mapping):
+        raise DFMError("config_invalid", "dfm.report must be a mapping.")
+    report_enabled = report_config.get("enabled", defaults.report_enabled)
+    if not isinstance(report_enabled, bool):
+        raise DFMError("config_invalid", "dfm.report.enabled must be boolean.")
+    report_ai_enabled = report_config.get("ai_enabled", defaults.report_ai_enabled)
+    if not isinstance(report_ai_enabled, bool):
+        raise DFMError("config_invalid", "dfm.report.ai_enabled must be boolean.")
     geometry_backend = _nested(
         config, "dfm", "geometry", "backend", default=defaults.geometry_backend
     )
@@ -190,6 +205,12 @@ def load_dfm_config(config: Mapping[str, Any] | None = None) -> DFMConfig:
         )
         max_markers_path = "dfm.evidence.max_rendered_findings"
     return DFMConfig(
+        report_enabled=report_enabled,
+        report_ai_enabled=report_ai_enabled,
+        report_ai_budget_seconds=_positive_int(
+            report_config.get("ai_budget_seconds", defaults.report_ai_budget_seconds),
+            "dfm.report.ai_budget_seconds",
+        ),
         runtime_python=runtime_python.strip(),
         default_process=normalized_process,
         max_concurrent_runs=_positive_int(
@@ -286,6 +307,22 @@ def load_dfm_config(config: Mapping[str, Any] | None = None) -> DFMConfig:
                 default=defaults.geometry_timeout_seconds,
             ),
             "dfm.geometry.timeout_seconds",
+        ),
+        geometry_request_timeout_seconds=_positive_int(
+            _nested(config, "dfm", "geometry", "request_timeout_seconds",
+                    default=defaults.geometry_request_timeout_seconds),
+            "dfm.geometry.request_timeout_seconds",
+        ),
+        geometry_job_timeout_seconds=_positive_int(
+            _nested(config, "dfm", "geometry", "job_timeout_seconds",
+                    default=_nested(config, "dfm", "geometry", "timeout_seconds",
+                                    default=defaults.geometry_job_timeout_seconds)),
+            "dfm.geometry.job_timeout_seconds",
+        ),
+        geometry_batch_max_requests=_positive_int(
+            _nested(config, "dfm", "geometry", "batch_max_requests",
+                    default=defaults.geometry_batch_max_requests),
+            "dfm.geometry.batch_max_requests",
         ),
         geometry_session_lease_seconds=_positive_int(
             _nested(

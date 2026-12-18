@@ -1,5 +1,6 @@
 import type { ReviewContext } from './dfm-review'
 import type { GeometryReference } from './dfm-viewer-geometry'
+import { parseDirectionVector, type ReviewScope } from './dfm-review'
 
 export type ReviewEditKind = 'feature' | 'scope' | 'annotation'
 
@@ -21,6 +22,30 @@ function canonical(value: unknown): unknown {
 
 function refsKey(refs: GeometryReference[] | undefined) {
   return (refs ?? []).map(ref => JSON.stringify(canonical(ref))).sort()
+}
+
+/** Compare membership, including model/topology identity, independently of face order. */
+export function geometryRefsEqual(before: GeometryReference[] | undefined, after: GeometryReference[] | undefined) {
+  return JSON.stringify(refsKey(before)) === JSON.stringify(refsKey(after))
+}
+
+/** Approval and axis display position are separate from the geometry used by calculators. */
+export function formingScopeModified(before: ReviewScope, after: ReviewScope, text: string, mechanism: ReviewScope['mechanism_kind']) {
+  const direction = parseDirectionVector(text)
+  const original = before.draw_direction ? parseDirectionVector(JSON.stringify(before.draw_direction)) : null
+  const equalDirection = direction && original
+    ? direction.every((value, index) => Math.abs(value - original[index]) < 1e-12)
+    : direction === original && text.trim() === ''
+
+  return !equalDirection || before.mechanism_kind !== mechanism ||
+    !geometryRefsEqual(before.geometry_refs, after.geometry_refs) ||
+    !geometryRefsEqual(before.undercut_geometry_refs, after.undercut_geometry_refs)
+}
+
+export function canFinishDirectionLocally(scope: ReviewScope, modified: boolean, action: 'stage' | 'confirm') {
+  // Saving a main direction also accepts its proposal. Local drafts have a
+  // separate confirmation button, which must always reach the approval path.
+  return !modified && action === 'stage' && (scope.mode === 'local' || scope.status === 'confirmed')
 }
 
 function modelKey(context: ReviewContext) {

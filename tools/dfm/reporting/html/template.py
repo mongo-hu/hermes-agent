@@ -4,11 +4,16 @@ import argparse
 import base64
 import html as html_lib
 import json
+import hashlib
+import logging
+from concurrent.futures import ThreadPoolExecutor
+from io import StringIO
 import os
 from pathlib import Path
 
 from ...issue_types import classify_issue_type, summarize_issue_types
 from ...geometry.gap_regions import group_gap_issues
+from .geometry_payload import compact_issue, compact_patch, merge_triangle_ranges, scalar_resource, triangle_ranges
 
 
 SCRIPT_DIR = Path(__file__).resolve().parent
@@ -378,14 +383,35 @@ def load_vendor_script(filename, vendor_dir):
     return path.read_text(encoding="utf-8")
 
 
-def get_base64_image(image_filename, evidence_root):
+def get_base64_image(image_filename, evidence_root, *, compact=False, cache=None):
     if not image_filename:
         return ""
     image_path = Path(evidence_root) / image_filename
     if not image_path.is_file():
         return ""
-    with image_path.open("rb") as file:
-        return f"data:image/png;base64,{base64.b64encode(file.read()).decode('utf-8')}"
+    key = (str(image_path), compact)
+    if cache is not None and key in cache:
+        return cache[key]
+    content = image_path.read_bytes()
+    mime = 'image/png'
+    if compact:
+        # Report-sized previews keep large offline documents usable. Original
+        # immutable PNG evidence remains in the project, with full geometry data.
+        try:
+            from io import BytesIO
+            from PIL import Image
+            with Image.open(BytesIO(content)) as image:
+                image.thumbnail((960, 960), Image.Resampling.LANCZOS)
+                encoded = BytesIO()
+                image.save(encoded, format='WEBP', quality=90, method=2)
+                if encoded.tell() < len(content):
+                    content, mime = encoded.getvalue(), 'image/webp'
+        except (OSError, ValueError):
+            pass  # Pillow builds without WebP retain the original PNG.
+    value = f"data:{mime};base64,{base64.b64encode(content).decode('utf-8')}"
+    if cache is not None:
+        cache[key] = value
+    return value
 
 def inch2px(inches):
     return inches * 96
@@ -505,7 +531,13 @@ def generate_html(llm_jsonl_path, runtime_jsonl_path, output_html_path, vendor_d
     if os.path.exists(geometry_path):
         with open(geometry_path, 'r', encoding='utf-8') as f:
             geometry_raw = json.load(f)
-            geometry_data = geometry_raw.get("failed_patches", []) if isinstance(geometry_raw, dict) else geometry_raw
+            original_patches = geometry_raw.get("failed_patches", []) if isinstance(geometry_raw, dict) else geometry_raw
+            geometry_data = [compact_patch(patch) for patch in original_patches if isinstance(patch, dict)]
+            del original_patches, geometry_raw
+    geometry_digest = hashlib.sha256()
+    with open(geometry_path, 'rb') as source:
+        for chunk in iter(lambda: source.read(1024 * 1024), b''):
+            geometry_digest.update(chunk)
 
     patches_by_issue = {}
     for patch in geometry_data if isinstance(geometry_data, list) else []:
@@ -518,32 +550,32 @@ def generate_html(llm_jsonl_path, runtime_jsonl_path, output_html_path, vendor_d
         eval_id = issue.get("id")
         if eval_id:
             raw_trace_map[eval_id] = {
-                "rule_evaluation": issue,
-                "geometry_patches": patches_by_issue.get(str(eval_id), [])
+                "rule_evaluation": compact_issue(issue),
+                "geometry_patches": patches_by_issue.get(str(eval_id), []),
+                "geometry_source": {"file": os.path.basename(geometry_path), "sha256": geometry_digest.hexdigest(),
+                                    "details": "Full sampling IDs and cells are retained in the original project evidence artifact."},
             }
 
     scene_path = resources["scene_path"]
     field_catalog = resources["field_catalog"]
     scalar_field_data = []
+    scalar_resources = {}
     for field in field_catalog:
         with open(field["path"], "r", encoding="utf-8") as source:
             payload = json.load(source)
+        resource = scalar_resource(payload)
+        resource_key = hashlib.sha256(json.dumps(resource, sort_keys=True, separators=(',', ':'), allow_nan=False).encode()).hexdigest()
+        scalar_resources.setdefault(resource_key, resource)
         scalar_field_data.append({
             "id": field["id"],
             "geometric_id": field["geometric_id"],
             "metric_id": field["metric_id"],
             "quantity_id": field["quantity_id"],
             "unit": field["unit"],
-            "samples": [
-                {"sample_id": sample.get("sample_id"), "value": sample.get("value")}
-                for sample in payload.get("samples", []) if isinstance(sample, dict)
-            ],
-            "cells": [
-                {"triangle_ref": cell.get("triangle_ref"), "sample_ids": cell.get("sample_ids", [])}
-                for cell in payload.get("cells", []) if isinstance(cell, dict)
-            ],
+            "data_ref": resource_key,
         })
     scalar_fields_json = json.dumps(scalar_field_data, ensure_ascii=False).replace("</", "<\\/")
+    scalar_resources_json = json.dumps(scalar_resources, ensure_ascii=False, separators=(',', ':')).replace("</", "<\\/")
     obs_part_name = part.get("name")
     obs_tolerance = part.get("general_tolerance")
     obs_note = part.get("technical_note")
@@ -564,6 +596,24 @@ def generate_html(llm_jsonl_path, runtime_jsonl_path, output_html_path, vendor_d
             ontology_b64 = base64.b64encode(f.read()).decode('utf-8')
 
     gallery_data = {}
+    image_cache = {}
+    preview_files = set()
+    for issue in display_issues:
+        preview_files.update(issue.get('images') or [])
+        if issue.get('image'):
+            preview_files.add(issue['image'])
+    preview_files = sorted(name for name in preview_files if (evidence_root / name).is_file())
+    compact_images = len(preview_files) > 200
+    if compact_images:
+        def preview(filename):
+            return filename, get_base64_image(filename, evidence_root, compact=True)
+        with ThreadPoolExecutor(max_workers=4, thread_name_prefix='dfm-report-preview') as pool:
+            for ordinal, (filename, value) in enumerate(pool.map(preview, preview_files), start=1):
+                image_cache[(str(evidence_root / filename), True)] = value
+                if ordinal == 1 or ordinal % 100 == 0 or ordinal == len(preview_files):
+                    logging.getLogger(__name__).info('DFM HTML previews encoded image=%d/%d', ordinal, len(preview_files))
+    def image_uri(filename):
+        return get_base64_image(filename, evidence_root, compact=compact_images, cache=image_cache)
 
 
 
@@ -603,20 +653,9 @@ def generate_html(llm_jsonl_path, runtime_jsonl_path, output_html_path, vendor_d
         issue_type_id, issue_type_label = ("thin_steel", "薄钢问题") if issue.get("physical_region_id") else classify_issue_type(
             issue.get("check_id") or issue.get("issue_type_id"), code
         )
-        triangle_refs = list(issue.get("triangle_refs") or [])
-        seen_triangles = set()
+        triangle_groups = triangle_ranges(issue.get("triangle_refs") or [])
         for patch in patches_by_issue.get(issue_id, []):
-            for ref in patch.get("triangle_refs", []):
-                if not isinstance(ref, dict):
-                    continue
-                primitive_id, triangle_id = ref.get("primitive_id"), ref.get("triangle_id")
-                if not isinstance(primitive_id, str) or not isinstance(triangle_id, int) or triangle_id < 0:
-                    continue
-                key = (primitive_id, triangle_id, ref.get("render_mesh_snapshot_id"))
-                if key in seen_triangles:
-                    continue
-                seen_triangles.add(key)
-                triangle_refs.append(ref)
+            triangle_groups.extend(patch.get("triangle_ranges") or [])
         issue_ui_data[issue_id] = {
             "id": issue_id,
             "title": issue.get("title") or code or "DFM 问题",
@@ -631,14 +670,14 @@ def generate_html(llm_jsonl_path, runtime_jsonl_path, output_html_path, vendor_d
                 ),
                 "issues",
             ),
-            "triangle_refs": triangle_refs,
+            "triangle_ranges": merge_triangle_ranges(triangle_groups),
             "geometry_refs": (
                 issue.get("localization", {}).get("geometry_refs", [])
                 if isinstance(issue.get("localization"), dict)
                 else []
             ),
             "localization": (
-                issue.get("localization")
+                compact_issue(issue).get("localization")
                 if isinstance(issue.get("localization"), dict)
                 else {
                     "status": "unlocated",
@@ -661,7 +700,9 @@ def generate_html(llm_jsonl_path, runtime_jsonl_path, output_html_path, vendor_d
             "input_sha256": data.get("input_sha256", ""),
         }
 
-    html = f"""<!DOCTYPE html>
+    # Thousands of evidence pages otherwise repeatedly copy the growing string.
+    html = StringIO()
+    html.write(f"""<!DOCTYPE html>
 <html lang="zh-CN">
 <head>
     <meta charset="UTF-8">
@@ -1170,7 +1211,7 @@ def generate_html(llm_jsonl_path, runtime_jsonl_path, output_html_path, vendor_d
         </div>
         <button id="demoNext" type="button" aria-label="下一页">›</button>
     </nav>
-"""
+""")
 
     def add_shape(x, y, w, h, fill, radius=True):
         shape_class = "shape" if radius else "shape-rect"
@@ -1182,9 +1223,10 @@ def generate_html(llm_jsonl_path, runtime_jsonl_path, output_html_path, vendor_d
         justify_content = "flex-start" if valign == "top" else ("flex-end" if valign == "bottom" else "center")
         return f'<div class="element text-box" style="left:{inch2px(x)}px; top:{inch2px(y)}px; width:{inch2px(w)}px; font-size:{size}pt; color:#{color}; font-weight:{weight}; align-items:{align_items}; justify-content:{justify_content}; text-align:{align}; line-height:1.2;">{text}</div>\n'
 
-    def add_picture(img_b64, x, y, w, h):
+    def add_picture(img_b64, x, y, w, h, image_id=''):
         if not img_b64: return ""
-        return f'<div class="element picture-frame" style="left:{inch2px(x)}px; top:{inch2px(y)}px; width:{inch2px(w)}px; height:{inch2px(h)}px;"><img src="{img_b64}" class="img-contain" loading="lazy" decoding="async"></div>\n'
+        identity = f' id="{html_lib.escape(image_id, quote=True)}"' if image_id else ''
+        return f'<div class="element picture-frame" style="left:{inch2px(x)}px; top:{inch2px(y)}px; width:{inch2px(w)}px; height:{inch2px(h)}px;"><img{identity} src="{img_b64}" class="img-contain" loading="lazy" decoding="async"></div>\n'
 
     def add_link_button(text, onclick_js, x, y, w, h):
         return f'<button onclick="{onclick_js}" class="element action-btn" style="left:{inch2px(x)}px; top:{inch2px(y)}px; width:{inch2px(w)}px; height:{inch2px(h)}px; border:none; outline:none;">{text} ↗</button>\n'
@@ -1205,32 +1247,32 @@ def generate_html(llm_jsonl_path, runtime_jsonl_path, output_html_path, vendor_d
         return res
 
     # --- SLIDE 1: COVER ---
-    html += '<div class="slide cover-slide" id="report-cover">\n'
-    html += add_shape(0, 0, 13.333, 7.5, "14213D", radius=False)
-    html += '<div class="element section-eyebrow" style="left:84px; top:62px; color:#7BD1D8;">Hermes 工程智能 · 决策审阅</div>\n'
-    html += add_shape(0.88, 1.1, 0.62, 0.07, "087E8B", radius=False)
-    html += add_text("DFM 分析报告", 0.86, 1.35, 5.55, 0.85, size=39, color="FFFFFF", bold=True)
-    html += add_text("注塑成型 · 可制造性评估", 0.89, 2.23, 5.2, 0.42, size=16, color="B8DDE1")
+    html.write('<div class="slide cover-slide" id="report-cover">\n')
+    html.write(add_shape(0, 0, 13.333, 7.5, "14213D", radius=False))
+    html.write('<div class="element section-eyebrow" style="left:84px; top:62px; color:#7BD1D8;">Hermes 工程智能 · 决策审阅</div>\n')
+    html.write(add_shape(0.88, 1.1, 0.62, 0.07, "087E8B", radius=False))
+    html.write(add_text("DFM 分析报告", 0.86, 1.35, 5.55, 0.85, size=39, color="FFFFFF", bold=True))
+    html.write(add_text("注塑成型 · 可制造性评估", 0.89, 2.23, 5.2, 0.42, size=16, color="B8DDE1"))
 
     final_part_name = obs_part_name if obs_part_name else metadata.get('part_name', '未命名零件')
-    html += f'<div class="element cover-meta-panel" style="left:{inch2px(0.88)}px; top:{inch2px(3.05)}px; width:{inch2px(5.35)}px; height:{inch2px(2.25)}px; display:flex; flex-direction:column; gap:14px; overflow:hidden;">'
-    html += '<div style="color:#8FB9BD; font-size:9pt; font-weight:700; letter-spacing:.12em;">PART / PROCESS PROFILE</div>'
-    html += f'<div style="font-size:21pt; color:#FFFFFF; font-weight:800; line-height:1.2; word-break:break-word;">{final_part_name}</div>'
-    html += f'<div style="display:grid; grid-template-columns:84px 1fr; gap:7px 12px; font-size:11pt; line-height:1.35;"><span style="color:#8FB9BD;">工艺</span><span style="color:#FFFFFF; font-weight:600;">{process}</span><span style="color:#8FB9BD;">规则范围</span>'
-    html += f'<button onclick="openRuleLibrary()" style="background:transparent; border:none; color:#B8DDE1; padding:0; text-align:left; font-size:11pt; cursor:pointer; text-decoration:underline; text-underline-offset:3px;">{scope_id}</button></div>'
-    html += '</div>\n'
-    html += f'<button class="element cover-primary-action" onclick="document.getElementById(\'analysis-summary\').scrollIntoView({{behavior: \'smooth\', block: \'center\'}})" style="left:{inch2px(0.88)}px; top:{inch2px(5.62)}px; width:{inch2px(2.32)}px; height:{inch2px(0.52)}px;">进入分析总览 <span aria-hidden="true">→</span></button>\n'
-    html += '<div class="element" style="left:86px; bottom:58px; color:#7E8DA4; font-size:9px; letter-spacing:.16em;">MANUFACTURING READINESS REVIEW</div>\n'
-    html += f'<div class="webgl-wrapper" style="left:{inch2px(6.82)}px; top:{inch2px(0.58)}px; width:{inch2px(5.86)}px; height:{inch2px(6.28)}px;"><div class="cover-model-label">INTERACTIVE 3D MODEL</div><div class="webgl-container" data-mode="null"></div></div>\n'
-    html += '</div>\n'
+    html.write(f'<div class="element cover-meta-panel" style="left:{inch2px(0.88)}px; top:{inch2px(3.05)}px; width:{inch2px(5.35)}px; height:{inch2px(2.25)}px; display:flex; flex-direction:column; gap:14px; overflow:hidden;">')
+    html.write('<div style="color:#8FB9BD; font-size:9pt; font-weight:700; letter-spacing:.12em;">PART / PROCESS PROFILE</div>')
+    html.write(f'<div style="font-size:21pt; color:#FFFFFF; font-weight:800; line-height:1.2; word-break:break-word;">{final_part_name}</div>')
+    html.write(f'<div style="display:grid; grid-template-columns:84px 1fr; gap:7px 12px; font-size:11pt; line-height:1.35;"><span style="color:#8FB9BD;">工艺</span><span style="color:#FFFFFF; font-weight:600;">{process}</span><span style="color:#8FB9BD;">规则范围</span>')
+    html.write(f'<button onclick="openRuleLibrary()" style="background:transparent; border:none; color:#B8DDE1; padding:0; text-align:left; font-size:11pt; cursor:pointer; text-decoration:underline; text-underline-offset:3px;">{scope_id}</button></div>')
+    html.write('</div>\n')
+    html.write(f'<button class="element cover-primary-action" onclick="document.getElementById(\'analysis-summary\').scrollIntoView({{behavior: \'smooth\', block: \'center\'}})" style="left:{inch2px(0.88)}px; top:{inch2px(5.62)}px; width:{inch2px(2.32)}px; height:{inch2px(0.52)}px;">进入分析总览 <span aria-hidden="true">→</span></button>\n')
+    html.write('<div class="element" style="left:86px; bottom:58px; color:#7E8DA4; font-size:9px; letter-spacing:.16em;">MANUFACTURING READINESS REVIEW</div>\n')
+    html.write(f'<div class="webgl-wrapper" style="left:{inch2px(6.82)}px; top:{inch2px(0.58)}px; width:{inch2px(5.86)}px; height:{inch2px(6.28)}px;"><div class="cover-model-label">INTERACTIVE 3D MODEL</div><div class="webgl-container" data-mode="null"></div></div>\n')
+    html.write('</div>\n')
 
     # --- SLIDE 2: SUMMARY ---
-    html += '<div class="slide summary-slide" id="analysis-summary">\n'
-    html += add_shape(0, 0, 13.333, 7.5, "F7F8FA", radius=False)
-    html += '<div class="page-ghost">02</div>\n'
-    html += '<div class="element section-eyebrow" style="left:66px; top:31px;">执行概览</div>\n'
-    html += add_text("分析摘要", 0.65, 0.49, 10.8, 0.55, size=26, bold=True, valign="top")
-    html += add_text("几何计算、问题分布与模型信息的一页总览", 0.67, 1.02, 11.7, 0.3, size=10, color="667085")
+    html.write('<div class="slide summary-slide" id="analysis-summary">\n')
+    html.write(add_shape(0, 0, 13.333, 7.5, "F7F8FA", radius=False))
+    html.write('<div class="page-ghost">02</div>\n')
+    html.write('<div class="element section-eyebrow" style="left:66px; top:31px;">执行概览</div>\n')
+    html.write(add_text("分析摘要", 0.65, 0.49, 10.8, 0.55, size=26, bold=True, valign="top"))
+    html.write(add_text("几何计算、问题分布与模型信息的一页总览", 0.67, 1.02, 11.7, 0.3, size=10, color="667085"))
 
     # A failed Check is a problem. Severity is deliberately not used by the
     # current report; classify the failed results by business Check instead.
@@ -1253,7 +1295,7 @@ def generate_html(llm_jsonl_path, runtime_jsonl_path, output_html_path, vendor_d
         for item in issue_type_counts
     )
 
-    html += f'<div class="webgl-wrapper" style="left:{inch2px(0.65)}px; top:{inch2px(1.48)}px; width:{inch2px(8.35)}px; height:{inch2px(5.38)}px;">'
+    html.write(f'<div class="webgl-wrapper" style="left:{inch2px(0.65)}px; top:{inch2px(1.48)}px; width:{inch2px(8.35)}px; height:{inch2px(5.38)}px;">')
     field_options = ''.join(
         f'<option value="{html_lib.escape(field["id"], quote=True)}">'
         f'{html_lib.escape(" / ".join(part for part in (field["geometric_id"], field["metric_id"], field["quantity_id"]) if part) or field["id"])}'
@@ -1265,22 +1307,22 @@ def generate_html(llm_jsonl_path, runtime_jsonl_path, output_html_path, vendor_d
         f'<option value="issues">选择 OCCT 几何量</option>{field_options}</select>'
         if field_catalog else ''
     )
-    html += f'<div class="glass-panel"><button class="glass-btn active" onclick="activateSummary3D(\'issues\')">问题定位</button>{field_selector}</div>'
-    html += '<div id="activeModeLabel" class="cover-model-label">FAILED CHECKS · GEOMETRY EVIDENCE</div>'
-    html += '<div id="modelIssueCallout" class="model-issue-callout"><div class="callout-title"></div><div class="callout-metric"></div></div>'
-    html += f'<div class="legend"><div class="legend-item"><div class="legend-color" style="background:#F21F12"></div><span class="legend-text">精确区域已更新</span></div><div class="legend-item"><div class="legend-color" style="background:#F5B700"></div><span class="legend-text">初步定位</span></div><div class="legend-item"><div class="legend-color" style="background:#9AA6B2"></div><span class="legend-text">结构外壳</span></div></div>'
-    html += f'<div class="summary-stat-strip" style="--summary-stat-columns:{max(1, min(4, len(summary_cards)))};">'
+    html.write(f'<div class="glass-panel"><button class="glass-btn active" onclick="activateSummary3D(\'issues\')">问题定位</button>{field_selector}</div>')
+    html.write('<div id="activeModeLabel" class="cover-model-label">FAILED CHECKS · GEOMETRY EVIDENCE</div>')
+    html.write('<div id="modelIssueCallout" class="model-issue-callout"><div class="callout-title"></div><div class="callout-metric"></div></div>')
+    html.write(f'<div class="legend"><div class="legend-item"><div class="legend-color" style="background:#F21F12"></div><span class="legend-text">精确区域已更新</span></div><div class="legend-item"><div class="legend-color" style="background:#F5B700"></div><span class="legend-text">初步定位</span></div><div class="legend-item"><div class="legend-color" style="background:#9AA6B2"></div><span class="legend-text">结构外壳</span></div></div>')
+    html.write(f'<div class="summary-stat-strip" style="--summary-stat-columns:{max(1, min(4, len(summary_cards)))};">')
     for label, value, color in summary_cards:
-        html += f'<div class="summary-stat-item"><div style="width:4px; align-self:stretch; border-radius:4px; background:#{color};"></div><div class="stat-value" data-target="{value}">{value}</div><div class="stat-label">{label}</div></div>'
-    html += '</div>'
-    html += f'<div class="webgl-container" data-mode="issues"></div></div>\n'
+        html.write(f'<div class="summary-stat-item"><div style="width:4px; align-self:stretch; border-radius:4px; background:#{color};"></div><div class="stat-value" data-target="{value}">{value}</div><div class="stat-label">{label}</div></div>')
+    html.write('</div>')
+    html.write(f'<div class="webgl-container" data-mode="issues"></div></div>\n')
 
     # Right: compact information rail.
-    html += f'<div class="element summary-side-panel" style="left:{inch2px(9.2)}px; top:{inch2px(1.48)}px; width:{inch2px(3.45)}px; height:{inch2px(5.38)}px;"></div>\n'
+    html.write(f'<div class="element summary-side-panel" style="left:{inch2px(9.2)}px; top:{inch2px(1.48)}px; width:{inch2px(3.45)}px; height:{inch2px(5.38)}px;"></div>\n')
 
     # Issue navigator: selecting a card drives the model, evidence page and trace drawer.
-    html += f'<div class="element section-eyebrow" style="left:{inch2px(9.5)}px; top:{inch2px(1.74)}px;">问题导航</div>\n'
-    html += add_text("重点缺陷", 9.48, 1.98, 2.75, 0.32, size=14, bold=True)
+    html.write(f'<div class="element section-eyebrow" style="left:{inch2px(9.5)}px; top:{inch2px(1.74)}px;">问题导航</div>\n')
+    html.write(add_text("重点缺陷", 9.48, 1.98, 2.75, 0.32, size=14, bold=True))
     issue_nav_html = f'<div class="element issue-nav-list" style="left:{inch2px(9.48)}px; top:{inch2px(2.38)}px; width:{inch2px(2.85)}px; height:{inch2px(1.64)}px; overflow-y:auto; padding-right:3px;">'
     for displayed in display_issues:
         nav_issue = {**issue_ui_data[displayed["id"]], "title": displayed.get("title")}
@@ -1310,12 +1352,12 @@ def generate_html(llm_jsonl_path, runtime_jsonl_path, output_html_path, vendor_d
         </div>
         '''
     issue_nav_html += '</div>'
-    html += issue_nav_html
+    html.write(issue_nav_html)
 
     # Section C: Model Info (Driven by Insights Data Contract)
-    html += f'<div class="element" style="left:{inch2px(9.48)}px; top:{inch2px(4.14)}px; width:{inch2px(2.85)}px; border-top:1px solid #E4E7EC;"></div>\n'
-    html += f'<div class="element section-eyebrow" style="left:{inch2px(9.5)}px; top:{inch2px(4.36)}px;">模型概况</div>\n'
-    html += add_text("模型信息", 9.48, 4.60, 2.2, 0.3, size=14, bold=True)
+    html.write(f'<div class="element" style="left:{inch2px(9.48)}px; top:{inch2px(4.14)}px; width:{inch2px(2.85)}px; border-top:1px solid #E4E7EC;"></div>\n')
+    html.write(f'<div class="element section-eyebrow" style="left:{inch2px(9.5)}px; top:{inch2px(4.36)}px;">模型概况</div>\n')
+    html.write(add_text("模型信息", 9.48, 4.60, 2.2, 0.3, size=14, bold=True))
 
     rows = []
 
@@ -1356,10 +1398,10 @@ def generate_html(llm_jsonl_path, runtime_jsonl_path, output_html_path, vendor_d
             info_html += f'<button class="summary-secondary-action" onclick="openNoEvidenceModal()" style="flex:1.45; padding:8px 0; color:#14213D; border:1px solid #D0D5DD; cursor:pointer; font-size:8.5pt; white-space:nowrap;">无证据问题 ({len(issues_without_evidence)})</button>'
         info_html += '</div>\\n'
 
-    html += info_html
+    html.write(info_html)
 
-    html += add_footer(2)
-    html += '</div>\n'
+    html.write(add_footer(2))
+    html.write('</div>\n')
 
     # --- SLIDES 4+: EVERY FAILED CHECK (screenshots are optional) ---
     page = 3
@@ -1385,14 +1427,18 @@ def generate_html(llm_jsonl_path, runtime_jsonl_path, output_html_path, vendor_d
 
         slide_imgs = all_imgs[:3]
 
-        # Store full base64 images for the gallery
-        gallery_data[issue_id] = [get_base64_image(img, evidence_root) for img in all_imgs]
+        # Resolve visible images from their existing DOM nodes instead of
+        # embedding the same large data URI again in the gallery script.
+        gallery_data[issue_id] = [
+            {'elementId': f'evidence-{issue_id}-{index}'} if index < 3 else image_uri(img)
+            for index, img in enumerate(all_imgs)
+        ]
 
-        html += f'<div class="slide finding-slide" id="issue-{issue_id}" data-issue-id="{issue_id}">\n'
-        html += add_shape(0, 0, 13.333, 7.5, "F7F8FA", radius=False)
-        html += f'<div class="page-ghost">{page:02d}</div>\n'
-        html += add_title(html_lib.escape(title), html_lib.escape(str(issue.get("code") or "")))
-        html += f'''<div class="element finding-toolbar" style="right:{inch2px(0.67)}px; top:{inch2px(0.36)}px;">
+        html.write(f'<div class="slide finding-slide" id="issue-{issue_id}" data-issue-id="{issue_id}">\n')
+        html.write(add_shape(0, 0, 13.333, 7.5, "F7F8FA", radius=False))
+        html.write(f'<div class="page-ghost">{page:02d}</div>\n')
+        html.write(add_title(html_lib.escape(title), html_lib.escape(str(issue.get("code") or ""))))
+        html.write(f'''<div class="element finding-toolbar" style="right:{inch2px(0.67)}px; top:{inch2px(0.36)}px;">
             <button class="evidence-return" onclick="returnToSummary()">← 分析摘要</button>
             <div class="rules-tooltip">
                 <button class="finding-rule-button" type="button">判定规则</button>
@@ -1407,17 +1453,17 @@ def generate_html(llm_jsonl_path, runtime_jsonl_path, output_html_path, vendor_d
                 </div>
             </div>
             <div class="issue-type-badge" style="color:#{color}; background:#{color}12; border:1px solid #{color}44;">{issue_type_label}</div>
-        </div>\n'''
+        </div>\n''')
 
-        html += f'<div class="element finding-side-panel" style="left:{inch2px(0.7)}px; top:{inch2px(1.35)}px; width:{inch2px(3.28)}px; height:{inch2px(5.45)}px;"></div>\n'
-        html += f'<div class="element finding-accent" style="left:{inch2px(0.7)}px; top:{inch2px(1.35)}px; width:{inch2px(0.055)}px; height:{inch2px(5.45)}px; background:#{color};"></div>\n'
-        html += f'<div class="element section-eyebrow" style="left:{inch2px(1.0)}px; top:{inch2px(1.58)}px;">问题 {page - 2:02d} · 诊断</div>\n'
-        html += add_text("问题说明", 1.0, 1.82, 1.6, 0.35, size=16, bold=True)
+        html.write(f'<div class="element finding-side-panel" style="left:{inch2px(0.7)}px; top:{inch2px(1.35)}px; width:{inch2px(3.28)}px; height:{inch2px(5.45)}px;"></div>\n')
+        html.write(f'<div class="element finding-accent" style="left:{inch2px(0.7)}px; top:{inch2px(1.35)}px; width:{inch2px(0.055)}px; height:{inch2px(5.45)}px; background:#{color};"></div>\n')
+        html.write(f'<div class="element section-eyebrow" style="left:{inch2px(1.0)}px; top:{inch2px(1.58)}px;">问题 {page - 2:02d} · 诊断</div>\n')
+        html.write(add_text("问题说明", 1.0, 1.82, 1.6, 0.35, size=16, bold=True))
         message = html_lib.escape(_metric_summary(issue))
-        html += f'<div class="element" style="left:{inch2px(1.0)}px; top:{inch2px(2.2)}px; width:{inch2px(2.66)}px; height:{inch2px(1.03)}px; overflow-y:auto; overflow-x:hidden; word-break:break-word; font-size:11pt; color:#344054; line-height:1.5;">{message}</div>\n'
+        html.write(f'<div class="element" style="left:{inch2px(1.0)}px; top:{inch2px(2.2)}px; width:{inch2px(2.66)}px; height:{inch2px(1.03)}px; overflow-y:auto; overflow-x:hidden; word-break:break-word; font-size:11pt; color:#344054; line-height:1.5;">{message}</div>\n')
 
-        html += add_text("检测指标", 1.0, 3.45, 1.6, 0.35, size=16, bold=True)
-        html += f'<div class="element finding-metric-surface" style="left:{inch2px(0.94)}px; top:{inch2px(3.82)}px; width:{inch2px(2.80)}px; height:{inch2px(2.42)}px;"></div>\n'
+        html.write(add_text("检测指标", 1.0, 3.45, 1.6, 0.35, size=16, bold=True))
+        html.write(f'<div class="element finding-metric-surface" style="left:{inch2px(0.94)}px; top:{inch2px(3.82)}px; width:{inch2px(2.80)}px; height:{inch2px(2.42)}px;"></div>\n')
 
         metric = issue.get("metric", {})
         actual = metric.get("actual", "N/A")
@@ -1490,7 +1536,7 @@ def generate_html(llm_jsonl_path, runtime_jsonl_path, output_html_path, vendor_d
             )
             metrics_html += f'<details style="font-size:9pt;max-height:90px;overflow:auto"><summary>关联检查：{len(checks)} 项 · 原始判定 {len(related)} 条</summary><ul style="padding-left:12px">{rows}</ul></details>'
         metrics_html += '</div>\n'
-        html += metrics_html
+        html.write(metrics_html)
 
         evidence_x, evidence_w = 4.25, 8.37
 
@@ -1498,21 +1544,21 @@ def generate_html(llm_jsonl_path, runtime_jsonl_path, output_html_path, vendor_d
         if slide_imgs:
             hero_path = slide_imgs[0]
             hero_w = 5.55 if len(slide_imgs) > 1 else evidence_w
-            html += add_shape(evidence_x, 1.35, hero_w, 5.45, "FFFFFF")
-            html += f'<div class="element section-eyebrow" style="left:{inch2px(evidence_x + 0.18)}px; top:{inch2px(1.56)}px;">主要证据</div>\n'
-            html += add_text("主证据视图", evidence_x + 0.18, 1.79, hero_w - 0.36, 0.32, size=13, bold=True, align="left")
-            html += f'<div class="element evidence-file" style="left:{inch2px(evidence_x + 0.18)}px; top:{inch2px(2.10)}px; width:{inch2px(hero_w - 0.36)}px;">{os.path.basename(hero_path)}</div>\n'
-            html += add_picture(get_base64_image(hero_path, evidence_root), evidence_x + 0.18, 2.31, hero_w - 0.36, 4.27)
+            html.write(add_shape(evidence_x, 1.35, hero_w, 5.45, "FFFFFF"))
+            html.write(f'<div class="element section-eyebrow" style="left:{inch2px(evidence_x + 0.18)}px; top:{inch2px(1.56)}px;">主要证据</div>\n')
+            html.write(add_text("主证据视图", evidence_x + 0.18, 1.79, hero_w - 0.36, 0.32, size=13, bold=True, align="left"))
+            html.write(f'<div class="element evidence-file" style="left:{inch2px(evidence_x + 0.18)}px; top:{inch2px(2.10)}px; width:{inch2px(hero_w - 0.36)}px;">{os.path.basename(hero_path)}</div>\n')
+            html.write(add_picture(image_uri(hero_path), evidence_x + 0.18, 2.31, hero_w - 0.36, 4.27, f'evidence-{issue_id}-0'))
 
             thumb_x = evidence_x + hero_w + 0.18
             thumb_w = evidence_w - hero_w - 0.18
             secondary = slide_imgs[1:3]
             for index, img_path in enumerate(secondary):
                 thumb_y = 1.35 + index * 2.81
-                html += add_shape(thumb_x, thumb_y, thumb_w, 2.64, "FFFFFF")
-                html += add_text(f"辅助证据 {index + 2:02d}", thumb_x + 0.13, thumb_y + 0.14, thumb_w - 0.26, 0.28, size=10, bold=True, align="left")
-                html += f'<div class="element evidence-file" style="left:{inch2px(thumb_x + 0.13)}px; top:{inch2px(thumb_y + 0.43)}px; width:{inch2px(thumb_w - 0.26)}px;">{os.path.basename(img_path)}</div>\n'
-                html += add_picture(get_base64_image(img_path, evidence_root), thumb_x + 0.13, thumb_y + 0.66, thumb_w - 0.26, 1.78)
+                html.write(add_shape(thumb_x, thumb_y, thumb_w, 2.64, "FFFFFF"))
+                html.write(add_text(f"辅助证据 {index + 2:02d}", thumb_x + 0.13, thumb_y + 0.14, thumb_w - 0.26, 0.28, size=10, bold=True, align="left"))
+                html.write(f'<div class="element evidence-file" style="left:{inch2px(thumb_x + 0.13)}px; top:{inch2px(thumb_y + 0.43)}px; width:{inch2px(thumb_w - 0.26)}px;">{os.path.basename(img_path)}</div>\n')
+                html.write(add_picture(image_uri(img_path), thumb_x + 0.13, thumb_y + 0.66, thumb_w - 0.26, 1.78, f'evidence-{issue_id}-{index+1}'))
 
             if len(all_imgs) > 3:
                 btn_w = 1.55
@@ -1521,25 +1567,25 @@ def generate_html(llm_jsonl_path, runtime_jsonl_path, output_html_path, vendor_d
                 # floating over the secondary evidence image below it.
                 btn_x = evidence_x + hero_w - btn_w - 0.18
                 btn_y = 1.50
-                html += f'<button onclick="openGallery(\'{issue_id}\')" class="element gallery-button" style="left:{inch2px(btn_x)}px; top:{inch2px(btn_y)}px; width:{inch2px(btn_w)}px; height:{inch2px(btn_h)}px; font-size:9pt; font-weight:bold; color:white; border:1px solid rgba(255,255,255,.18); cursor:pointer; backdrop-filter:blur(8px); box-shadow:0 4px 10px rgba(0,0,0,.22);">全部证据 · {len(all_imgs)}</button>\n'
+                html.write(f'<button onclick="openGallery(\'{issue_id}\')" class="element gallery-button" style="left:{inch2px(btn_x)}px; top:{inch2px(btn_y)}px; width:{inch2px(btn_w)}px; height:{inch2px(btn_h)}px; font-size:9pt; font-weight:bold; color:white; border:1px solid rgba(255,255,255,.18); cursor:pointer; backdrop-filter:blur(8px); box-shadow:0 4px 10px rgba(0,0,0,.22);">全部证据 · {len(all_imgs)}</button>\n')
 
         else:
-            html += add_shape(evidence_x, 1.35, evidence_w, 5.45, "FFFFFF")
-            html += add_text("本项未生成截图证据", evidence_x + 0.35, 2.25, evidence_w - 0.7, 0.5, size=18, bold=True)
-            html += add_text("结构化测量、判定阈值及模型区域仍可在完整溯源中核对。", evidence_x + 0.35, 2.87, evidence_w - 0.7, 0.7, size=12)
+            html.write(add_shape(evidence_x, 1.35, evidence_w, 5.45, "FFFFFF"))
+            html.write(add_text("本项未生成截图证据", evidence_x + 0.35, 2.25, evidence_w - 0.7, 0.5, size=18, bold=True))
+            html.write(add_text("结构化测量、判定阈值及模型区域仍可在完整溯源中核对。", evidence_x + 0.35, 2.87, evidence_w - 0.7, 0.7, size=12))
 
         previous_issue_id = issue_ids[issue_index - 1] if issue_index > 0 else None
         next_issue_id = issue_ids[issue_index + 1] if issue_index + 1 < len(issue_ids) else None
         previous_action = f'onclick="goToEvidence(\'{previous_issue_id}\')"' if previous_issue_id else 'disabled'
         next_action = f'onclick="goToEvidence(\'{next_issue_id}\')"' if next_issue_id else 'disabled'
-        html += f'''<div class="element finding-cycle" style="left:{inch2px(1.0)}px; top:{inch2px(6.31)}px; width:{inch2px(2.66)}px;">
+        html.write(f'''<div class="element finding-cycle" style="left:{inch2px(1.0)}px; top:{inch2px(6.31)}px; width:{inch2px(2.66)}px;">
             <button {previous_action}>‹ 上一问题</button>
             <span>{issue_index + 1} / {len(issue_ids)}</span>
             <button {next_action}>下一问题 ›</button>
-        </div>\n'''
+        </div>\n''')
 
-        html += add_footer(page)
-        html += '</div>\n'
+        html.write(add_footer(page))
+        html.write('</div>\n')
         page += 1
 
     # --- FINAL SLIDE: SUMMARY GROUNDED IN THE EVALUATED RUN ---
@@ -1556,16 +1602,16 @@ def generate_html(llm_jsonl_path, runtime_jsonl_path, output_html_path, vendor_d
         if issues
         else "已覆盖范围未发现未通过项"
     )
-    html += '<div class="slide conclusion-slide" id="report-conclusion">\n'
-    html += add_shape(0, 0, 13.333, 7.5, "F7F8FA", radius=False)
-    html += f'<div class="page-ghost">{page:02d}</div>\n'
-    html += '<div class="element section-eyebrow" style="left:66px; top:31px;">评估与行动计划</div>\n'
-    html += add_text("综合评估与优化建议", 0.65, 0.49, 9.3, 0.55, size=26, bold=True, valign="top")
-    html += add_text("依据本次 OCCT 测量与规则评估结果", 0.67, 1.02, 9.4, 0.3, size=10, color="667085")
-    html += f'<div class="element risk-level-pill" style="right:188px; top:49px; padding:8px 14px; color:#B42318; background:#FEF3F2; border:1px solid #FECDCA; font-size:10pt; font-weight:800;">{assessment_level}</div>\n'
+    html.write('<div class="slide conclusion-slide" id="report-conclusion">\n')
+    html.write(add_shape(0, 0, 13.333, 7.5, "F7F8FA", radius=False))
+    html.write(f'<div class="page-ghost">{page:02d}</div>\n')
+    html.write('<div class="element section-eyebrow" style="left:66px; top:31px;">评估与行动计划</div>\n')
+    html.write(add_text("综合评估与优化建议", 0.65, 0.49, 9.3, 0.55, size=26, bold=True, valign="top"))
+    html.write(add_text("依据本次 OCCT 测量与规则评估结果", 0.67, 1.02, 9.4, 0.3, size=10, color="667085"))
+    html.write(f'<div class="element risk-level-pill" style="right:188px; top:49px; padding:8px 14px; color:#B42318; background:#FEF3F2; border:1px solid #FECDCA; font-size:10pt; font-weight:800;">{assessment_level}</div>\n')
 
     # Do not let unverified prose override the engine's failed-check verdicts.
-    html += f'<div class="element conclusion-shell" style="left:{inch2px(0.65)}px; top:{inch2px(1.45)}px; width:{inch2px(12.0)}px; height:{inch2px(5.35)}px;"></div>\n'
+    html.write(f'<div class="element conclusion-shell" style="left:{inch2px(0.65)}px; top:{inch2px(1.45)}px; width:{inch2px(12.0)}px; height:{inch2px(5.35)}px;"></div>\n')
 
     summary_paragraph = (
         f"本次共完成 {stats.get('measurement_count', 0)} 项几何测量、"
@@ -1617,7 +1663,7 @@ def generate_html(llm_jsonl_path, runtime_jsonl_path, output_html_path, vendor_d
     </section>
 </div>
 '''
-    html += f'<div class="element" style="left:{inch2px(0.94)}px; top:{inch2px(1.72)}px; width:{inch2px(11.45)}px; height:{inch2px(4.56)}px; overflow-y:auto; overflow-x:hidden; padding-right:6px;">{llm_mock_text}</div>\n'
+    html.write(f'<div class="element" style="left:{inch2px(0.94)}px; top:{inch2px(1.72)}px; width:{inch2px(11.45)}px; height:{inch2px(4.56)}px; overflow-y:auto; overflow-x:hidden; padding-right:6px;">{llm_mock_text}</div>\n')
 
     # Fetch traceability info
     input_sha256 = "Unknown"
@@ -1636,13 +1682,13 @@ def generate_html(llm_jsonl_path, runtime_jsonl_path, output_html_path, vendor_d
     notes_text = f"注：共识别 {len(issues)} 个问题，其中 {len(issues_with_evidence)} 个提供截图 ｜ 数值、单位与判定来自 dfm_report.json"
     trace_text = f"溯源快照 ｜ 引擎：{engine_ver} ｜ CAD 哈希：{input_sha256}"
 
-    html += f'<div class="element notes-band" style="left:{inch2px(0.94)}px; top:{inch2px(6.34)}px; width:{inch2px(11.45)}px; height:{inch2px(0.38)}px; display:flex; flex-direction:column; align-items:center; justify-content:center; gap:3px; padding-top:7px;">'
-    html += f'<div style="font-size:9pt; color:#667085; letter-spacing:0.05em;">{notes_text}</div>'
-    html += f'<div style="font-size:8pt; color:#4B5563; font-family:monospace; letter-spacing:0.02em;">{trace_text}</div>'
-    html += '</div>\n'
+    html.write(f'<div class="element notes-band" style="left:{inch2px(0.94)}px; top:{inch2px(6.34)}px; width:{inch2px(11.45)}px; height:{inch2px(0.38)}px; display:flex; flex-direction:column; align-items:center; justify-content:center; gap:3px; padding-top:7px;">')
+    html.write(f'<div style="font-size:9pt; color:#667085; letter-spacing:0.05em;">{notes_text}</div>')
+    html.write(f'<div style="font-size:8pt; color:#4B5563; font-family:monospace; letter-spacing:0.02em;">{trace_text}</div>')
+    html.write('</div>\n')
 
-    html += add_footer(page)
-    html += '</div>\n'
+    html.write(add_footer(page))
+    html.write('</div>\n')
 
 
     # --- NO EVIDENCE MODAL ---
@@ -1658,7 +1704,7 @@ def generate_html(llm_jsonl_path, runtime_jsonl_path, output_html_path, vendor_d
         s_color = issue_type_colors.get(s_type_id, "D92D20")
         s_desc = _metric_summary(iss)
 
-        iss_json = json.dumps(iss, ensure_ascii=False)
+        iss_json = json.dumps(compact_issue(iss), ensure_ascii=False)
         iss_b64 = base64.b64encode(iss_json.encode('utf-8')).decode('utf-8')
 
         skipped_items_html += f'''
@@ -1671,7 +1717,7 @@ def generate_html(llm_jsonl_path, runtime_jsonl_path, output_html_path, vendor_d
         </div>
         '''
 
-    html += f'''
+    html.write(f'''
     <div id="noEvidenceModal" role="dialog" aria-modal="true" aria-labelledby="noEvidenceTitle" onclick="closeNoEvidenceModal()" style="display:none; position:fixed; top:0; left:0; width:100%; height:100%; background:rgba(15,23,42,0.85); z-index:9999; backdrop-filter:blur(8px); align-items:center; justify-content:center;">
         <div onclick="event.stopPropagation()" style="background:#F7F8FA; width:min(800px, 92vw); max-height:80vh; border-radius:12px; box-shadow:0 25px 50px rgba(0,0,0,0.25); display:flex; flex-direction:column; overflow:hidden;">
             <div style="background:#14213D; color:white; padding:20px 25px; display:flex; justify-content:space-between; align-items:center;">
@@ -1704,7 +1750,7 @@ def generate_html(llm_jsonl_path, runtime_jsonl_path, output_html_path, vendor_d
         }}
     }}
     </script>
-    '''
+    ''')
 
     # Check for PDF to embed
     pdf_path = resources.get("drawing_pdf_path")
@@ -1713,7 +1759,7 @@ def generate_html(llm_jsonl_path, runtime_jsonl_path, output_html_path, vendor_d
         with open(pdf_path, "rb") as f:
             pdf_b64 = base64.b64encode(f.read()).decode('utf-8')
 
-    html += f"""
+    html.write(f"""
     <div id="galleryOverlay" role="dialog" aria-modal="true" aria-label="全部证据图" style="display:none; position:fixed; top:0; left:0; width:100%; height:100%; z-index:9999; background:rgba(0,0,0,0.85); backdrop-filter:blur(5px); justify-content:center; align-items:center;" onclick="closeGallery()">
         <img id="galleryImg" alt="当前证据图" style="max-width:90%; max-height:90%; object-fit:contain; box-shadow:0 10px 40px rgba(0,0,0,0.5);" onclick="event.stopPropagation()" />
         <button onclick="prevGalleryImage(event)" aria-label="上一张证据图" style="position:absolute; left:20px; top:50%; transform:translateY(-50%); background:rgba(255,255,255,0.2); color:white; border:none; padding:20px; font-size:24px; cursor:pointer; border-radius:8px;">&#10094;</button>
@@ -1750,7 +1796,9 @@ def generate_html(llm_jsonl_path, runtime_jsonl_path, output_html_path, vendor_d
         let currentGalleryIndex = 0;
 
         function openGallery(issueId) {{
-            currentGalleryImages = galleryData[issueId] || [];
+            currentGalleryImages = (galleryData[issueId] || []).map(item =>
+                typeof item === 'string' ? item : document.getElementById(item.elementId)?.getAttribute('src')
+            ).filter(Boolean);
             if (currentGalleryImages.length === 0) return;
             currentGalleryIndex = 0;
             document.getElementById('galleryOverlay').style.display = 'flex';
@@ -1794,6 +1842,7 @@ def generate_html(llm_jsonl_path, runtime_jsonl_path, output_html_path, vendor_d
         const sceneData = {scene_data_str};
         const topologyData = {topology_data_str};
         const scalarFields = {scalar_fields_json};
+        const scalarResources = {scalar_resources_json};
         const ISSUE_UI_MAP = {json.dumps(issue_ui_data, ensure_ascii=False)};
         const ISSUE_PAGE_ALIASES = {json.dumps(issue_page_aliases)};
 
@@ -1822,6 +1871,17 @@ def generate_html(llm_jsonl_path, runtime_jsonl_path, output_html_path, vendor_d
 
         function fieldValuesByTriangle(field) {{
             const values = {{}};
+            if (field.triangle_values) {{
+                const snapshotId = sceneData.render_mesh_snapshot?.render_mesh_snapshot_id;
+                for (const group of field.triangle_values) {{
+                    if (snapshotId && group.render_mesh_snapshot_id && group.render_mesh_snapshot_id !== snapshotId) continue;
+                    for (const [triangle, value] of group.values) {{
+                        const key = `${{group.primitive_id}}-t${{triangle}}`;
+                        values[key] = values[key] === undefined ? value : Math.min(values[key], value);
+                    }}
+                }}
+                return values;
+            }}
             const sampleValues = new Map((field.samples || []).map(sample => [sample.sample_id, sample.value]));
             for (const cell of field.cells || []) {{
                 const ref = cell.triangle_ref;
@@ -1837,13 +1897,26 @@ def generate_html(llm_jsonl_path, runtime_jsonl_path, output_html_path, vendor_d
             return values;
         }}
 
-        const fieldMaps = Object.fromEntries(scalarFields.map(field => [field.id, fieldValuesByTriangle(field)]));
+        const fieldsById = new Map(scalarFields.map(field => [field.id, field]));
+        const fieldMapCache = new Map();
+        const fieldMaps = new Proxy({{}}, {{get(_target, id) {{
+            const field = fieldsById.get(id);
+            if (!field) return undefined;
+            const key = field.data_ref || field.id;
+            let values = fieldMapCache.get(key);
+            if (values === undefined) values = fieldValuesByTriangle(scalarResources[key] || field);
+            fieldMapCache.delete(key);
+            fieldMapCache.set(key, values);
+            while (fieldMapCache.size > 16) fieldMapCache.delete(fieldMapCache.keys().next().value);
+            return values;
+        }}}});
         const fieldLabels = Object.fromEntries(scalarFields.map(field => [field.id, [field.geometric_id, field.metric_id, field.quantity_id].filter(Boolean).join(' / ')]));
 
         let heatmapMesh = null; // Store reference to the summary mesh for switching
 
         function failedTriangleKeys(mode, selectedIssueId = window.dfmSelectedIssueId) {{
             const keys = new Set();
+            const groupedRanges = new Map();
             for (const issue of Object.values(ISSUE_UI_MAP)) {{
                 if (selectedIssueId && issue.id !== selectedIssueId) continue;
                 if (!selectedIssueId && mode !== 'issues' && issue.mode !== mode) continue;
@@ -1854,7 +1927,13 @@ def generate_html(llm_jsonl_path, runtime_jsonl_path, output_html_path, vendor_d
                         keys.add(`${{ref.primitive_id}}-t${{ref.triangle_id}}`);
                     }}
                 }}
-                if (!(issue.triangle_refs || []).length) {{
+                for (const group of issue.triangle_ranges || []) {{
+                    const snapshotId = sceneData.render_mesh_snapshot?.render_mesh_snapshot_id;
+                    if (snapshotId && group.render_mesh_snapshot_id && group.render_mesh_snapshot_id !== snapshotId) continue;
+                    if (!groupedRanges.has(group.primitive_id)) groupedRanges.set(group.primitive_id, []);
+                    for (const interval of group.ranges) groupedRanges.get(group.primitive_id).push(interval);
+                }}
+                if (!(issue.triangle_refs || []).length && !(issue.triangle_ranges || []).length) {{
                     for (const face of topologyData.faces || []) {{
                         const ref = face.geometry_ref || {{}};
                         const matches = (issue.geometry_refs || []).some(candidate =>
@@ -1870,6 +1949,16 @@ def generate_html(llm_jsonl_path, runtime_jsonl_path, output_html_path, vendor_d
                         }}
                     }}
                 }}
+            }}
+            for (const [primitive, ranges] of groupedRanges) {{
+                ranges.sort((a, b) => a[0] - b[0] || a[1] - b[1]);
+                let low = null, high = null;
+                const flush = () => {{ if (low !== null) for (let index = low; index <= high; index++) keys.add(`${{primitive}}-t${{index}}`); }};
+                for (const [first, last] of ranges) {{
+                    if (low !== null && first <= high + 1) high = Math.max(high, last);
+                    else {{ flush(); low = first; high = last; }}
+                }}
+                flush();
             }}
             return keys;
         }}
@@ -2117,6 +2206,10 @@ def generate_html(llm_jsonl_path, runtime_jsonl_path, output_html_path, vendor_d
 
             let box = new THREE.Box3().setFromObject(globalMeshGroup);
             modelMaxDim = Math.max(box.max.x - box.min.x, box.max.y - box.min.y, box.max.z - box.min.z);
+            const cameraScale = Math.max(modelMaxDim, 1e-6);
+            globalCamera.near = cameraScale * 1e-4;
+            globalCamera.far = cameraScale * 12;
+            globalCamera.updateProjectionMatrix();
             globalCamera.position.set(modelMaxDim*0.88, modelMaxDim*0.68, modelMaxDim*0.94);
 
             globalControls = new THREE.OrbitControls(globalCamera, globalRenderer.domElement);
@@ -2789,10 +2882,10 @@ def generate_html(llm_jsonl_path, runtime_jsonl_path, output_html_path, vendor_d
 </body>
 </html>
 
-"""
+""")
 
     # Inject raw trace map
-    html = html.replace('{raw_trace_json_placeholder}', json.dumps(raw_trace_map, ensure_ascii=False))
+    html = html.getvalue().replace('{raw_trace_json_placeholder}', json.dumps(raw_trace_map, ensure_ascii=False))
     with open(output_html_path, 'w', encoding='utf-8') as f:
         f.write(html)
     print(f"Generated complete 3D embedded report at: {output_html_path}")
