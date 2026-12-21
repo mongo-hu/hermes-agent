@@ -457,6 +457,8 @@ def _call(kind: str, args: dict, **context) -> str:
             working_dir = resolve_task_overrides(context.get("task_id")).get("cwd")
             if working_dir:
                 params["working_dir"] = working_dir
+        if kind == "analysis" and args.get("action") == "discover" and session_id:
+            params["_interactive_discovery"] = True
         if kind == "analysis" and args.get("action") in {"start", "report_context", "render_html"}:
             params["_tool_progress_callback"] = context.get("tool_progress_callback")
             params["_tool_call_id"] = context.get("tool_call_id")

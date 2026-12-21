@@ -73,7 +73,7 @@ class DFMConfig:
     geometry_job_poll_interval_ms: int = 100
     drawing_enabled: bool = True
     geometry_backend: str = GEOMETRY_BACKEND_OCCT_CPP_EXTERNAL
-    report_enabled: bool = False
+    report_enabled: bool = True
     report_ai_enabled: bool = True
     report_ai_budget_seconds: int = 180
 

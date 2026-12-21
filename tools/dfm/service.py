@@ -216,12 +216,15 @@ class DFMService:
         ontology_store: LocalOntologyStore | None = None,
         reconcile_jobs: bool = True,
     ) -> None:
+        from .rule_upgrade import profile_guard
+
+        self.workspace = workspace or DFMWorkspace()
+        self._profile_guard = profile_guard(self.workspace.root)
         self.config = config or load_dfm_config()
         self._workflow_lock = threading.RLock()
         self._review_requests_lock = threading.Lock()
         self._review_project_locks: dict[str, Any] = {}
         self._review_requests: dict[tuple[str, str], tuple[int, Future]] = {}
-        self.workspace = workspace or DFMWorkspace()
         self.geometry_sessions = GeometrySessionPool(
             discover_geometry_executable(self.config.geometry_executable) or "",
             request_timeout_seconds=self.config.geometry_request_timeout_seconds,
@@ -5054,6 +5057,29 @@ class DFMService:
                 response = self._after_workflow_update(project_id, response)
         return response
 
+    def _check_report_rules(self) -> None:
+        """Do not start interactive recognition on a known legacy publication."""
+        from .rule_upgrade import read_report_catalog
+
+        if read_report_catalog(self.ontology_store) is not None:
+            return
+        if not self.ontology_synchronizer:
+            hint = "当前规则包缺少风险分类，请核对档案中的规则源。"
+        elif self.config.ontology_pinned_snapshot_id:
+            version = self.config.ontology_pinned_snapshot_id
+            hint = f"当前固定的规则包 {version} 缺少风险分类，请更新规则包。"
+        else:
+            # The initial background poll may still be installing the publication.
+            try:
+                self.ontology_synchronizer.sync_once()
+            except DFMError as exc:
+                raise DFMError("report_catalog_missing",
+                               "尚未同步到包含风险分类的规则包。请检查规则源连接，再在原工程继续。") from exc
+            if read_report_catalog(self.ontology_store) is not None:
+                return
+            hint = "已同步的规则包仍缺少风险分类，请核对规则源及发布状态。"
+        raise DFMError("report_catalog_missing", hint + " 模型和已确认参数已保留，请处理后在原工程继续。")
+
     def _analysis(self, action: str, **params: Any) -> dict[str, Any]:
         if self.ontology_synchronizer is not None and action not in {
             "status",
@@ -5238,6 +5264,10 @@ class DFMService:
                         in {"candidate", "needs_confirmation", "conflict"}
                     ],
                 }
+            if (params.get("_interactive_discovery") and self.config.report_enabled
+                    and requested_process == "injection" and not manifest.discovery_snapshots
+                    and not manifest.plans and not manifest.runs):
+                self._check_report_rules()
             discovered = self._persist_geometry_candidates(project_id)
             if self._fusion_review_required(discovered):
                 return {
@@ -6094,7 +6124,7 @@ class DFMService:
                 process_plan.report_catalog if process_plan else None,
                 snapshot_id=process_plan.ontology_snapshot_id if process_plan else "",
                 snapshot_sha256=process_plan.ontology_snapshot_sha256 if process_plan else "",
-                enabled=self.config.report_enabled,
+                enabled=self.config.report_enabled and process == "injection",
                 parent_plan=parent_plan,
             )
             if report_metadata is not None:
@@ -6407,6 +6437,12 @@ class DFMService:
         self.jobs.shutdown()
         self.geometry_sessions.close()
         self.ontology_store.close()
+        # Background sync has a bounded join. Keep the guard until any outstanding
+        # download finishes, even if the service object is released first.
+        if self._ontology_background_sync and self._ontology_background_sync._thread.is_alive():
+            self._ontology_background_sync._profile_guard = self._profile_guard
+        else:
+            self._profile_guard.close()
 
 
 _SERVICES: dict[Path, DFMService] = {}

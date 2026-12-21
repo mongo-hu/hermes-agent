@@ -253,7 +253,11 @@ def freeze_report_metadata(
     catalog: dict[str, Any] | None, *, snapshot_id: str, snapshot_sha256: str
 ) -> dict[str, Any]:
     if catalog is None:
-        raise DFMError("report_catalog_missing", "A new report requires a published risk category catalog.")
+        raise DFMError(
+            "report_catalog_missing",
+            "当前规则包缺少新报告所需的风险分类目录。请检查规则源和固定版本，"
+            "同步包含风险分类的已批准规则包后重新创建分析。",
+        )
     validate_report_catalog(catalog, snapshot_id=snapshot_id, snapshot_sha256=snapshot_sha256)
     return {
         "contract_version": REPORT_METADATA_VERSION,

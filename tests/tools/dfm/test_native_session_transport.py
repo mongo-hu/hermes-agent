@@ -271,6 +271,7 @@ def test_native_service_uses_confirmed_direction_without_an_extra_main_review(tm
     service = DFMService(
         config=DFMConfig(
             geometry_backend="occt_cpp_external",
+            report_enabled=False,  # This fixture uses a publication without a risk catalog.
             geometry_executable=os.environ["DFM_GEOMETRY_E2E_EXECUTABLE"],
             geometry_timeout_seconds=120,
             geometry_job_poll_interval_ms=20,
@@ -412,6 +413,7 @@ def test_native_missing_rule_factor_keeps_a_run_waiting_then_resumes_on_user_inp
     service = DFMService(
         config=DFMConfig(
             geometry_backend="occt_cpp_external",
+            report_enabled=False,  # This fixture uses a publication without a risk catalog.
             geometry_executable=os.environ["DFM_GEOMETRY_E2E_EXECUTABLE"],
             geometry_timeout_seconds=120,
             geometry_job_poll_interval_ms=20,

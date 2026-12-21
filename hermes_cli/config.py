@@ -3310,7 +3310,7 @@ DEFAULT_CONFIG = {
             "endpoint": "",
         },
         "report": {
-            "enabled": False,
+            "enabled": True,
             "ai_enabled": True,
             "ai_budget_seconds": 180,
         },

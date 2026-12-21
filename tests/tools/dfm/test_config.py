@@ -73,6 +73,17 @@ def test_dfm_config_reads_legacy_evidence_limit_as_marker_density():
     assert config.max_evidence_markers_per_image == 6
 
 
+@pytest.mark.parametrize("report, expected", [("{}", True), ("{enabled: false}", False)])
+def test_report_default_and_opt_out_from_profile(tmp_path, monkeypatch, report, expected):
+    from hermes_cli import config
+
+    path = tmp_path / "config.yaml"
+    path.write_text(f"dfm:\n  report: {report}\n", encoding="utf-8")
+    monkeypatch.setattr(config, "get_config_path", lambda: path)
+
+    assert load_dfm_config().report_enabled is expected
+
+
 def test_report_policy_does_not_replace_analysis_timeout():
     config = load_dfm_config({"dfm": {
         "runtime": {"timeout_seconds": 321},
@@ -84,7 +95,7 @@ def test_report_policy_does_not_replace_analysis_timeout():
     assert load_dfm_config({}).report_ai_enabled is True
     assert config.report_ai_budget_seconds == 45
     assert config.timeout_seconds == 321
-    assert load_dfm_config({}).report_enabled is False
+    assert load_dfm_config({}).report_enabled is True
 
 
 @pytest.mark.parametrize("report", [

@@ -110,7 +110,7 @@ Viewer 的 issues[].triangle_refs 可缺失：只有面级 geometry_refs 时应�
 
 `runtime/jobs.py` 准备确定性结果与 HTML Runtime；Agent 通过 `report_context` 的 `context_records` 分页取得完整编辑输入和 `required_issue_ids`（每页不超过 6500 字符，按精确 `next_call` 读至 `context_complete`）。编辑投影保留数值、判定、覆盖缺口、问题身份及全部图纸注释；逐面显示证据转换为数量与归属分类，完整 Runtime 仍由 HTML 渲染器读取。游标绑定项目、run 和原始 Runtime 内容，报告变化后必须重新读取。提交内容后，`service._render_html` 校验问题 ID 并将渲染交给 JobManager。
 
-上述问题全文编辑流程是原报告格式。固定为 `dfm-html-runtime/v2` 的 Plan 使用封存 `dfm_report_input` 自动生成事实报告。`config.yaml` 的 `dfm.report.enabled` 默认关闭，只控制新独立分析，不能改变已创建 Plan 的格式。可选解读复用现有 Agent 的 `report_context`/`render_html` 交换，不新增模型客户端或工具；v2 不接受旧版问题全文内容。数据边界见[固定规则与报告输入](dfm-rule-catalog-database-design.md#82-一次分析固定什么)。
+上述问题全文编辑流程适用于原报告格式。新建独立注塑分析默认使用 `dfm-html-runtime/v2`，根据封存的 `dfm_report_input` 自动生成事实报告。无需在 `config.yaml` 中手动开启 `dfm.report.enabled`。若已有 `false`，重载后台后仍使用原格式。需要恢复默认时删除该键或改为布尔值 `true` 后重载。开关不改变已有 Plan 的格式。遇到 `report_catalog_missing` 时，请核对规则源和固定版本，同步含风险分类的已批准规则包后再新建分析。可选解读复用现有 Agent 的 `report_context`/`render_html` 交换，不新增模型客户端或工具。v2 不接受旧版问题全文内容。数据边界见[固定规则与报告输入](dfm-rule-catalog-database-design.md#82-一次分析固定什么)。
 
 新版事实构建从本次启动起使用 `dfm.runtime.timeout_seconds`（默认900秒）。在私有子进程中完成公开内容投影、独立证据图片、实际字体子集、统一页计划和 PDF；渲染期间不持有清单写锁。输入与候选的大小、摘要、Run/Plan 归属不符时明确失败，不能当作普通缺图或 AI 失败降级。内部诊断留在候选目录，不进入交付 HTML。
 

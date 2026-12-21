@@ -201,6 +201,19 @@ export function DfmWorkbench({ analysisView, measurementActions, onContinueAnaly
             {measurementActions && target?.projectId && (
               <DfmMeasurement projectId={target.projectId} {...measurementActions} />
             )}
+            {target?.failure?.code === 'report_catalog_missing' && (
+              <div className="basis-full rounded bg-amber-500/10 px-3 py-2 text-xs leading-5" role="alert">
+                识别已暂停，模型和已确认参数已保留。
+                <details key={target.projectId}>
+                  <summary className="cursor-pointer text-primary">查看升级步骤</summary>
+                  <p>请在当前后台的 Python 环境和档案中运行 <code>hermes dfm upgrade-rules --check</code>，核对档案路径、规则源和开关。</p>
+                  <p>如需升级，先等待其他分析结束并关闭后台，再运行 <code>hermes dfm upgrade-rules</code>。从原入口重启，回到本工程发送“继续分析”。</p>
+                  <p>安装版或开发环境可用后台的 Python 执行 <code>python -m hermes_cli.main dfm upgrade-rules --check</code>。命名档案在 dfm 前加 <code>--profile 档案名</code>。请先核对实际档案路径。</p>
+                  <p>急需旧报告时，可在停服后将 <code>dfm.report.enabled</code> 临时设为 <code>false</code>，重启后台，升级后删除该临时设置。</p>
+                  <button className="text-primary underline" onClick={event => event.currentTarget.closest('details')?.removeAttribute('open')} type="button">暂不更新</button>
+                </details>
+              </div>
+            )}
             {report && !showingReport && (
               <button className="ml-auto text-sm text-primary" onClick={() => setPreviewTarget(report)} type="button">
                 {isFactPreview ? '查看事实版报告' : '查看报告'}
