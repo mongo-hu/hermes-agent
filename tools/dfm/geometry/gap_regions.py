@@ -8,13 +8,29 @@ import re
 from .automatic_results import CORE_KINDS, THIN_STEEL_GEOMETRICS, THIN_STEEL_IDS
 
 
+def _is_thin_steel_measurement(row):
+    identity = row.get("geometric_id")
+    if identity != "G_HOLE_BOTTOM_THK":
+        return identity in THIN_STEEL_IDS
+    # The same ID measures either a round-hole core or local material.
+    # Irregular holes default to material thickness with an empty context.
+    mode = (row.get("context") or {}).get("measurement_mode")
+    if mode is not None:
+        return mode != "material_bottom"
+    quality = row.get("quality") or {}
+    return quality.get("definition") not in (
+        "minimum_sampled_material_side_bottom_thickness",
+        "through_hole_bottom_thickness_is_zero",
+    )
+
+
 def thin_steel_section(row):
     quality = row.get("quality") or {}
     return quality.get("core_section") or quality.get("gap_section") or {}
 
 
 def gap_witness(row):
-    if row.get("geometric_id") not in THIN_STEEL_IDS or row.get("status") != "ok":
+    if not _is_thin_steel_measurement(row) or row.get("status") != "ok":
         return None
     section = thin_steel_section(row)
     points = [section.get("witness_a"), section.get("witness_b")]
@@ -30,7 +46,7 @@ def gap_witness(row):
 
 def gap_region_id(row):
     """Use the Worker's topology/channel identity; legacy records keep a narrow fallback."""
-    if row.get("geometric_id") not in THIN_STEEL_IDS or row.get("status") != "ok":
+    if not _is_thin_steel_measurement(row) or row.get("status") != "ok":
         return None
     core = (row.get("quality") or {}).get("core_region")
     expected_core_kind = next((kind for kind in CORE_KINDS
@@ -92,7 +108,7 @@ def attach_gap_regions(issues, measurements):
     """Attach a display identity without changing IDs, values, outcomes or counts."""
     paired = {}
     for row in measurements.values():
-        if row.get("geometric_id") not in THIN_STEEL_IDS:
+        if not _is_thin_steel_measurement(row):
             continue
         key = (row.get("feature_id"), (row.get("quality") or {}).get("measurement_instance_id"),
                (row.get("provenance") or {}).get("source_snapshot_id"))

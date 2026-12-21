@@ -1,7 +1,7 @@
 ---
 title: "DFM 部署环境定义"
 status: implementation-reference
-updated: 2026-12-18
+updated: 2026-12-21
 type: deployment-guide
 ---
 
@@ -11,9 +11,9 @@ type: deployment-guide
 
 本文件只维护依赖、配置、启动与环境验证。总体流程在[主流程](dfm-main-workflow-explained.md)，常驻 Worker、单轮识别与分组确认的目标接入在[会话设计](dfm-geometric-session-contract.md)，不在此复制全流程图。
 
-当前随仓交付 Worker 3.4.2 / `dfm.geometry/v2` / bundle 2.14.0。客户端要求 `backend=occt`，随包构建指纹以 `7d9ca1139bc0` 开头。部署时整套更新 EXE、DLL 和 Schema。下文的 2.11.0、2.13.0 验收记录仅适用于历史构建。Schema 5 规则的几何门槛、外观分类和独立比较对象见[会话记录](dfm-geometric-session-contract.md)与[规则契约](dfm-rule-catalog-database-design.md)。PythonOCC 仅在选择内部参考后端时需要。
+当前随仓交付 Worker 3.4.2 / `dfm.geometry/v2` / bundle 2.14.0。客户端要求 `backend=occt`，随包构建指纹以 `39e3a8b04284` 开头。部署时整套更新 EXE、DLL 和 Schema。下文的 2.11.0、2.13.0 验收记录仅适用于历史构建。Schema 5 规则的几何门槛、外观分类和独立比较对象见[会话记录](dfm-geometric-session-contract.md)与[规则契约](dfm-rule-catalog-database-design.md)。PythonOCC 仅在选择内部参考后端时需要。
 
-随包构建尚未声明 `review_approvals`。需要按已采纳的默认方案计算时，请安装同时满足上述契约并声明 `review_approvals: true` 的 Worker，再重启 Hermes 后台。
+随包构建提供 62 项几何指标，并声明 `review_approvals: true`。替换运行包后，重启仍在使用旧 Worker 的 Hermes 后台。若构建指纹变化，请重新生成计算计划。没有人工几何修改的项目可以重新识别，自动同步的主脱模方向会重新确认。已保存人工几何修改的项目需要保留原构建及恢复日志，避免丢失选面或方向修改。
 
 2026-12-07 薄钢报告及不等高侧壁修复已同步：开发构建、`out/install/hermes-subprocess` 与 Hermes 随仓目录均为指纹 `ed75bbd1ed538e12fa50fc8a29ebb42595b3549373d00546f2b20970884fcf2b`，版本仍为 3.4.2 / 2.13.0。完整运行包的 59 个文件逐一核对哈希，包含九类特征和六个正式薄钢 G。当前配置的 `dfm-geometry-exe/windows-x64/dfm-geometry.exe` 路径无需改变，重启 Hermes 后台及 Desktop 即可加载修复。旧项目应重新识别、确认并生成计划，不能静默恢复旧构建的审查快照。具体身份和验收见[薄钢核对](dfm-thin-steel-rule-alignment.md)。
 
@@ -215,6 +215,7 @@ dfm:
     executable: "C:/path/to/dfm-geometry.exe"
     request_timeout_seconds: 120
     job_timeout_seconds: 3600
+    measurement_timeout_seconds: null
     batch_max_requests: 64
     session_lease_seconds: 900
     session_idle_timeout_seconds: 1800
@@ -243,7 +244,9 @@ dfm:
 
 ### 大模型计算的预算与进度（2026-12-10）
 
-`request_timeout_seconds` 限制单次 RPC 收发等待，`job_timeout_seconds` 用于模型打开、识别、修订和合并等后台任务。2026-12-16 起，指标计算 `geometrics.compute` 和建场 `fields.prepare` 在 Worker 与 Hermes 两端均不设置固定的停滞/总时间截止，避免大模型因计算时间长被自动中断；不需要把本机配置改成一个很大的数字。任务持续通知进度、续租，用户仍可取消。指标等待中暂时性的状态查询/续租超时会重试；进程崩溃、会话断开及真实计算错误不会被隐藏。
+`request_timeout_seconds` 限制单次 RPC 收发等待，`job_timeout_seconds` 用于模型打开、识别、修订和合并等后台任务。指标计算和建场默认不限时，等待期间持续通知进度、续租，用户仍可取消。状态查询和续租暂时超时会重试，进程崩溃、会话断开及真实计算错误会直接上报。
+
+`dfm.geometry.measurement_timeout_seconds` 可单独设为正整数秒数，缺省或 `null` 时不限时。Hermes 累计同一次分析各批几何测量的用时，等待人工确认、规则判定和报告生成不计入。达到总时限即取消当前作业，本次分析失败并说明最后进度，不交付部分测量结果。`dfm.runtime.timeout_seconds` 不控制测量时限。
 
 旧配置 `geometry.timeout_seconds` 仅在没有明确 `job_timeout_seconds` 时作为其他 Job 的预算读取；新配置使用上面的独立字段。900 秒快照租约会续租，与计算耗时无关。该策略需要同时更新 Hermes Python 代码与 Worker 运行包，并重启 Hermes；本次不新增 Desktop 源码改动。
 

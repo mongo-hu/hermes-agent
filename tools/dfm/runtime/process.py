@@ -469,6 +469,7 @@ class GeometrySession:
         on_progress: Callable[[dict[str, Any]], None] | None = None,
         renew: Callable[[], None] | None = None,
         renew_interval_seconds: float = 30.0,
+        measurement_deadline: float | None = None,
     ) -> dict[str, Any]:
         started = time.monotonic()
         deadline = None if timeout_seconds is None else started + timeout_seconds
@@ -487,8 +488,32 @@ class GeometrySession:
                     "details": {key: details[key] for key in (
                         "feature_id", "geometric_id", "geometric_ids", "feature_count", "completed_work", "elapsed_seconds")
                         if isinstance(details, Mapping) and key in details}}
+        last_status = {}
+
+        def remaining() -> float:
+            left = measurement_deadline - time.monotonic()
+            if left > 0:
+                return left
+            context = diagnostics(last_status)
+            if not cancel_sent and last_status.get("status") not in TERMINAL_JOB_STATES:
+                try:
+                    self.call("jobs.cancel", {"job_id": job_id})
+                except DFMError:
+                    _LOG.warning("Could not confirm cancellation of timed out measurement %s", job_id, exc_info=True)
+            limit = cancellation.measurement_timeout_seconds
+            raise DFMError(
+                "geometry_operation_timeout", "The OCCT measurement exceeded its total budget.",
+                {"job_id": job_id, "timeout_seconds": limit, "measurement_timeout": True,
+                 "elapsed_seconds": round(limit - left, 1), "progress": context},
+            )
+
+        def poll_delay():
+            return poll_interval_seconds if measurement_deadline is None else min(poll_interval_seconds, remaining())
+
         try:
             while True:
+                if measurement_deadline is not None:
+                    remaining()
                 if (
                     cancellation is not None
                     and cancellation.is_cancelled
@@ -510,14 +535,20 @@ class GeometrySession:
                     self._job_events[job_id] = None
                 if status is None:
                     try:
-                        status = self.call("jobs.status", {"job_id": job_id})
+                        options = {} if measurement_deadline is None else {
+                            "timeout_seconds": min(self.request_timeout_seconds, remaining())
+                        }
+                        status = self.call("jobs.status", {"job_id": job_id}, **options)
                     except DFMError as exc:
                         if timeout_seconds is not None or exc.code != "geometry_request_timeout":
                             raise
                         _LOG.warning("DFM metric job=%s status response delayed; continuing to wait", job_id)
-                        time.sleep(poll_interval_seconds)
+                        time.sleep(poll_delay())
                         continue
                 state = status.get("status")
+                last_status = status
+                if measurement_deadline is not None and state != "cancelled":
+                    remaining()
                 progress = (state, status.get("progress"))
                 now = time.monotonic()
                 # Progress is a replaceable state, not a durable business event.
@@ -561,7 +592,7 @@ class GeometrySession:
                          "elapsed_seconds": round(time.monotonic() - started, 1),
                          "progress": last_context},
                     )
-                time.sleep(poll_interval_seconds)
+                time.sleep(poll_delay())
         finally:
             with self._job_event_lock:
                 self._job_events.pop(job_id, None)
@@ -1560,6 +1591,7 @@ class GeometrySessionPool:
         *,
         cancellation: Any | None = None,
         on_progress: Callable[[dict[str, Any]], None] | None = None,
+        measurement_deadline: float | None = None,
     ) -> dict[str, Any]:
         owned = self.acquire(project_id)
         request_snapshot_id = owned.job_snapshot_ids.get(job_id, "")
@@ -1569,12 +1601,16 @@ class GeometrySessionPool:
         def renew() -> None:
             if not request_snapshot_id:
                 return
+            options = {}
+            if measurement_deadline is not None:
+                options["timeout_seconds"] = max(0, min(self.request_timeout_seconds, measurement_deadline - time.monotonic()))
             owned.session.call(
                 "snapshots.renew",
                 {
                     "snapshot_id": request_snapshot_id,
                     "lease_seconds": lease_seconds,
                 },
+                **options,
             )
             owned.snapshot_last_renewed[request_snapshot_id] = time.monotonic()
 
@@ -1593,6 +1629,7 @@ class GeometrySessionPool:
                 on_progress=report,
                 renew=renew,
                 renew_interval_seconds=max(1.0, lease_seconds / 3),
+                **({"measurement_deadline": measurement_deadline} if measurement_deadline is not None else {}),
             )
             owned.last_used = time.monotonic()
             snapshot_id = result.get("snapshot_id")

@@ -2,6 +2,9 @@
 
 import json
 from pathlib import Path
+import sys
+
+import pytest
 
 from tools.dfm.geometry.capability_scope import geometric_feature_kinds
 from tools.dfm.ontology.store import _resolve_operand_capability
@@ -17,6 +20,24 @@ HOLE_BOTTOM = {"fillet_location": "hole_bottom"}
 
 def _declaration():
     return json.loads((WORKER / "share/dfm-geometry/schemas/geometry_capability_v1.json").read_text(encoding="utf-8"))
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="bundled Worker targets Windows")
+def test_bundled_worker_matches_its_report_declaration():
+    from tools.dfm.runtime.process import GeometrySession, geometry_capability_identity
+
+    executable = str(WORKER / "dfm-geometry.exe")
+    session = GeometrySession(executable, request_timeout_seconds=30)
+    try:
+        live = session.capability
+        assert live == _declaration()
+        assert live["review_approvals"] is True
+        kinds, measurements = read_worker_support(executable, [geometry_capability_identity(live)])
+        assert set(live["feature_kinds"]) == kinds
+        assert {row["geometric_id"] for row in live["geometrics"]
+                if row["support_status"] == "supported"} <= measurements
+    finally:
+        session.close()
 
 
 def test_bundled_worker_retains_remote_capabilities():

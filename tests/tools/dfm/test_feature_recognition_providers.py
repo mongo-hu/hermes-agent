@@ -1,4 +1,6 @@
+from dataclasses import replace
 from pathlib import Path
+from unittest.mock import Mock
 
 import pytest
 
@@ -60,6 +62,41 @@ def test_occt_cpp_is_the_explicit_external_production_provider():
         provider.recognize(_input(), process="injection")
 
     assert exc_info.value.code == "discovery_workspace_required"
+
+
+def test_discovery_cache_tracks_the_project_worker_build(tmp_path):
+    pool = Mock()
+    session = pool.acquire.return_value.session
+    session.capability = {
+        "contract_version": "dfm.geometry/v2", "engine_version": "unchanged",
+        "dependency_fingerprint": "a" * 64, "review_approvals": True,
+    }
+    provider = OCCTCppFeatureRecognitionProvider("worker.exe", session_pool=pool)
+    provider.recognize = Mock(return_value=provider.project_snapshot(_input(), {
+        "snapshot_id": "snapshot-1",
+        "features": [{"feature_id": "wall", "kind": "main_wall"}],
+    }))
+    engine = DiscoveryEngine(geometry_provider=provider)
+    manifest = ProjectManifest(project_id="dfm_aaaaaaaaaaaa", name="part",
+                               created_at="now", updated_at="now", inputs=[_input()])
+    first = engine.refresh_candidates(manifest, project_dir=tmp_path)
+    cached = engine.refresh_candidates(first, project_dir=tmp_path)
+    provider.recognize.assert_called_once()
+
+    session.capability = {**session.capability, "dependency_fingerprint": "b" * 64}
+    edited = replace(cached, geometry_edits=[{
+        "input_sha256": _input().sha256, "method": "features.revise", "status": "committed",
+    }])
+    with pytest.raises(DFMError) as blocked:
+        engine.refresh_candidates(edited, project_dir=tmp_path)
+    assert blocked.value.code == "geometry_recovery_review_required"
+    provider.recognize.assert_called_once()
+
+    refreshed = engine.refresh_candidates(cached, project_dir=tmp_path)
+    assert provider.recognize.call_count == 2
+    saved = refreshed.capabilities["geometry_discovery"]["geometry_capability"]
+    assert saved["dependency_fingerprint"] == "b" * 64
+    assert saved["review_approvals"] is True
 
 
 def test_occt_cpp_discovery_rejects_a_short_lived_session_fallback(tmp_path):

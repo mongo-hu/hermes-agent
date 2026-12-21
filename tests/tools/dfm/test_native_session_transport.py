@@ -657,7 +657,11 @@ def test_native_job_capacity_keeps_controls_live_and_releases_terminal_job_model
         discovery = session.wait_job(submitted["job_id"], timeout_seconds=120, poll_interval_seconds=0.01)
         feature = next(row for row in discovery["features"] if row["kind"] == "main_wall")
         review_snapshots = []
-        reviewed = _reviewed_native_wall(session.call, discovery, feature, review_snapshots)
+        # Saturate the queue with 300 requests. Limit draft evidence to one
+        # face per scope so disk throughput does not dominate cancellation.
+        selected = [next(ref for ref in feature["geometry_refs"] if ref["kind"] == "face")]
+        reviewed = _reviewed_native_wall(session.call, discovery, feature, review_snapshots,
+                                         non_appearance_refs=selected)
         scopes, items = [], []
         for index in range(300):
             context = {"forming_scope_id": f"QUEUE_{index}",
@@ -702,7 +706,7 @@ def test_native_job_capacity_keeps_controls_live_and_releases_terminal_job_model
             while status["status"] not in terminal and time.monotonic() < deadline:
                 time.sleep(0.01)
                 status = session.call("jobs.status", {"job_id": identity})
-            assert status["status"] in terminal
+            assert status["status"] in terminal, (identity, status.get("progress"))
             result = status.get("result")
             if isinstance(result, dict) and result.get("snapshot_id") not in {
                 opened["snapshot_id"], discovery["snapshot_id"], *review_snapshots, scoped["snapshot_id"], models[1][1]["snapshot_id"]}:

@@ -50,7 +50,7 @@ from .contracts import (
     RunRecord,
     RunStatus,
 )
-from .discovery import DiscoveryEngine, discovery_context_identity
+from .discovery import DiscoveryEngine, discovery_context_identity, require_regenerable_geometry
 from .review_approvals import forming_proposal_complete, reviewed_forming_scopes, worker_review_approvals
 from .errors import DFMError, ReviewSaveError
 from .feature_recognition.occt_cpp import build_occt_feature_recognition_provider
@@ -2801,15 +2801,7 @@ class DFMService:
         except DFMError as exc:
             if exc.code not in {"geometry_snapshot_stale", "geometry_recovery_dependency_changed", "geometry_recovery_unavailable"}:
                 raise
-            # Regeneration may replace detector output, never silently discard a
-            # committed human revision whose replay log cannot be restored.
-            if any(edit.get("status") == "committed" and not (
-                edit.get("method") == "forming_scopes.revise" and edit.get("params", {}).get("scopes")
-                and all(scope.get("mode") == "main" for scope in edit["params"]["scopes"]))
-                for edit in manifest.geometry_edits):
-                raise DFMError("geometry_recovery_review_required",
-                    "This project contains saved geometry edits. Its recovery log must be restored before editing.",
-                    {"cause": exc.code, "next_action": "restore_recovery_log"}) from exc
+            require_regenerable_geometry(manifest, inputs[0].sha256, exc.code)
             directory = self.workspace.project_dir(project_id) / "artifacts" / "geometry_sessions" / inputs[0].sha256[:16]
             self.geometry_sessions.restart_discovery(project_id, inputs[0].sha256, directory)
             manifest = self._persist_geometry_candidates(project_id, force=True)

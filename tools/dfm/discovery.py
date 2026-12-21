@@ -40,6 +40,40 @@ def discovery_context_identity(manifest: ProjectManifest) -> str:
                           if item.status == "confirmed" and item.name in {"pull_dir", "model_units"}})
 
 
+def _is_main_direction_sync(manifest: ProjectManifest, edit: dict) -> bool:
+    """Only the automatic confirmation of the original MAIN proposal is reproducible."""
+    params = edit.get("params", {})
+    scopes = params.get("scopes", [])
+    if (edit.get("method") != "forming_scopes.revise" or params.get("retire_scope_ids")
+            or len(scopes) != 1):
+        return False
+    scope = scopes[0]
+    if (scope.get("forming_scope_id") != "MAIN" or scope.get("status") != "confirmed"
+            or scope.get("direction_source") != "user_confirmed"):
+        return False
+    # Hermes sends a delta without mode. Older logs contain the full
+    # proposal, so verify every submitted field against the pre-edit snapshot.
+    base = next((row for row in manifest.discovery_snapshots
+                 if row.worker_snapshot_id == params.get("snapshot_id")), None)
+    if base is None:
+        return False
+    original = next((row for row in base.forming_scopes
+                     if row.get("forming_scope_id") == "MAIN" and row.get("mode") == "main"), None)
+    return (original is not None and original.get("status") == "candidate"
+            and original.get("direction_source") == "user_confirmed"
+            and all(key == "status" or (key in original and original[key] == value)
+                    for key, value in scope.items()))
+
+
+def require_regenerable_geometry(manifest: ProjectManifest, input_sha256: str, cause: str) -> None:
+    """Keep a Worker upgrade or missing replay log from replacing edited geometry."""
+    if any(edit.get("status") == "committed" and edit.get("input_sha256", input_sha256) == input_sha256
+           and not _is_main_direction_sync(manifest, edit) for edit in manifest.geometry_edits):
+        raise DFMError("geometry_recovery_review_required",
+                       "This project contains saved geometry edits. Its recovery log must be restored before editing.",
+                       {"cause": cause, "next_action": "restore_recovery_log"})
+
+
 def _normalize_coverage(raw: Any) -> list[dict[str, Any]]:
     """Validate coverage using the same scoped identity as the native snapshot."""
 
@@ -161,6 +195,8 @@ class DiscoveryEngine:
             "contract_version": provider_capability.get("contract_version"),
             "engine_version": provider_capability.get("engine_version"),
             "schema_bundle_version": provider_capability.get("schema_bundle_version"),
+            "dependency_fingerprint": provider_capability.get("dependency_fingerprint"),
+            "review_approvals": provider_capability.get("review_approvals", False),
             "feature_kinds": provider_capability.get("feature_kinds", []),
             "geometrics": provider_capability.get("geometrics", []),
         })
@@ -194,6 +230,8 @@ class DiscoveryEngine:
                     and cached_discovery.get("discovery_context_sha256") == discovery_context_sha256
                 ):
                     continue
+                if cached_discovery and cached_discovery.get("capability_signature") != provider_capability_signature:
+                    require_regenerable_geometry(manifest, input_record.sha256, "geometry_recovery_dependency_changed")
                 resolved_facts = {
                     item.name: ResolvedArgument(
                         value=item.value,
@@ -272,7 +310,8 @@ class DiscoveryEngine:
             # as recognition, without relying on a warm Worker or process cache.
             discovery_state["geometry_capability"] = {
                 key: provider_capability[key]
-                for key in ("contract_version", "engine_version", "schema_bundle_version", "geometrics")
+                for key in ("contract_version", "engine_version", "schema_bundle_version",
+                            "dependency_fingerprint", "review_approvals", "geometrics")
                 if key in provider_capability
             }
         capabilities["geometry_discovery"] = discovery_state

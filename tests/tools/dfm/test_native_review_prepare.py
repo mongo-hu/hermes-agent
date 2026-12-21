@@ -76,7 +76,9 @@ def test_one_forming_plan_is_staged_and_confirmed_without_structural_gates(proje
     with pytest.raises(DFMError) as missing:
         service.analysis("confirm_discovery", project_id=identity, review_group_ids=[groups[0]["review_group_id"]],
             expected_revision=context["revision"], expected_snapshot_id=context["snapshot_id"])
-    assert missing.value.code == "forming_scope_invalid"
+    assert missing.value.code == "forming_scope_incomplete"
+    assert missing.value.details["forming_scope_id"] == "SIDE"
+    assert service.analysis("review_context", project_id=identity)["review_groups"] == context["review_groups"]
     scope = next(row for row in context["forming_scopes"] if row["forming_scope_id"] == "SIDE")
     assert scope["status"] == "candidate" and scope["draw_direction"] == [1, 0, 0]
     service.analysis("stage_forming_direction", project_id=identity,
@@ -148,7 +150,9 @@ def test_unknown_direction_and_unresolved_forming_faces_can_be_saved_as_a_draft(
     with pytest.raises(DFMError) as missing:
         service.analysis("confirm_discovery", project_id=identity, review_group_ids=[group["review_group_id"]],
             expected_revision=final["revision"], expected_snapshot_id=final["snapshot_id"])
-    assert missing.value.code == "direction_invalid"
+    assert missing.value.code == "forming_scope_incomplete"
+    assert missing.value.details["forming_scope_id"] == "SIDE"
+    assert service.analysis("review_context", project_id=identity)["review_groups"] == final["review_groups"]
 
 
 @pytest.mark.parametrize("action", ["stage", "confirm"])
@@ -250,12 +254,21 @@ def test_complete_candidate_confirms_without_a_direction_draft(project, monkeypa
     assert scope["undercut_geometry_refs"] == candidate["undercut_geometry_refs"]
 
 
-def test_missing_replay_does_not_overwrite_manual_edits(project):
+@pytest.mark.parametrize("target", ["feature", "main_faces"])
+def test_missing_replay_does_not_overwrite_manual_edits(project, target):
     service, identity = project
     context = service.analysis("review_context", project_id=identity)
-    feature = context["features"][0]
-    service.analysis("update_feature_geometry", project_id=identity, feature_id=feature["feature_id"],
-        geometry_refs=feature["properties"]["geometry_refs"][:1], expected_revision=context["revision"], expected_snapshot_id=context["snapshot_id"])
+    if target == "main_faces":
+        main = next(row for row in context["forming_scopes"] if row["mode"] == "main")
+        assert len(main["geometry_refs"]) > 1
+        service.analysis("revise_forming_scopes", project_id=identity,
+            forming_scopes=[{"forming_scope_id": "MAIN", "geometry_refs": main["geometry_refs"][:1]}],
+            expected_revision=context["revision"], expected_snapshot_id=context["snapshot_id"])
+    else:
+        feature = next(row for row in context["features"] if len(row["properties"]["geometry_refs"]) > 1)
+        service.analysis("update_feature_geometry", project_id=identity, feature_id=feature["feature_id"],
+            geometry_refs=feature["properties"]["geometry_refs"][:1],
+            expected_revision=context["revision"], expected_snapshot_id=context["snapshot_id"])
     context = service.analysis("review_context", project_id=identity)
     recovery = next(service.workspace.project_dir(identity).glob("artifacts/geometry_sessions/*/session-recovery.json"))
     original = recovery.read_bytes()

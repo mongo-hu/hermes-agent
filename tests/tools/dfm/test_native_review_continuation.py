@@ -167,12 +167,14 @@ def test_failed_confirmation_can_be_retried_with_all_pending_groups(model, monke
                if row["review_group_id"] in groups)
 
 
-def test_post_commit_viewer_failure_does_not_turn_saved_review_into_failed_save(model, monkeypatch):
+def test_post_commit_receipt_failure_does_not_turn_saved_review_into_failed_save(model, monkeypatch):
     service, identity, _, _ = model
-    def fail_viewer(*args, **kwargs):
-        raise OSError("injected derived viewer failure")
-    monkeypatch.setattr("tools.dfm.service.materialize_discovery_viewer_manifest", fail_viewer)
-    with pytest.raises(OSError):
+
+    def fail_receipt(*args, **kwargs):
+        raise OSError("injected confirmation receipt failure")
+
+    monkeypatch.setattr(service, "_confirmation_response", fail_receipt)
+    with pytest.raises(OSError, match="injected confirmation receipt failure"):
         service.analysis("confirm_discovery", project_id=identity)
     current = service._store(identity).load()
     assert all(row.status == "confirmed" for row in current.review_groups if row.kind == "ordinary_structure")

@@ -76,30 +76,34 @@ class OCCTCppFeatureRecognitionProvider:
                 "status": "unhealthy",
                 "error_code": "geometry_session_required",
             }
-        if not project_id and self._capability is None:
+        # A restarted project may use another build with the same engine version.
+        # Only project-free summaries may reuse the last successful handshake.
+        capability = self._capability
+        if project_id:
+            try:
+                capability = dict(self.session_pool.acquire(project_id).session.capability)
+            except DFMError as exc:
+                return {**base, "status": "unhealthy", "error_code": exc.code}
+            self._capability = capability
+        if capability is None:
             return {
                 **base,
                 "status": "unhealthy",
                 "error_code": "geometry_project_required",
             }
-        if self._capability is None:
-            try:
-                self._capability = dict(
-                    self.session_pool.acquire(project_id).session.capability
-                )
-            except DFMError as exc:
-                return {**base, "status": "unhealthy", "error_code": exc.code}
         return {
             **base,
             "status": "available",
-            "contract_version": self._capability["contract_version"],
-            "engine_version": self._capability.get("engine_version"),
-            "schema_bundle_version": self._capability.get("schema_bundle_version"),
-            "methods": dict(self._capability.get("methods") or {}),
-            "feature_kinds": list(self._capability.get("feature_kinds", [])),
-            "annotation_kinds": list(self._capability.get("annotation_kinds", [])),
-            "coverage_statuses": list(self._capability.get("coverage_statuses", [])),
-            "geometrics": list(self._capability.get("geometrics", [])),
+            "contract_version": capability["contract_version"],
+            "dependency_fingerprint": capability.get("dependency_fingerprint"),
+            "review_approvals": capability.get("review_approvals", False),
+            "engine_version": capability.get("engine_version"),
+            "schema_bundle_version": capability.get("schema_bundle_version"),
+            "methods": dict(capability.get("methods") or {}),
+            "feature_kinds": list(capability.get("feature_kinds", [])),
+            "annotation_kinds": list(capability.get("annotation_kinds", [])),
+            "coverage_statuses": list(capability.get("coverage_statuses", [])),
+            "geometrics": list(capability.get("geometrics", [])),
         }
 
     def _artifact(

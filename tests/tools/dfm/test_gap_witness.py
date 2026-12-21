@@ -50,6 +50,25 @@ def fixture(tmp_path):
     return row, artifacts, output
 
 
+def test_material_bottom_does_not_replace_a_core_bottom_with_the_same_id():
+    core = {
+        "feature_id": "hole", "geometric_id": "G_HOLE_BOTTOM_THK", "status": "ok",
+        "value": 1.0, "unit": "mm", "provenance": {"source_snapshot_id": "snapshot"},
+        "quality": {"measurement_instance_id": "core", "core_region": {
+            "region_id": "core_region_" + "a" * 24, "identity_version": "hole-core/1",
+            "feature_kind": "round_hole", "face_indices": [1], "axis_direction": [0, 0, 1],
+        }},
+    }
+    material = {**core, "context": {"measurement_mode": "material_bottom"}, "value": 2.0,
+                "quality": {"measurement_instance_id": "core"}}
+    issue = {"measurement_ids": ["core", "material"]}
+    attach_gap_regions([issue], {"core": core, "material": material})
+    assert issue["gap_measurements"]["bottom"]["value"] == 1.0
+    assert gap_region_id(material) is None
+    with pytest.raises(DFMError, match="Invalid Worker core region"):
+        gap_region_id({**material, "context": {"measurement_mode": "hole_core"}})
+
+
 def test_gap_without_scalar_field_generates_measured_segment_image_and_report_location(tmp_path):
     row, artifacts, output = fixture(tmp_path)
     generated = FieldEvidenceEngine().materialize(tmp_path, "run-1", artifacts)

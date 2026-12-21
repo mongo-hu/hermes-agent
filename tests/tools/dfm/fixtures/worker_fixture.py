@@ -269,6 +269,7 @@ def serve_v2():
                     "dependency_fingerprint": dependency_fingerprint,
                     "backend": "occt",
                     "transport": "stdio-jsonrpc",
+                    "review_approvals": True,
                     "methods": methods,
                     "limits": {"max_concurrent_jobs": 1},
                     "occt_version": "fixture",
@@ -556,6 +557,17 @@ def serve_v2():
             snapshot_id = params["snapshot_id"]
             state = snapshots[snapshot_id]
             ref = geometry_ref(state["input_sha256"], state["topology_snapshot_id"])
+            approvals = params.get("review_approvals", {})
+            allowed = {
+                "forming_scope_ids": {scope["forming_scope_id"] for scope in state["forming_scopes"]},
+                "annotation_ids": {row["annotation_id"] for row in state["annotations"]},
+            }
+            if any(key not in allowed or not set(ids) <= allowed[key] for key, ids in approvals.items()):
+                emit_raw({"jsonrpc": "2.0", "id": request_id, "error": {
+                    "code": -32000, "message": "Invalid review IDs",
+                    "data": {"code": "review_approval_invalid"},
+                }})
+                continue
             values = {
                 "G_WALL_THK_MIN": (1.0, "mm"),
                 "G_WALL_IN_DRAFT": (1.5, "degree"),

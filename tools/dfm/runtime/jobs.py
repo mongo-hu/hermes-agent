@@ -206,7 +206,7 @@ class JobManager:
             store.update(lambda current: replace(current, runs=[*current.runs, run], updated_at=now))
             if status is RunStatus.BLOCKED:
                 return run
-            token = CancellationToken()
+            token = CancellationToken(measurement_timeout_seconds=self.config.geometry_measurement_timeout_seconds)
             self._tokens[run_id] = token
             if on_update is not None:
                 self._listeners[run_id] = on_update
@@ -378,7 +378,9 @@ class JobManager:
             )
             future = self._futures.get(run_id)
             if future is None or future.done():
-                token = self._tokens.setdefault(run_id, CancellationToken())
+                token = self._tokens.setdefault(run_id, CancellationToken(
+                    measurement_timeout_seconds=self.config.geometry_measurement_timeout_seconds,
+                ))
                 try:
                     self._submit_execution(project_id, run_id, self.registry.get(run.analyzer_key), token)
                 except Exception:
@@ -1235,6 +1237,10 @@ class JobManager:
             runs = [replace(run, artifacts=artifacts, completed_fragment_refs=sorted(completed_refs),
                             updated_at=_utc_now(), heartbeat_at=_utc_now())
                     if run.run_id == run_id else run for run in current.runs]
+            if selected_run.analyzer_key == "occt_cpp" and self.config.geometry_measurement_timeout_seconds is not None:
+                # Keep resumable previews local to the run. Publishing partial
+                # findings could overwrite a previous run with the same IDs.
+                return replace(current, runs=runs, updated_at=_utc_now())
             return replace(current, runs=runs, artifacts=list(all_artifacts.values()),
                            findings=[replace(item, status="stale", validity_status="stale", stale_reason="plan_replaced")
                                if isinstance(item, GeometricFindingRecord) and item.finding_id in retired_finding_ids else item
@@ -1427,6 +1433,19 @@ class JobManager:
             sha256=hashlib.sha256(output_path.read_bytes()).hexdigest(),
         )
 
+    def _discard_measurements(self, project_id: str, run_id: str) -> None:
+        # Only this run's private drafts. Never remove shared geometry, the
+        # discovery snapshot, logs or results belonging to other runs.
+        project = self.workspace.project_dir(project_id).resolve()
+        folder = project / "runs" / run_id / "artifacts"
+        if Path(run_id).name != run_id or folder.resolve() != folder or not folder.is_dir():
+            return
+        for path in folder.iterdir():
+            if (path.name in {"geometric_results.json", "evaluations.json", "dfm_viewer.json"}
+                    or re.fullmatch(r"geometric_batch_[0-9a-f]{16}\.incremental\.json", path.name)):
+                if path.resolve() == path and path.is_file():
+                    path.unlink(missing_ok=True)
+
     def _mark_failure(
         self,
         project_id: str,
@@ -1439,6 +1458,10 @@ class JobManager:
         timeout_seconds: int | float | None = None,
         details: dict[str, Any] | None = None,
     ) -> None:
+        expired = (code == "geometry_operation_timeout" and self.config.geometry_measurement_timeout_seconds is not None
+                   and (details or {}).get("measurement_timeout") is True)
+        progress = (details or {}).get("progress")
+        last_step = progress.get("stage") if isinstance(progress, dict) else None
         try:
             updated = self._replace_run(
                 project_id,
@@ -1453,24 +1476,33 @@ class JobManager:
                     updated_at=_utc_now(),
                     heartbeat_at=_utc_now(),
                     stage="cancelled" if status is RunStatus.CANCELLED else "failed",
+                    artifacts=[] if expired else run.artifacts,
+                    completed_fragment_refs=[] if expired else run.completed_fragment_refs,
                     error={"code": code, "message": (
-                        self._timeout_message(project_id, run, code, timeout_seconds)
+                        self._timeout_message(project_id, run, code, timeout_seconds, last_step if expired else None)
                         if status is RunStatus.FAILED and code in {"geometry_operation_timeout", "report_fact_timeout"}
                         else message
                     ), **({"details": details} if details else {})},
                 ),
             )
+            if expired and updated.status is RunStatus.FAILED:
+                try:
+                    self._discard_measurements(project_id, run_id)
+                except OSError:
+                    logger.warning("Could not remove private measurement drafts for %s", run_id, exc_info=True)
             self._notify(listener_key or run_id, updated)
         except DFMError:
             return
 
     def _timeout_message(
         self, project_id: str, run: RunRecord, code: str, limit: int | float | None,
+        last_step: str | None = None,
     ) -> str:
         # The last progress sample identifies the step, not its duration.
         # Never infer an unreported Worker deadline from the current settings.
         if code == "geometry_operation_timeout":
             action = "几何测量等待"
+            stage = last_step if isinstance(last_step, str) and last_step else run.stage
             step = {
                 "geometrics.compute.queued": "等待几何测量",
                 "geometrics.compute": "计算几何量",
@@ -1478,7 +1510,11 @@ class JobManager:
                 "measure_rib_wall_faces": "加强筋壁面测量",
                 "measure_wall_thickness_faces": "壁厚测量",
                 "main_wall_field": "主体壁厚度场计算",
-            }.get(run.stage, "几何测量")
+                "measure_hole_edge_spacing": "孔边距与间距测量",
+                "hole_core.measure": "孔槽测量",
+                "hole_core.width_sections": "孔槽宽度截面测量",
+                "hole_core.local_depth": "孔槽局部深度测量",
+            }.get(stage, stage if last_step and re.fullmatch(r"[a-z][a-z0-9_.]{0,80}", stage or "") else "几何测量")
         else:
             action = "事实报告构建"
             step = {

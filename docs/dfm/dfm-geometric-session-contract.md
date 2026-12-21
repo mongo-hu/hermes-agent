@@ -1,6 +1,6 @@
 # Hermes：Geometric 契约接入与模型会话管理
 
-> 当前随仓 Worker **3.4.2** / `dfm.geometry/v2` / bundle **2.14.0** 使用纯 OCCT 后端。圆孔和槽的孔芯测量仍可用。下文旧构建的一般孔扩展指标、`measurement_mode=material_bottom` 和默认方案计算所需的 `review_approvals` 均未在此构建中声明。环境升级见[部署指南](dfm-deployment-environment.md#34-已有-windows-环境升级)。
+> 当前随仓 Worker **3.4.2** / `dfm.geometry/v2` / bundle **2.14.0** 使用纯 OCCT 后端。本构建提供 62 项几何指标，支持圆孔和槽的孔芯测量、一般孔指标，以及通过 `review_approvals` 传递已采纳的方案和外观标注。共享指标 `G_HOLE_BOTTOM_THK` 在圆孔上默认测量孔芯底厚，在异形孔上默认测量材料底厚。显式指定 `measurement_mode=material_bottom` 时按材料底厚处理，不参与薄钢分组。环境升级见[部署指南](dfm-deployment-environment.md#34-已有-windows-环境升级)。
 
 旧规则使用 `G_HOLLOW_BOSS_HOLE_BOTTOM_FILLET_R` 时，Hermes 优先使用同名能力。若 Worker 仅提供 `G_HOLLOW_BOSS_FILLET_BOTTOM_R`，且明确支持 `fillet_location=hole_bottom`，Hermes 会带上该参数请求孔底内圆角。缺少此选项时报告能力不足，避免误用外根部圆角。
 

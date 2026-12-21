@@ -361,6 +361,10 @@ class OcctAnalyzer:
         progress_range: tuple[int, int] | None = None,
     ) -> tuple[str, dict[str, Any]]:
         started = time.monotonic()
+        limit = cancellation.measurement_timeout_seconds
+        if limit is not None and cancellation.measurement_elapsed_seconds >= limit:
+            raise DFMError("geometry_operation_timeout", "Measurement budget exhausted.",
+                           {"timeout_seconds": limit, "measurement_timeout": True})
         log = logging.getLogger(__name__)
         request_count = sum(len(item["geometric_ids"]) for item in items)
         log.info("DFM metric batch submitted project=%s features=%s requests=%s model_scan=%s finalize_phase=%s",
@@ -402,12 +406,20 @@ class OcctAnalyzer:
                 )
             )
 
-        completed = self.session_pool.wait_job(
-            context.project_id,
-            external_job_id,
-            cancellation=cancellation,
-            on_progress=progress,
-        )
+        try:
+            completed = self.session_pool.wait_job(
+                context.project_id,
+                external_job_id,
+                cancellation=cancellation,
+                on_progress=progress,
+                **({"measurement_deadline": started + limit - cancellation.measurement_elapsed_seconds}
+                   if limit is not None else {}),
+            )
+        finally:
+            # Include failed attempts (e.g. retry without a model scan), but
+            # exclude evaluation, review pauses and report generation.
+            if limit is not None:
+                cancellation.measurement_elapsed_seconds += time.monotonic() - started
         log.info("DFM metric batch completed project=%s job=%s requests=%s elapsed=%.1fs",
                  context.project_id, external_job_id, request_count, time.monotonic() - started)
         return external_job_id, completed
