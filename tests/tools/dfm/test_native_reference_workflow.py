@@ -222,6 +222,7 @@ def test_reference_wall_review_unlocks_only_its_g_and_resumes_the_same_native_ru
     service = DFMService(
         config=DFMConfig(
             geometry_backend="occt_cpp_external",
+            report_enabled=False,  # This fixture uses a publication without a risk catalog.
             geometry_executable=EXECUTABLE,
             geometry_timeout_seconds=120,
             geometry_job_poll_interval_ms=20,

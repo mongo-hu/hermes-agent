@@ -70,6 +70,7 @@ def test_real_desktop_opens_native_preview_discovery_and_early_issue(
     service = DFMService(
         config=DFMConfig(
             geometry_backend="occt_cpp_external",
+            report_enabled=False,  # This fixture uses a publication without a risk catalog.
             geometry_executable=worker,
             geometry_timeout_seconds=120,
         ),

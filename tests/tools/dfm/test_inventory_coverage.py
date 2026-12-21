@@ -15,6 +15,7 @@ from tools.dfm.runtime.geometric_batches import next_geometric_batch
 
 def setup_project(service, monkeypatch, status, *, all_unavailable=False):
     dfm, temp = service
+    dfm.config = replace(dfm.config, report_enabled=False)  # Legacy publication without a risk catalog.
     dfm.ontology_store.install_package(publication())
     declarations = capabilities()
     for gid, row in declarations.items():

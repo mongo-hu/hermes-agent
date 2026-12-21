@@ -735,7 +735,7 @@ ontology_version 进入发布物内容哈希；中心 `dictionary` 以及未指�
 
 报告目录作为独立的可选投影传递：同一已验证 SQLite 连接生成 `CompiledOntologyPlan.report_catalog`，经 `ProcessPlan.report_catalog` 在新分析 Plan 中固定为可选 `report_metadata`。目录保留本次发布全部有效风险类别（包括没有 Check 的类别）、Check 的分类及特征归属、规则说明/条件/判定组/门控/引用和版本化展示顺序；不按当前 Worker 能力过滤，也不进入 Evaluation、RuleBinding 或 Worker 请求。未分类检查仍保留，现有 `coverage_gaps` 直接复用。
 
-`dfm.report.enabled` 默认关闭。启用后新独立 Plan 必须取得合法非空目录且 ID/hash 与 Plan 一致；无分类旧包、坏目录或身份错配均不会生成新格式报告。续计划沿用父 Plan 的完整报告元数据与发布身份，不受当前开关或 latest 改变；旧 Plan 缺字段时读写仍不补字段，禁止自动迁移。Plan/Run 的 `plan_snapshot` 无损保存嵌套未知字段；未知报告版本允许只读保留，但执行、续跑和重新生成入口须先调用 `require_report_support`，兼容保护客户端传空的支持版本集合。报告目录及冻结接口见 `tools/dfm/report_catalog.py`，不另建运行状态机。
+`dfm.report.enabled` 对新建独立注塑 Plan 默认开启，显式设为 `false` 可回退。其他工艺沿用原格式。启用时必须取得合法非空目录且 ID/hash 与 Plan 一致。无分类旧包提示更新，坏目录或身份错配明确拒绝。续计划沿用父 Plan 的完整报告元数据与发布身份，不受当前开关或 latest 改变。旧 Plan 缺字段时读写仍不补字段，禁止自动迁移。Plan/Run 的 `plan_snapshot` 无损保存嵌套未知字段。未知报告版本允许只读保留，但执行、续跑和重新生成入口须先调用 `require_report_support`，兼容保护客户端传空的支持版本集合。报告目录及冻结接口见 `tools/dfm/report_catalog.py`，不另建运行状态机。
 
 新独立 Plan 的 `report_metadata.display_name` 保存报告显示名、断词、静态字体身份和封面预检结果。现有 `dfm_analysis(action="plan", report_display_name=...)` 可传纯文本零件名；省略时为“零件分析”，不从模型文件名取值。Playwright 配套的受控无界面 Chromium（不是桌面 Electron）在写入 Plan 前测量48号最多6行、36号最多8行及下方字段实际高度。缺字由系统字体补字后测量；浏览器不可用、启动失败或8秒总预算到期时，使用48号60字、36号100字的保守长度判断，并将方法、原因及耗时记入 `display_name.preflight`。实测/保守判断仍超界才要求调整显示名，不改原 STEP；受控字体损坏仍须修复，不能伪装为环境降级。浏览器由 Playwright 的已安装缓存或 `PLAYWRIGHT_BROWSERS_PATH` 提供，缺少它不阻断符合保守上限的新分析，正式 PDF 构建仍需受控浏览器。续计划保留原结果；只读加载不启动浏览器。字体来源、许可和固定摘要见 `tools/dfm/reporting/assets/display_name/manifest.json`；交付报告按实际文字、3500一级常用汉字和必要符号重新生成静态字重子集后测量分页。
 

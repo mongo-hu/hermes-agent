@@ -6094,7 +6094,7 @@ class DFMService:
                 process_plan.report_catalog if process_plan else None,
                 snapshot_id=process_plan.ontology_snapshot_id if process_plan else "",
                 snapshot_sha256=process_plan.ontology_snapshot_sha256 if process_plan else "",
-                enabled=self.config.report_enabled,
+                enabled=self.config.report_enabled and process == "injection",
                 parent_plan=parent_plan,
             )
             if report_metadata is not None:

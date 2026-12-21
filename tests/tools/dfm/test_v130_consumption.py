@@ -98,6 +98,7 @@ def test_measured_appearance_without_published_branch_is_indeterminate():
 @pytest.mark.parametrize("mixed_features", [False, True])
 def test_service_exposes_uncovered_feature_without_hiding_valid_instance(service, monkeypatch, mixed_features):
     dfm, temp = service
+    dfm.config = replace(dfm.config, report_enabled=False)  # V1.3.0 predates the risk catalog.
     value = appearance_payload(check_id="C_PAD_ROOT_FILLET")
     value["rules"] = [value["rules"][1]]
     factor = next(item for item in value["concepts"] if item["concept_id"] == "F_APPR_REGION_REQ")

@@ -109,6 +109,7 @@ def test_desktop_confirms_one_phase_edits_forming_plans_and_previews_report(
     service = DFMService(
         config=DFMConfig(
             geometry_backend="occt_cpp_external",
+            report_enabled=False,  # This fixture uses a publication without a risk catalog.
             geometry_executable=worker,
             geometry_timeout_seconds=120,
             geometry_job_poll_interval_ms=20,

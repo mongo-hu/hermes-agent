@@ -1634,6 +1634,7 @@ def test_die_casting_plan_uses_its_own_facts_scope_and_operations(service):
     status = dfm.project("status", project_id=project_id)
 
     assert result["plan"]["process"] == "die_casting"
+    assert "report_metadata" not in result["plan"]
     assert result["plan"]["discovery_snapshot_refs"] == [
         discovery["snapshot"]["snapshot_id"]
     ]
