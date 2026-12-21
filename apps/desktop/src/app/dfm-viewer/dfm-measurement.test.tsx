@@ -1,0 +1,142 @@
+import { act, cleanup, fireEvent, render, screen, within } from '@testing-library/react'
+import { createRef } from 'react'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+
+import type { HermesGateway } from '@/hermes'
+import { setDfmReportProgress } from '@/store/dfm-viewer'
+import { $gateway } from '@/store/gateway'
+import { $activeSessionId, $gatewayState, $selectedStoredSessionId } from '@/store/session'
+
+import { DfmMeasurement } from './dfm-measurement'
+
+const identity = { project_id: 'dfm_1', run_id: 'run_1' }
+const request = vi.fn()
+const stopChat = vi.fn()
+const openSession = vi.fn()
+const stopRef = createRef<() => boolean>()
+
+function show() {
+  render(<DfmMeasurement openSession={openSession} projectId="dfm_1" stopChat={stopChat} stopRef={stopRef} />)
+}
+
+beforeEach(() => {
+  vi.resetAllMocks()
+  $selectedStoredSessionId.set('saved')
+  $activeSessionId.set('live')
+  $gatewayState.set('open')
+  $gateway.set({ request } as unknown as HermesGateway)
+  request.mockResolvedValue({ ...identity, status: 'measuring' })
+})
+
+afterEach(() => {
+  cleanup()
+  setDfmReportProgress('live', null)
+  $gateway.set(null)
+  $gatewayState.set('idle')
+  $selectedStoredSessionId.set(null)
+  $activeSessionId.set(null)
+})
+
+describe('DFM measurement controls', () => {
+  it('confirms the exact run without tool progress and waits for backend release even after a terminal event', async () => {
+    show()
+    fireEvent.click(await screen.findByRole('button', { name: '取消本次分析' }))
+    expect(request).toHaveBeenCalledTimes(1)
+    request.mockResolvedValue({ ...identity, status: 'cancelling' })
+    fireEvent.click(screen.getByRole('button', { name: '确认取消' }))
+    expect(request).toHaveBeenCalledWith('dfm.measurement.cancel', {
+      session_id: 'live', expected_session_key: 'saved', ...identity
+    }, 5000)
+    expect(await screen.findByText(/正在取消/)).toBeTruthy()
+    act(() => setDfmReportProgress('live', { runId: 'run_1', projectId: 'dfm_1', status: 'cancelled', stage: 'cancelled' }))
+    expect(screen.queryByText(/已取消/)).toBeNull()
+    request.mockResolvedValue({ ...identity, status: 'cancelled' })
+    expect(await screen.findByText(/已取消，本次未生成报告/)).toBeTruthy()
+    expect(screen.queryByRole('button', { name: '取消本次分析' })).toBeNull()
+    expect(request.mock.calls.filter(([method]) => method === 'dfm.measurement.cancel')).toHaveLength(1)
+  })
+
+  it('offers a chat-only Stop and a safe return without cancelling the measurement', async () => {
+    show()
+    await screen.findByRole('button', { name: '取消本次分析' })
+    act(() => { expect(stopRef.current?.()).toBe(true) })
+    const dialog = within(screen.getByRole('dialog'))
+    expect(dialog.getByRole('button', { name: '取消本次分析' })).toBeTruthy()
+    fireEvent.click(dialog.getByRole('button', { name: '返回' }))
+    expect(stopChat).not.toHaveBeenCalled()
+    act(() => { stopRef.current?.() })
+    fireEvent.click(screen.getByRole('button', { name: '仅停止对话' }))
+    expect(stopChat).toHaveBeenCalledTimes(1)
+    expect(request).toHaveBeenCalledTimes(1)
+  })
+
+  it('navigates to the owning conversation without cancelling from the blocked one', async () => {
+    request.mockResolvedValue({
+      ...identity, status: 'blocked',
+      blocker: { project_id: 'dfm_2', run_id: 'run_2', name: '复杂结构', session_key: 'other', measuring: true }
+    })
+    show()
+    expect((await screen.findByRole('alert')).textContent).toContain('工程「复杂结构」正在进行几何测量')
+    fireEvent.click(screen.getByRole('button', { name: '查看并取消分析' }))
+    expect(openSession).toHaveBeenCalledWith('other')
+    expect(request).toHaveBeenCalledTimes(1)
+    expect(stopRef.current?.()).toBe(false)
+  })
+
+  it('refreshes a blocked project as its owner enters and leaves measurement', async () => {
+    vi.useFakeTimers()
+    try {
+      const blocker = { project_id: 'dfm_2', run_id: 'run_2', name: '复杂结构', session_key: 'other' }
+      request.mockResolvedValueOnce({ ...identity, status: 'blocked', blocker: { ...blocker, measuring: false } })
+        .mockResolvedValueOnce({ ...identity, status: 'blocked', blocker: { ...blocker, measuring: true } })
+        .mockResolvedValue({ ...identity, status: 'blocked' })
+      await act(async () => { show() })
+      expect(screen.queryByText('查看并取消分析')).toBeNull()
+      await act(async () => { await vi.advanceTimersByTimeAsync(2000) })
+      expect(screen.getByText('查看并取消分析')).toBeTruthy()
+      await act(async () => { await vi.advanceTimersByTimeAsync(2000) })
+      expect(screen.queryByText('查看并取消分析')).toBeNull()
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('does not mistake a failed cancel response for release and lets the user check again', async () => {
+    show()
+    fireEvent.click(await screen.findByRole('button', { name: '取消本次分析' }))
+    request.mockRejectedValueOnce(new Error('timeout')).mockResolvedValue({ ...identity, status: 'unconfirmed' })
+    fireEvent.click(screen.getByRole('button', { name: '确认取消' }))
+    const retry = await screen.findByRole('button', { name: '重新查询' })
+    expect(screen.queryByText(/已取消/)).toBeNull()
+    request.mockResolvedValue({ ...identity, status: 'cancelled' })
+    fireEvent.click(retry)
+    expect(await screen.findByText(/已取消，本次未生成报告/)).toBeTruthy()
+    expect(request.mock.calls.filter(([method]) => method === 'dfm.measurement.cancel')).toHaveLength(1)
+  })
+
+  it('dismisses the stale confirmation when a different run has taken over', async () => {
+    show()
+    fireEvent.click(await screen.findByRole('button', { name: '取消本次分析' }))
+    request.mockResolvedValue({ ...identity, status: 'measuring', run_id: 'run_2' })
+    await act(async () => {
+      setDfmReportProgress('live', { runId: 'run_2', projectId: 'dfm_1', status: 'running', stage: 'geometrics.compute' })
+    })
+    expect(screen.queryByRole('dialog')).toBeNull()
+    expect(request.mock.calls.every(([method]) => method === 'dfm.measurement.status')).toBe(true)
+  })
+
+  it('invalidates the confirmation when changing session or reconnecting', async () => {
+    show()
+    fireEvent.click(await screen.findByRole('button', { name: '取消本次分析' }))
+    act(() => $gatewayState.set('closed'))
+    expect(screen.queryByRole('dialog')).toBeNull()
+    expect(stopRef.current).toBeNull()
+    act(() => $gatewayState.set('open'))
+    fireEvent.click(await screen.findByRole('button', { name: '取消本次分析' }))
+    request.mockResolvedValue({ ...identity, status: 'inactive' })
+    await act(async () => { $activeSessionId.set('different') })
+    expect(screen.queryByRole('dialog')).toBeNull()
+    expect(screen.queryByRole('button', { name: '取消本次分析' })).toBeNull()
+    expect(request.mock.calls.every(([method]) => method === 'dfm.measurement.status')).toBe(true)
+  })
+})
