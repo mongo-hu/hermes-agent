@@ -1167,6 +1167,7 @@ export function DesktopController() {
     </>
   )
 
+  const measurementStop = useRef<(() => boolean) | null>(null)
   const chatView = (
     <ChatView
       gateway={gatewayRef.current}
@@ -1177,7 +1178,7 @@ export function DesktopController() {
       onAttachDroppedItems={composer.attachDroppedItems}
       onAttachImageBlob={composer.attachImageBlob}
       onBranchInNewChat={branchInNewChat}
-      onCancel={cancelRun}
+      onCancel={DFM_PRODUCT_MODE ? () => { if (!measurementStop.current?.()) return cancelRun() } : cancelRun}
       onDeleteSelectedSession={() => {
         if (selectedStoredSessionId) {
           void removeSession(selectedStoredSessionId)
@@ -1203,6 +1204,7 @@ export function DesktopController() {
 
   const primaryChatView =
     DFM_PRODUCT_MODE && (dfmViewerTarget || dfmReportRecord) ? <DfmWorkbench analysisView={chatView} target={dfmViewerTarget}
+      measurementActions={{ stopRef: measurementStop, stopChat: cancelRun, openSession: id => navigate(sessionRoute(id)) }}
       onContinueAnalysis={input => submitText(DFM_CONTINUATION_TEXT, { attachments: [], dfmContinuation: input })} /> : chatView
 
   // Flipped layout mirrors the default: sessions sidebar → right, file

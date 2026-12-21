@@ -8,7 +8,7 @@ is not represented here and cannot leak into ordinary geometry requests.
 from __future__ import annotations
 
 from collections import deque
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass, field, replace
 import ctypes
 import hashlib
@@ -39,6 +39,7 @@ SESSION_CONTRACT = "dfm.geometry/v2"
 _LOG = logging.getLogger(__name__)
 SESSION_SCHEMA_BUNDLE_VERSION = "2.14.0"
 TERMINAL_JOB_STATES = frozenset({"completed", "failed", "cancelled"})
+_MEASUREMENT_STOP_GRACE = 30.0
 _RECOVERABLE_SNAPSHOT_METHODS = frozenset({
     "features.discover",
     "features.revise",
@@ -475,6 +476,7 @@ class GeometrySession:
         deadline = None if timeout_seconds is None else started + timeout_seconds
         next_renewal = time.monotonic() + max(1.0, renew_interval_seconds)
         cancel_sent = False
+        measurement = getattr(cancellation, "measurement_job", None)
         with self._job_event_lock:
             self._job_events[job_id] = None
         last_progress = None
@@ -497,7 +499,9 @@ class GeometrySession:
             context = diagnostics(last_status)
             if not cancel_sent and last_status.get("status") not in TERMINAL_JOB_STATES:
                 try:
-                    self.call("jobs.cancel", {"job_id": job_id})
+                    reply = self.call("jobs.cancel", {"job_id": job_id})
+                    if measurement is not None:
+                        measurement.observe(reply)
                 except DFMError:
                     _LOG.warning("Could not confirm cancellation of timed out measurement %s", job_id, exc_info=True)
             limit = cancellation.measurement_timeout_seconds
@@ -519,8 +523,10 @@ class GeometrySession:
                     and cancellation.is_cancelled
                     and not cancel_sent
                 ):
-                    self.call("jobs.cancel", {"job_id": job_id})
+                    reply = self.call("jobs.cancel", {"job_id": job_id})
                     cancel_sent = True
+                    if measurement is not None and cancellation.measurement_cancelled and measurement.observe(reply):
+                        cancellation.raise_if_cancelled()
                 now = time.monotonic()
                 if renew is not None and now >= next_renewal:
                     try:
@@ -546,6 +552,8 @@ class GeometrySession:
                         time.sleep(poll_delay())
                         continue
                 state = status.get("status")
+                if measurement is not None:
+                    measurement.observe(status)
                 last_status = status
                 if measurement_deadline is not None and state != "cancelled":
                     remaining()
@@ -639,6 +647,75 @@ class ProjectGeometrySession:
     reference_ids: set[str] = field(default_factory=set)
     close_requested: bool = False
     last_used: float = field(default_factory=time.monotonic)
+
+
+class MeasurementJob:
+    """One submitted batch, pinned to the Worker that accepted it."""
+
+    def __init__(self, pool: GeometrySessionPool, project_id: str, owned: ProjectGeometrySession):
+        self.pool = pool
+        self.project_id = project_id
+        self.owned = owned
+        self.session = owned.session
+        self.job_id: str | None = None
+        self._retired = False
+        self.stopped = threading.Event()
+        self.unconfirmed = threading.Event()
+
+    def observe(self, reply: dict[str, Any]) -> bool:
+        if reply.get("status") not in TERMINAL_JOB_STATES or reply.get("job_id", self.job_id) != self.job_id:
+            return False
+        with self.pool._lock:
+            # Once retirement wins, even a late terminal reply must wait for exit.
+            if not self._retired:
+                self.stopped.set()
+            return True
+
+    def watch_stop(self) -> None:
+        # A blocked jobs.status or jobs.cancel must not delay the grace period.
+        if not self.stopped.is_set():
+            threading.Thread(target=self._watch, args=(self.session._process,),
+                             name="dfm-measurement-stop", daemon=True).start()
+
+    def _watch(self, process: subprocess.Popen) -> None:
+        owned = self.owned
+        deadline = time.monotonic() + _MEASUREMENT_STOP_GRACE
+        while (remaining := deadline - time.monotonic()) > 0:
+            if self.stopped.wait(min(0.25, remaining)):
+                return
+            if process.poll() is not None:
+                self.stopped.set()
+                return
+        with self.pool._lock:
+            # The submitting request pins one activity through the entire wait.
+            # A new session may reuse the same job number. Never reacquire it.
+            exclusive = (
+                self.pool._projects.get(self.project_id) is owned
+                and owned.project_id == self.project_id
+                and owned.session is self.session
+                and self.session._process is process
+                and owned.active_requests == 1
+                and owned.active_job_ids == ({self.job_id} if self.job_id else set())
+            )
+            if self.stopped.is_set():
+                return
+            if exclusive:
+                self._retired = True
+                self.pool._projects.pop(owned.project_id)
+        if exclusive:
+            self.session._disconnect("The unresponsive measurement Worker was stopped.")
+            try:
+                if process.poll() is None:
+                    process.terminate()
+                process.wait(timeout=5)
+            except (OSError, subprocess.TimeoutExpired):
+                _LOG.warning("Could not confirm measurement Worker exit for %s", owned.project_id, exc_info=True)
+        if process.poll() is None:
+            self.unconfirmed.set()
+            while process.poll() is None:
+                if self.stopped.wait(0.5):
+                    return
+        self.stopped.set()
 
 
 @dataclass
@@ -1324,7 +1401,24 @@ class GeometrySessionPool:
         with self._activity(project_id) as owned:
             return self._call(owned, method, params)
 
-    def _call(self, owned: ProjectGeometrySession, method: str, params: Mapping[str, Any]) -> dict[str, Any]:
+    @contextmanager
+    def measurement_batch(self, project_id: str, cancellation: CancellationToken):
+        with self._activity(project_id) as owned:
+            job = MeasurementJob(self, project_id, owned)
+
+            def submit(params):
+                cancellation.begin_measurement(job)
+                return self._call(owned, "geometrics.compute", params, measurement=job)
+
+            try:
+                yield submit
+            finally:
+                cancellation.end_batch()
+                if job.job_id:
+                    self._release_job(project_id, owned, job.job_id)
+
+    def _call(self, owned: ProjectGeometrySession, method: str, params: Mapping[str, Any], *,
+              measurement: MeasurementJob | None = None) -> dict[str, Any]:
         project_id = owned.project_id
         owned.last_used = time.monotonic()
         queued_revision = method in owned.session.capability.get("optional_job_methods", [])
@@ -1343,10 +1437,13 @@ class GeometrySessionPool:
         job_id = result.get("job_id")
         request_snapshot_id = str(params.get("snapshot_id") or params.get("base_snapshot_id") or "")
         if isinstance(job_id, str) and job_id and request_snapshot_id:
-            owned.job_snapshot_ids[job_id] = request_snapshot_id
-            owned.active_job_ids.add(job_id)
-            if method in {"geometrics.compute", "fields.prepare"}:
-                owned.metric_job_ids.add(job_id)
+            with self._lock if measurement else nullcontext():
+                if measurement is not None:
+                    measurement.job_id = job_id
+                owned.job_snapshot_ids[job_id] = request_snapshot_id
+                owned.active_job_ids.add(job_id)
+                if method in {"geometrics.compute", "fields.prepare"}:
+                    owned.metric_job_ids.add(job_id)
         if method in _RECOVERABLE_SNAPSHOT_METHODS:
             base_snapshot_id = str(
                 params.get("snapshot_id") or params.get("base_snapshot_id") or ""
@@ -1593,7 +1690,11 @@ class GeometrySessionPool:
         on_progress: Callable[[dict[str, Any]], None] | None = None,
         measurement_deadline: float | None = None,
     ) -> dict[str, Any]:
-        owned = self.acquire(project_id)
+        job = getattr(cancellation, "measurement_job", None)
+        owned = job.owned if job is not None else self.acquire(project_id)
+        session = job.session if job is not None else owned.session
+        if job is not None and (job.project_id != project_id or job.job_id != job_id):
+            raise DFMError("geometry_session_lost", "The measurement job belongs to another session.")
         request_snapshot_id = owned.job_snapshot_ids.get(job_id, "")
         lease_seconds = owned.snapshot_lease_seconds.get(request_snapshot_id, 900)
         owned.active_job_ids.add(job_id)
@@ -1604,7 +1705,7 @@ class GeometrySessionPool:
             options = {}
             if measurement_deadline is not None:
                 options["timeout_seconds"] = max(0, min(self.request_timeout_seconds, measurement_deadline - time.monotonic()))
-            owned.session.call(
+            session.call(
                 "snapshots.renew",
                 {
                     "snapshot_id": request_snapshot_id,
@@ -1621,7 +1722,7 @@ class GeometrySessionPool:
             if on_progress is not None:
                 on_progress(status)
         try:
-            result = owned.session.wait_job(
+            result = session.wait_job(
                 job_id,
                 timeout_seconds=None if job_id in owned.metric_job_ids else self.job_timeout_seconds,
                 poll_interval_seconds=self.poll_interval_seconds,
@@ -1645,13 +1746,16 @@ class GeometrySessionPool:
                 )
             return result
         finally:
-            owned.active_job_ids.discard(job_id)
-            owned.job_snapshot_ids.pop(job_id, None)
-            owned.metric_job_ids.discard(job_id)
-            owned.pending_snapshot_jobs.pop(job_id, None)
-            close_after = owned.close_requested and not owned.active_job_ids and not owned.active_requests
-            if close_after:
-                self._close_project_now(project_id, owned)
+            if job is None:
+                self._release_job(project_id, owned, job_id)
+
+    def _release_job(self, project_id: str, owned: ProjectGeometrySession, job_id: str) -> None:
+        owned.active_job_ids.discard(job_id)
+        owned.job_snapshot_ids.pop(job_id, None)
+        owned.metric_job_ids.discard(job_id)
+        owned.pending_snapshot_jobs.pop(job_id, None)
+        if owned.close_requested and not owned.active_job_ids and not owned.active_requests:
+            self._close_project_now(project_id, owned)
 
     def resolve_snapshot_id(self, project_id: str, snapshot_id: str) -> str:
         """Resolve a persisted logical snapshot to the current Worker handle."""

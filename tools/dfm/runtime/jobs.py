@@ -93,6 +93,7 @@ class JobManager:
             thread_name_prefix="dfm",
         )
         self._futures: dict[str, Future] = {}
+        self._owners: dict[str, tuple[str, str]] = {}
         self._tokens: dict[str, CancellationToken] = {}
         self._listeners: dict[str, Callable[[RunRecord], None]] = {}
         self._report_ai_windows: dict[tuple[str, str], dict] = {}
@@ -232,6 +233,7 @@ class JobManager:
             raise RuntimeError("DFM runtime is shutting down")
         future = self._executor.submit(self._execute, project_id, run_id, analyzer, token)
         self._futures[run_id] = future
+        self._owners[run_id] = (project_id, run_id)
         future.add_done_callback(
             lambda done: self._execution_finished(project_id, run_id, analyzer, token, done)
         )
@@ -253,8 +255,11 @@ class JobManager:
             if self._futures.get(run_id) is not future:
                 return
             self._futures.pop(run_id, None)
+            self._owners.pop(run_id, None)
             run = self.status(project_id, run_id)
-            if token.is_cancelled and run.status is RunStatus.RUNNING and not (self._closed and self._is_fact_report(run)):
+            if token.is_cancelled and run.status is RunStatus.RUNNING and (
+                token.measurement_cancelled or not (self._closed and self._is_fact_report(run))
+            ):
                 self._mark_failure(project_id, run_id, RunStatus.CANCELLED, "run_cancelled", "The DFM run was cancelled.")
                 run = self.status(project_id, run_id)
             try:
@@ -263,7 +268,7 @@ class JobManager:
                 self._tokens.pop(run_id, None)
                 self._listeners.pop(run_id, None)
                 return
-            if not self._closed and run.status is RunStatus.RUNNING and self._has_ready_work(run):
+            if not self._closed and not token.is_cancelled and run.status is RunStatus.RUNNING and self._has_ready_work(run):
                 try:
                     self._submit_execution(project_id, run_id, analyzer, token)
                     return
@@ -276,9 +281,40 @@ class JobManager:
                 self._tokens.pop(run_id, None)
                 self._listeners.pop(run_id, None)
 
-    def _forget_future(self, run_id: str) -> None:
+    def _forget_future(self, key: str, future: Future) -> None:
         with self._lock:
-            self._futures.pop(run_id, None)
+            if self._futures.get(key) is future:
+                self._futures.pop(key, None)
+                self._owners.pop(key, None)
+
+    def active_run_ids(self) -> list[tuple[str, str]]:
+        """Project and run identities consuming this manager's admission slots."""
+        with self._lock:
+            return [self._owners[key] for key, future in self._futures.items() if not future.done()]
+
+    def measurement_status(self, project_id: str, run_id: str) -> str:
+        return self._measurement_status(project_id, run_id, cancel=False)
+
+    def cancel_measurement(self, project_id: str, run_id: str) -> str:
+        """Request cancellation only for the local executor's measuring phase."""
+        return self._measurement_status(project_id, run_id, cancel=True)
+
+    def _measurement_status(self, project_id: str, run_id: str, *, cancel: bool) -> str:
+        with self._lock:
+            if self._owners.get(run_id) == (project_id, run_id):
+                token = self._tokens.get(run_id)
+                if token is not None:
+                    return token.measurement_status(cancel=cancel)
+            if run_id in self._tokens or self._report_job_key(run_id) in self._futures:
+                return "inactive"
+            try:
+                run = self._store(project_id).load_run(run_id, include_plan=False)
+            except DFMError:
+                return "inactive"
+            if (run.status is RunStatus.CANCELLED and run.owner_pid == os.getpid()
+                    and run.runtime_id == self.runtime_id):
+                return "cancelled"
+            return "inactive"
 
     def append_plan(
         self,
@@ -294,7 +330,7 @@ class JobManager:
             run = self.status(project_id, run_id)
             self.require_report_support(run)
             if run.status not in {RunStatus.QUEUED, RunStatus.RUNNING} or (
-                run.stage == "sealing"
+                run.stage == "sealing" or (run_id in self._tokens and self._tokens[run_id].measurement_cancelled)
             ):
                 raise DFMError(
                     "run_sealed",
@@ -443,6 +479,7 @@ class JobManager:
                 return run
             if existing is not None:
                 self._futures.pop(job_key, None)
+                self._owners.pop(job_key, None)
 
             claimed = False
 
@@ -497,8 +534,9 @@ class JobManager:
                 self._listeners.pop(job_key, None)
                 return self.status(project_id, run_id)
             self._futures[job_key] = future
+            self._owners[job_key] = (project_id, run_id)
             future.add_done_callback(
-                lambda _future, key=job_key: self._forget_future(key)
+                lambda done, key=job_key: self._forget_future(key, done)
             )
             return queued
 
@@ -956,6 +994,8 @@ class JobManager:
                         }
                         if latest_ready - completed_fragment_refs:
                             continue
+                        if token.finish_measurement():
+                            return
                         plan = latest_plan
                         manifest = self._store(project_id).load()
                         waiting = latest_plan.active_plan_fragments(statuses={"pending_review", "waiting_input", "needs_attention"})
@@ -1043,8 +1083,11 @@ class JobManager:
                     completed_refs=completed_fragment_refs,
                 )
                 published_plan_id = plan.plan_id
+                token.raise_if_cancelled()
                 self._publish_batch(project_id, run_id, list(checked_by_path.values()), completed_fragment_refs, retired_findings)
 
+            if token.finish_measurement():
+                return
             # Report assembly needs semantic artifacts and observation provenance
             # from full snapshots; only the per-batch execution reads are narrow.
             manifest = self._store(project_id).load()
@@ -1147,6 +1190,10 @@ class JobManager:
                     ])
             self._complete_success(project_id, run_id, checked)
         except DFMError as exc:
+            # User measurement stops are published by _execution_finished only
+            # after the Worker is stopped and this future relinquishes its slot.
+            if token.finish_measurement():
+                return
             if exc.code == "report_version_unsupported":
                 return
             if self._closed and self._is_fact_report(self.status(project_id, run_id)):
@@ -1165,6 +1212,8 @@ class JobManager:
                 details=exc.details,
             )
         except Exception:
+            if token.finish_measurement():
+                return
             if self._closed and self._is_fact_report(self.status(project_id, run_id)):
                 return
             logger.exception(
