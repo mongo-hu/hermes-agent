@@ -16,6 +16,42 @@ from tools.dfm.processes.occt_injection import geometry_binding_index
 from tools.dfm.reporting.report_sources import validate_report_discovery_sources
 
 
+def test_interactive_discovery_waits_for_classified_rules_without_losing_input(service, monkeypatch):
+    from types import SimpleNamespace
+    from tools import dfm_tool
+
+    dfm, temp = service
+    dfm.ontology_store.install_package(_package(classified=False))
+    dfm.config = replace(dfm.config, report_enabled=True, ontology_pinned_snapshot_id="fixed-old")
+    pid = dfm.project("create", name="保留原工程")["project_id"]
+    model = temp / "part.step"
+    model.write_bytes(STEP_PAYLOAD)
+    dfm.project("add_input", project_id=pid, path=str(model))
+    confirm_step_facts(dfm, pid)
+    store = dfm._store(pid)
+    before = store.load()
+    monkeypatch.setattr(dfm_tool, "get_dfm_service", lambda: dfm)
+    monkeypatch.setattr(dfm_tool, "_session_projects", {})
+    sync = SimpleNamespace(ensure_current_not_revoked=lambda: None, sync_once=lambda: pytest.fail("fixed"))
+    dfm.ontology_synchronizer = sync
+
+    def discover():
+        return json.loads(dfm_tool._call("analysis", {"action": "discover", "project_id": pid}, session_id="test"))
+
+    refused = discover()
+    assert refused["error"]["code"] == "report_catalog_missing"
+    assert "fixed-old" in refused["error"]["message"]
+    dfm.config = replace(dfm.config, ontology_pinned_snapshot_id="")
+    sync.sync_once = lambda: None
+    assert "发布状态" in discover()["error"]["message"]
+    paused = store.load()
+    assert paused.inputs == before.inputs and paused.facts == before.facts
+    assert not paused.plans and not paused.runs and not paused.discovery_snapshots
+    sync.sync_once = lambda: dfm.ontology_store.install_package(_package(classified=True))
+    assert discover()["ok"]
+    assert store.load().discovery_snapshots and store.load().inputs == before.inputs
+
+
 @pytest.fixture
 def ready_report_project(service, monkeypatch, request):
     dfm, temp = service

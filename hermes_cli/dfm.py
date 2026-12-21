@@ -84,6 +84,8 @@ def build_parser(subparsers):
     actions = parser.add_subparsers(dest="dfm_action", required=True)
     doctor = actions.add_parser("doctor", help="Check DFM config, workspace, and analyzers")
     doctor.add_argument("--json", action="store_true", help="Emit machine-readable JSON")
+    upgrade = actions.add_parser("upgrade-rules", help="检查或升级当前档案的 DFM 规则包")
+    upgrade.add_argument("--check", action="store_true", help="只读核对版本和新报告运行条件")
     return parser
 
 
@@ -237,6 +239,10 @@ def collect_diagnostics() -> dict:
 
 
 def dfm_command(args) -> int:
+    if getattr(args, "dfm_action", None) == "upgrade-rules":
+        from tools.dfm.rule_upgrade import upgrade_rules
+
+        return upgrade_rules(check=args.check, diagnostics=_html_report_diagnostics)
     if getattr(args, "dfm_action", None) != "doctor":
         return 2
     report = collect_diagnostics()

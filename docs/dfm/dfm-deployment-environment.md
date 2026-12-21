@@ -162,12 +162,33 @@ npm run dev --workspace apps/desktop
 
 1. 在实际运行的 Hermes checkout 保存本地改动，再同步团队 `dfm-hermes-agent` 分支。完整保留 `dfm-geometry-exe/windows-x64` 内的 EXE、DLL、Schema 和许可证；本轮不要求重新编译 Worker，也未新增 Python/npm 依赖。
 2. 核对启动器、IDE、`HERMES_DESKTOP_HERMES_ROOT` 或桌面的远程后端地址是否仍指旧 checkout/服务；同一 `HERMES_HOME` 下核对 `dfm.geometry.executable` 和 `dfm.ontology.endpoint`。显式旧 EXE 路径会优先于新随包程序。
-3. 先核对该 profile 的活动会话和未完成 Run，包括等待人工输入的任务；先完成或由使用者明确处理，不能仅凭没有运行中的 Worker 就切换。正常关闭旧桌面和后台，冷备配置、聊天、工程、报告及旧完整运行包，再更新运行入口。本轮只修改后台与随包 Worker，已有匹配桌面无需因本次补丁重建；若桌面代码也有独立更新，仍按其部署步骤执行。单独关闭桌面不会替换仍在运行的独立后台。
+3. 确认该档案中的分析和编辑已结束，包括等待人工输入的任务。正常关闭旧桌面和后台，冷备配置、规则缓存、聊天、工程、报告和原完整运行包。按原部署方式更新后台和桌面，开发环境需重新构建桌面。单独关闭桌面不会替换独立后台。
 4. 使用后台的同一 Python、同一 profile 执行 `python .\hermes dfm doctor --json`，核对实际 EXE、本页所列配套版本、所需 G 和 `html_report.ready`。仅缺少已有依赖时按第 2 节补齐，不要清空已有环境。
-5. 确认目标为管理员已发布的版本，通过正常 `dfm_project` 工具的 `sync_ontology` 操作同步，再用 `ontology_status` 核对管理员给出的 `snapshot_id`、规则集版本和 `content_sha256`。这两个是工具操作，不是 `hermes dfm` CLI 子命令。配置 endpoint 后，DFMService 在本地无有效归档时同步下载，随后后台立即检查并按 `sync_interval_seconds`（默认 300 秒）轮询；启动不等于已取得最新包，应以状态为准。`pinned_snapshot_id` 非空时继续固定该版本，升级前先确认是否应解除旧固定。空安装库的首次实际安装返回 `changed=true`，同包重复同步返回 `changed=false`；服务可能已在启动时完成下载，因此第一次主动同步返回 `false` 也正常。
+5. 按下方步骤核对规则。`dfm_project` 的 `sync_ontology` 和 `ontology_status` 是后台工具操作。配置规则源后，本地缺少有效归档时会下载，随后默认每 300 秒检查一次。固定档案继续使用固定版本。
 6. 用新项目/新 Run 做一次 STEP 上传、分组确认、分析及 HTML 报告验收。已有 Run 固定原规则快照；跨 Worker 构建恢复旧会话会明确报 `geometry_recovery_dependency_changed`，不能承诺旧任务原地续跑。保留旧 profile/程序用于查阅，勿删除历史数据。
 
-新注塑报告需要风险分类目录。团队规则源为 `http://10.50.84.176:18000`，已发布 `RS_INJECTION_MOLDING_BASE@V1.0.16`，`content_sha256` 为 `9931848e46de69c42fd8a0b0599234f196d0f47b37cd678adaee431bf6011b01`。仓库不预设团队地址或固定版本。兼容程序和 Worker 验证后，在实际档案的 `dfm.ontology` 中核对 `endpoint`。按旧指南固定 V1.0.15 的环境需要将 `pinned_snapshot_id` 更新为上述完整 ID 并重载后台。已配置 176 且跟随 latest 的兼容环境无需改固定版本，待 `ontology_status` 确认安装后再新建分析。显式配置的 `dfm.report.enabled: false` 仍生效。
+新注塑报告需要风险分类。团队规则源为 `http://10.50.84.176:18000`，已验证的 `RS_INJECTION_MOLDING_BASE@V1.0.16` 摘要为 `9931848e46de69c42fd8a0b0599234f196d0f47b37cd678adaee431bf6011b01`。仓库不预设团队地址或固定版本。
+
+**同事使用须知**
+
+- 同一后台、同一档案默认一次只能运行一个分析。几何测量默认不限时，大件可能需要很久。第二个工程被拒时，可点「查看并取消分析」回到占用名额的工程。
+- 测量时在工作台点「取消本次分析」并确认。等到「已取消」后再发起分析，本次没有报告。Stop 中的「仅停止对话」会保留后台测量。
+- 新建注塑分析默认使用新报告。已有分析保留原报告，压铸流程不变。个别类别的 AI 解读可能显示「未生成」。配套 Worker 无法测量的项目仍归入「平台暂不支持」，例如 V1.0.16 的两项倒扣检查。
+
+**规则升级**
+
+1. 在实际后台所在电脑，使用同一安装和档案运行 `hermes dfm upgrade-rules --check`。核对路径、规则源、模式、安装和发布版本及摘要、报告开关和来源、未完成分析、Playwright 与 Chromium。即使 doctor 总体通过，也要看 `html_report.ready`。旧版配置工具可能写过 `dfm.report.enabled: false`，升级会保留它。要用默认值，请在停服后仅删除该显式设置。
+2. 固定旧包缺少报告分类时，保留输入和已确认参数，暂停识别。需要更新时，完成其他分析和编辑，关闭本档案桌面与后台，执行 `hermes dfm upgrade-rules`。只登记输入、尚未创建运行的工程无需删除。检查通过后确认一次，固定值可直接跨版本升级至 176 同工艺、规则系列和作用域的最新正式版。后续版本主动检查即可。备份位于档案的 `backups/dfm-rules-*`。
+3. 跟随最新的档案保持跟随。若仍显示旧包，先检查网络、规则源和同步状态，必要时停服运行同一命令进行同步。无规则源或自定义源时请联系管理员确认，不自动更换来源。
+4. 从原入口重启，再用 `--check` 和后台 `ontology_status` 对照实际安装身份、摘要与报告条件，回原工程发送「继续分析」。暂不更新或升级失败时保留输入，不自动切回旧报告。急用时可停服后将 `dfm.report.enabled` 临时设为 `false`，按原入口重启。升级完成后删除临时设置并重启，保留原有用户配置。
+
+Windows 安装版若没有 `hermes` 命令，用原启动器的 Python。标准安装检查示例如下，执行升级时去掉 `--check`。
+
+```powershell
+& "$env:LOCALAPPDATA\hermes\hermes-agent\venv\Scripts\python.exe" -m hermes_cli.main dfm upgrade-rules --check
+```
+
+自定义安装或开发环境请替换为实际后台的 Python，使用原工作目录和 `HERMES_HOME`。使用命名档案时在 `dfm` 前加 `--profile 档案名`。先核对检查结果的档案路径，路径不符时不要执行升级。
 
 未升级的客户端保留原配套版本。早期仅支持 V14 的客户端会拒收包含新增受审 qualifier 的 V15 包。只需回退新报告时，在空闲状态将 `dfm.report.enabled` 设为 `false`，受控重载后新建分析验证。整套回退使用该机升级前已验证的 Hermes、完整 Worker、固定规则及配置，保护新增聊天、工程与报告，不用旧档案覆盖新数据。
 

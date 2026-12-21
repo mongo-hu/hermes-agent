@@ -58,6 +58,19 @@ function registerReport(sessionId = 'stored-1', runId = 'run-1') {
 }
 
 describe('DFM workbench', () => {
+  it('keeps the model visible and explains how to continue when the rules need an update', () => {
+    const failure = { code: 'report_catalog_missing', message: '当前固定的规则包缺少风险分类，请更新规则包。' }
+    render(<DfmWorkbench analysisView={null} target={{ manifestPath: 'viewer.json', projectId: 'dfm-1', status: 'preview', failure }} />)
+    expect(screen.getByTestId('model-surface')).toBeTruthy()
+    expect(screen.getByRole('alert').textContent).toContain('模型和已确认参数已保留')
+    expect(screen.getByTitle(failure.message)).toBeTruthy()
+    fireEvent.click(screen.getByText('查看升级步骤'))
+    expect(screen.getByText('hermes dfm upgrade-rules --check')).toBeTruthy()
+    fireEvent.click(screen.getByText('暂不更新'))
+    expect(screen.getByText('查看升级步骤').closest('details')?.open).toBe(false)
+    expect(screen.getByTestId('model-surface')).toBeTruthy()
+  })
+
   it.each(['saved', 'cancelled', 'failed'] as const)('saves the open report through its current-document bridge: %s', async outcome => {
     const error = new Error('current document could not be saved')
     const savePreviewFile = outcome === 'failed' ? vi.fn().mockRejectedValue(error) : vi.fn().mockResolvedValue(outcome === 'saved')
