@@ -11,6 +11,7 @@ import { $dfmReportRecord, $previewTarget, setPreviewTarget } from '@/store/prev
 import { PreviewPane } from '../chat/right-rail/preview-pane'
 import { titlebarHeaderBaseClass } from '../shell/titlebar'
 
+import { DfmMeasurement, type DfmMeasurementActions } from './dfm-measurement'
 import { DfmViewerPane } from './dfm-viewer-pane'
 
 const STATUS_COPY: Record<DfmViewerTarget['status'], string> = {
@@ -21,11 +22,12 @@ const STATUS_COPY: Record<DfmViewerTarget['status'], string> = {
 
 interface DfmWorkbenchProps {
   analysisView: ReactNode
+  measurementActions?: DfmMeasurementActions
   onContinueAnalysis?: (options: DfmContinuationInput) => Promise<boolean>
   target: DfmViewerTarget | null
 }
 
-export function DfmWorkbench({ analysisView, onContinueAnalysis, target }: DfmWorkbenchProps) {
+export function DfmWorkbench({ analysisView, measurementActions, onContinueAnalysis, target }: DfmWorkbenchProps) {
   const record = useStore($dfmReportRecord)
   const preview = useStore($previewTarget)
   const reportProgress = useStore($dfmReportProgress)
@@ -196,6 +198,9 @@ export function DfmWorkbench({ analysisView, onContinueAnalysis, target }: DfmWo
                 报告
               </button>
             </div>
+            {measurementActions && target?.projectId && (
+              <DfmMeasurement projectId={target.projectId} {...measurementActions} />
+            )}
             {target?.failure?.code === 'report_catalog_missing' && (
               <div className="basis-full rounded bg-amber-500/10 px-3 py-2 text-xs leading-5" role="alert">
                 识别已暂停，模型和已确认参数已保留。

@@ -8277,6 +8277,37 @@ def _(rid, params: dict) -> dict:
     return _ok(rid, {"session_id": new_sid, "title": title, "parent": old_key})
 
 
+@method("dfm.measurement.status")
+def _(rid, params: dict) -> dict:
+    return _dfm_measurement(rid, params, cancel=False)
+
+
+@method("dfm.measurement.cancel")
+def _(rid, params: dict) -> dict:
+    return _dfm_measurement(rid, params, cancel=True)
+
+
+def _dfm_measurement(rid, params, *, cancel):
+    from tools.dfm.errors import DFMError
+    from tui_gateway.dfm_measurement import measurement
+
+    session, err = _sess_nowait(params, rid)
+    if err:
+        return err
+    transport = current_transport()
+    if _session_source(session) != "desktop" or (transport and session.get("transport") is not transport):
+        return _dfm_continuation_error(rid, "dfm_session_mismatch", "请返回原分析窗口操作。")
+    with _sessions_lock:
+        sessions = _sessions.copy()
+    try:
+        with session["history_lock"]:
+            if _sessions.get(params["session_id"]) is not session:
+                return _err(rid, 4001, "session not found")
+            return _ok(rid, measurement(session, sessions, params, cancel=cancel))
+    except DFMError as exc:
+        return _dfm_continuation_error(rid, exc.code, exc.message)
+
+
 @method("session.interrupt")
 def _(rid, params: dict) -> dict:
     session, err = _sess(params, rid)

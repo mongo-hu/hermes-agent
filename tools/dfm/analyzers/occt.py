@@ -7,6 +7,7 @@ import hashlib
 import json
 import logging
 import os
+from contextlib import nullcontext
 from pathlib import Path
 import shutil
 import time
@@ -369,24 +370,6 @@ class OcctAnalyzer:
         request_count = sum(len(item["geometric_ids"]) for item in items)
         log.info("DFM metric batch submitted project=%s features=%s requests=%s model_scan=%s finalize_phase=%s",
                  context.project_id, len(items), request_count, include_scan, finalize_phase)
-        submitted = self.session_pool.call(
-            context.project_id,
-            "geometrics.compute",
-            {"snapshot_id": live_snapshot_id, "items": items, "model_scan": include_scan,
-             "finalize_phase": finalize_phase,
-             **({"review_approvals": review_approvals} if review_approvals else {})},
-        )
-        external_job_id = str(submitted["job_id"])
-        if context.event_sink is not None:
-            context.event_sink(
-                WorkerEvent(
-                    schema_version=1,
-                    type="progress",
-                    stage="geometrics.compute.queued",
-                    percent=progress_range[0] if progress_range else 0,
-                    external_job_id=external_job_id,
-                )
-            )
 
         def progress(status: dict[str, Any]) -> None:
             if context.event_sink is None:
@@ -406,20 +389,42 @@ class OcctAnalyzer:
                 )
             )
 
-        try:
-            completed = self.session_pool.wait_job(
-                context.project_id,
-                external_job_id,
-                cancellation=cancellation,
-                on_progress=progress,
-                **({"measurement_deadline": started + limit - cancellation.measurement_elapsed_seconds}
-                   if limit is not None else {}),
+        cancellation.raise_if_cancelled()
+        batch = getattr(self.session_pool, "measurement_batch", None)
+        transport = batch(context.project_id, cancellation) if batch else nullcontext(
+            lambda params: self.session_pool.call(context.project_id, "geometrics.compute", params)
+        )
+        with transport as submit:
+            submitted = submit(
+                {"snapshot_id": live_snapshot_id, "items": items, "model_scan": include_scan,
+                 "finalize_phase": finalize_phase,
+                 **({"review_approvals": review_approvals} if review_approvals else {})},
             )
-        finally:
-            # Include failed attempts (e.g. retry without a model scan), but
-            # exclude evaluation, review pauses and report generation.
-            if limit is not None:
-                cancellation.measurement_elapsed_seconds += time.monotonic() - started
+            external_job_id = str(submitted["job_id"])
+            if context.event_sink is not None:
+                context.event_sink(
+                    WorkerEvent(
+                        schema_version=1,
+                        type="progress",
+                        stage="geometrics.compute.queued",
+                        percent=progress_range[0] if progress_range else 0,
+                        external_job_id=external_job_id,
+                    )
+                )
+            try:
+                completed = self.session_pool.wait_job(
+                    context.project_id,
+                    external_job_id,
+                    cancellation=cancellation,
+                    on_progress=progress,
+                    **({"measurement_deadline": started + limit - cancellation.measurement_elapsed_seconds}
+                       if limit is not None else {}),
+                )
+            finally:
+                # Exclude evaluation, review pauses and report generation.
+                if limit is not None:
+                    cancellation.measurement_elapsed_seconds += time.monotonic() - started
+            cancellation.raise_if_cancelled()
         log.info("DFM metric batch completed project=%s job=%s requests=%s elapsed=%.1fs",
                  context.project_id, external_job_id, request_count, time.monotonic() - started)
         return external_job_id, completed
