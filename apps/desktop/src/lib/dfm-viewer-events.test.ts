@@ -472,6 +472,16 @@ describe('DFM report progress and early fact preview events', () => {
     expect(formatDfmReportStage('report_finalizing')).toBe('封装最终报告与 PDF')
   })
 
+  it('keeps local geometry counts separate from overall progress', () => {
+    const progress = dfmReportProgressFromToolEvent({
+      name: 'dfm_analysis', status: 'running', project_id: 'p', run_id: 'r', percent: 51,
+      stage: 'thin_steel.sections', progress_detail: '候选面对 5/10'
+    })
+    expect(progress?.detail).toBe('候选面对 5/10')
+    expect(progress?.percent).toBe(51)
+    expect(formatDfmReportStage(progress?.stage)).toBe('薄钢截面测量')
+  })
+
   it('extracts progress and early fact report target from background progress events', () => {
     const ev = {
       name: 'dfm_analysis',

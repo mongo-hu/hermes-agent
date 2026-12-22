@@ -1,7 +1,7 @@
 import { act, cleanup, fireEvent, render, screen } from '@testing-library/react'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
-import type { DfmViewerTarget } from '@/store/dfm-viewer'
+import { $dfmReportProgressMap, type DfmViewerTarget } from '@/store/dfm-viewer'
 import { notifyError } from '@/store/notifications'
 import { $previewTarget, clearSessionPreviewRegistry, registerDfmReport } from '@/store/preview'
 import { $activeSessionId, $selectedStoredSessionId } from '@/store/session'
@@ -36,6 +36,7 @@ beforeEach(() => {
 afterEach(() => {
   vi.unstubAllGlobals()
   cleanup()
+  $dfmReportProgressMap.set({})
   clearSessionPreviewRegistry()
   $selectedStoredSessionId.set(null)
   $activeSessionId.set(null)
@@ -148,6 +149,20 @@ describe('DFM workbench', () => {
     expect(screen.getByTestId('html-report')).toBeTruthy()
     expect(screen.getByText('Conversation')).toBeTruthy()
   })
+  it('shows measurement progress only for the matching model and run', () => {
+    $dfmReportProgressMap.set({ 'stored-1': {
+      status: 'running', projectId: 'dfm-1', runId: 'run-1', stage: 'thin_steel.sections',
+      percent: 51, detail: '候选面对 5/10'
+    } })
+    const target: DfmViewerTarget = { projectId: 'dfm-1', runId: 'run-1', manifestPath: 'viewer.json', status: 'discovery' }
+    const { rerender } = render(<DfmWorkbench analysisView={null} target={target} />)
+    expect(screen.getByText('候选面对 5/10')).toBeTruthy()
+    expect(screen.getByRole('progressbar').getAttribute('value')).toBe('51')
+    expect(screen.queryByText(/报告生成中/)).toBeNull()
+    rerender(<DfmWorkbench analysisView={null} target={{ ...target, runId: 'run-2' }} />)
+    expect(screen.queryByRole('progressbar')).toBeNull()
+  })
+
   it('renders the analysis process and model review simultaneously', () => {
     render(
       <DfmWorkbench

@@ -73,6 +73,58 @@ def _utc_now() -> str:
     return datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
 
 
+class PartialEvaluations:
+    """One run's last published Check groups. Only frozen inputs may be reused."""
+
+    def __init__(self):
+        self.plan = None
+        self.rows = {}
+        self.groups = {}
+
+    def evaluate(self, engine, measurements, plan):
+        # Legacy rules and ambiguous row identities use the reference evaluator.
+        if (not plan.rule_bindings
+                or not all(isinstance(b, GeometricRuleBinding) for b in plan.rule_bindings)
+                or not all(isinstance(r, GeometricResultRecord) for r in measurements)):
+            return engine.evaluate(measurements, plan)
+        rows = {row.result_id: row for row in measurements}
+        if len(rows) != len(measurements):
+            return engine.evaluate(measurements, plan)
+
+        previous = self.groups if self.plan == plan else {}
+        changed = set()
+        if previous:
+            for identity in self.rows.keys() | rows.keys():
+                before, after = self.rows.get(identity), rows.get(identity)
+                if before != after:
+                    for row in (before, after):
+                        if row is not None:
+                            changed.add((row.geometric_id, row.feature_id))
+                            changed.add((row.geometric_id, None))  # unscoped operand
+
+        # A rule selection, its identity instances and aggregate operands are
+        # indivisible. Re-evaluate the entire group with ALL its inputs.
+        groups = {}
+        for binding in plan.rule_bindings:
+            groups.setdefault(rule_case_key(binding), []).append(binding)
+        current, results, provenance = {}, [], {}
+        with evaluation_scope():
+            for key, bindings in groups.items():
+                if key not in previous or any(
+                    (operand.geometric_id, feature) in changed
+                    for binding in bindings for operand in binding.measurement_operands()
+                    for feature in (operand.feature_refs or [None])
+                ):
+                    current[key] = engine._evaluate(measurements, replace(plan, rule_bindings=bindings))
+                else:
+                    current[key] = previous[key]
+                evaluations, sources = current[key]
+                results.extend(evaluations)
+                provenance.update(sources)
+        self.plan, self.rows, self.groups = plan, rows, current
+        return results, provenance
+
+
 class EvaluationEngine:
     """The sole production owner of Measurement → Evaluation comparison."""
 
@@ -84,6 +136,8 @@ class EvaluationEngine:
         run_id: str,
         plan: PlanRecord,
         artifacts: list[ArtifactRecord],
+        *,
+        partial: PartialEvaluations | None = None,
     ) -> ArtifactRecord:
         measurement_artifact = next(
             (
@@ -125,7 +179,10 @@ class EvaluationEngine:
                 "measurements_invalid",
                 "The measurements artifact cannot be evaluated.",
             ) from exc
-        evaluations, provenance = self.evaluate(measurements, plan)
+        evaluations, provenance = (
+            partial.evaluate(self, measurements, plan) if partial is not None
+            else self.evaluate(measurements, plan)
+        )
         output_dir = project_dir / "runs" / run_id / "artifacts"
         output_dir.mkdir(parents=True, exist_ok=True)
         output_path = output_dir / "evaluations.json"

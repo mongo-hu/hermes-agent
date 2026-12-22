@@ -97,6 +97,49 @@ class GeometricBatch:
         return list(groups.values())
 
 
+class PublicationWindow:
+    """Coalesce fast repeated work for the Viewer, never enlarge a Worker RPC."""
+
+    def __init__(self, transport_limit: int):
+        self.limit = transport_limit
+        self.previous = None
+        self.batch_count = 1
+
+    @staticmethod
+    def _signature(plan, batch):
+        return (plan.plan_id, batch.snapshot_id, frozenset(key[1] for key in batch.owners()))
+
+    def next(self, plan: PlanRecord, completed: Collection[str]) -> GeometricBatch | None:
+        # Group whole native batches only. Packing to N times the RPC budget
+        # can leave a tiny extra RPC when a feature group does not divide it.
+        done = set(completed)
+        first = next_geometric_batch(plan, done, max_requests=self.limit, preserve_feature_groups=True)
+        if not first or self.batch_count == 1 or self._signature(plan, first) != self.previous:
+            return first
+        fragments = list(first.fragments)
+        done.update(first.fragment_refs)
+        seed = first.fragments[0]
+        for _ in range(1, self.batch_count):
+            candidate = next_geometric_batch(plan, done, max_requests=self.limit, preserve_feature_groups=True)
+            if not candidate or self._signature(plan, candidate) != self.previous:
+                break
+            other = candidate.fragments[0]
+            if (other.capability_version != seed.capability_version
+                    or _review_context(plan, other) != _review_context(plan, seed)):
+                break
+            fragments.extend(candidate.fragments)
+            done.update(candidate.fragment_refs)
+        return GeometricBatch(first.snapshot_id, tuple(fragments))
+
+    def record(self, plan: PlanRecord, batch: GeometricBatch, elapsed: float) -> None:
+        self.previous = self._signature(plan, batch)
+        # Target ~45 s of work between partial publications. Start small,
+        # preserve feature cohorts and return to one batch for slow/new work.
+        requests = len(batch.owners())
+        multiplier = int(45 * requests / (max(elapsed, 0.1) * self.limit))
+        self.batch_count = max(1, min(4, multiplier))
+
+
 def next_geometric_batch(
     plan: PlanRecord,
     completed: Collection[str],

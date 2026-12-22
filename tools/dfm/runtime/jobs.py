@@ -44,6 +44,7 @@ from ..errors import DFMError
 from ..geometry.artifact_metadata import SHARED_GEOMETRY_KINDS, inspect_geometry_file
 from ..evidence import FieldEvidenceEngine
 from ..evaluation import EvaluationEngine
+from ..evaluation.engine import PartialEvaluations
 from ..findings import materialize_evaluated_findings
 from ..project.manifest import ManifestStore, ExecutionProjectView
 from ..project.workspace import DFMWorkspace
@@ -55,7 +56,7 @@ from ..reporting.result_assembler import materialize_result_reports
 from ..reporting.report_input import REPORT_INPUT_KIND, materialize_report_input, read_report_input
 from ..viewer import materialize_viewer_manifest
 from .objective_cache import ObjectiveOperationCache
-from .geometric_batches import next_geometric_batch
+from .geometric_batches import PublicationWindow
 from .plan_wait import plan_wait_details
 from .result_documents import read_result_document
 from .run_progress import overlay_progress, record_progress
@@ -920,7 +921,10 @@ class JobManager:
 
     def _replace_run(self, project_id: str, run_id: str, transform) -> RunRecord:
         def update(run: RunRecord) -> RunRecord:
-            selected = transform(overlay_progress(self.workspace.project_dir(project_id), run))
+            current = overlay_progress(self.workspace.project_dir(project_id), run)
+            selected = transform(current)
+            if selected.stage != current.stage or selected.status != current.status:
+                selected = replace(selected, progress_detail=None)
             if selected.status is not run.status:
                 ensure_run_transition(run.status, selected.status)
             return selected
@@ -950,6 +954,9 @@ class JobManager:
             completed_fragment_refs = set(current.completed_fragment_refs)
             checked_by_path = {item.relative_path: item for item in current.artifacts}
             published_plan_id = None
+            partial = PartialEvaluations()
+            window = PublicationWindow(self.config.geometry_batch_max_requests)
+            published_finding_ids = None
             while True:
                 token.raise_if_cancelled()
                 manifest = self._store(project_id).load_execution_context(run_id)
@@ -968,7 +975,8 @@ class JobManager:
                     manifest.inputs,
                     run_id,
                     plan,
-                    lambda event: self._record_event(project_id, run_id, event),
+                    lambda event, pinned=persisted_run.plan_id: self._record_event(
+                        project_id, run_id, event, validated_plan_id=pinned),
                     frozenset(completed_fragment_refs),
                 )
                 input_sha256 = self._plan_input_sha256(manifest, plan)
@@ -1029,9 +1037,9 @@ class JobManager:
                     break
 
                 selected_fragment_refs = pending_fragment_refs
+                batch = None
                 if plan is not None and plan.plan_fragments and analyzer.key == "occt_cpp":
-                    batch = next_geometric_batch(plan, completed_fragment_refs,
-                        max_requests=self.config.geometry_batch_max_requests, preserve_feature_groups=True)
+                    batch = window.next(plan, completed_fragment_refs)
                     if batch is None:
                         raise DFMError("plan_fragment_invalid", "Ready fragments could not form a calculation batch.")
                     selected_fragment_refs = set(batch.fragment_refs)
@@ -1049,8 +1057,11 @@ class JobManager:
                     else None
                 )
                 if artifacts is None:
+                    started = time.monotonic()
                     artifacts = analyzer.run(context, token)
                     token.raise_if_cancelled()
+                    if batch is not None:
+                        window.record(plan, batch, time.monotonic() - started)
                 else:
                     self._advance_stage(
                         project_id, run_id, STAGE_OBJECTIVE_READY, 70
@@ -1078,16 +1089,24 @@ class JobManager:
                 latest_run = self._find_run(latest_manifest, run_id)
                 self.require_report_support(latest_run)
                 plan = PlanRecord.from_dict(latest_run.plan_snapshot or {})
+                if analyzer.key == "occt_cpp":
+                    self._record_event(project_id, run_id, WorkerEvent(
+                        1, "progress", stage="geometrics.batch.publish",
+                        message=f"已完成 {len(completed_fragment_refs)} 个计划片段，正在更新规则结果和三维高亮",
+                    ), validated_plan_id=latest_run.plan_id)
                 retired_findings = self._refresh_partial_outputs(
                     project_id, run_id, plan, checked_by_path, latest_manifest.features,
-                    completed_refs=completed_fragment_refs,
+                    completed_refs=completed_fragment_refs, partial=partial,
+                    previous_ids=published_finding_ids,
                 )
                 published_plan_id = plan.plan_id
                 token.raise_if_cancelled()
-                self._publish_batch(project_id, run_id, list(checked_by_path.values()), completed_fragment_refs, retired_findings)
+                published_finding_ids = self._publish_batch(
+                    project_id, run_id, list(checked_by_path.values()), completed_fragment_refs, retired_findings)
 
             if token.finish_measurement():
                 return
+            del partial
             # Report assembly needs semantic artifacts and observation provenance
             # from full snapshots; only the per-batch execution reads are narrow.
             manifest = self._store(project_id).load()
@@ -1242,7 +1261,8 @@ class JobManager:
             by_path[item.relative_path] = item
         return list(by_path.values())
 
-    def _refresh_partial_outputs(self, project_id, run_id, plan, by_path, features, *, completed_refs=None):
+    def _refresh_partial_outputs(self, project_id, run_id, plan, by_path, features, *,
+                                 completed_refs=None, partial=None, previous_ids=None):
         """Refresh conclusions even when a revised plan contains no runnable G."""
         started = time.monotonic()
         # Progress events may already have published an incremental evaluation
@@ -1254,10 +1274,12 @@ class JobManager:
         if not any(item.kind == "geometric_results" for item in artifacts):
             return set()
         project_dir = self.workspace.project_dir(project_id)
-        prior = {item.finding_id for item in materialize_evaluated_findings(project_dir, artifacts)}
+        prior = previous_ids if previous_ids is not None else {
+            item.finding_id for item in materialize_evaluated_findings(project_dir, artifacts)}
         logger.info("DFM batch project=%s run=%s stage=prior_findings_ready elapsed=%.2fs", project_id, run_id, time.monotonic() - started)
         preferred = sorted(artifacts, key=lambda item: item.relative_path.endswith(".incremental.json"))
-        evaluation = self._validate_artifact(project_dir, self.evaluation_engine.materialize(project_dir, run_id, plan, preferred))
+        evaluation = self._validate_artifact(project_dir, self.evaluation_engine.materialize(
+            project_dir, run_id, plan, preferred, partial=partial))
         by_path[evaluation.relative_path] = evaluation
         logger.info("DFM batch project=%s run=%s stage=rule_evaluation_ready elapsed=%.2fs", project_id, run_id, time.monotonic() - started)
         viewer = materialize_viewer_manifest(project_dir, run_id, plan, list(by_path.values()), features=features,
@@ -1269,7 +1291,7 @@ class JobManager:
                     project_id, run_id, len(completed_refs or ()), time.monotonic() - started)
         return prior
 
-    def _publish_batch(self, project_id, run_id, artifacts, completed_refs, retired_finding_ids=frozenset()) -> None:
+    def _publish_batch(self, project_id, run_id, artifacts, completed_refs, retired_finding_ids=frozenset()) -> set[str]:
         """Commit partial results and findings before waiting or final reporting."""
         started = time.monotonic()
         require_saved_review(self._store(project_id).load_review_save_state())
@@ -1300,6 +1322,7 @@ class JobManager:
         self._notify(run_id, self.status(project_id, run_id))
         logger.info("DFM batch project=%s run=%s stage=batch_published completed_fragments=%s elapsed=%.2fs",
                     project_id, run_id, len(completed_refs), time.monotonic() - started)
+        return finding_ids
 
     @staticmethod
     def _materialize_result_manifest(
@@ -1699,8 +1722,12 @@ class JobManager:
         self._checkpoint_project(project_id)
         self._notify(run_id, self.status(project_id, run_id))
 
-    def _record_event(self, project_id: str, run_id: str, event: WorkerEvent) -> None:
-        self.require_report_support(self.status(project_id, run_id))
+    def _record_event(self, project_id: str, run_id: str, event: WorkerEvent, *, validated_plan_id=None) -> None:
+        # _execute checked the pinned plan before entering this batch. A
+        # replacement or an independent caller must pass the guard again.
+        progress_run = self._store(project_id).load_run(run_id, include_plan=False) if event.type == "progress" else None
+        if not validated_plan_id or progress_run is None or progress_run.plan_id != validated_plan_id:
+            self.require_report_support(self.status(project_id, run_id))
         now = _utc_now()
         project_dir = self.workspace.project_dir(project_id)
         event_path = project_dir / "runs" / run_id / "events.jsonl"
@@ -1708,9 +1735,8 @@ class JobManager:
         with event_path.open("a", encoding="utf-8") as handle:
             handle.write(json.dumps(event.to_dict(), ensure_ascii=False) + "\n")
 
-        if event.type == "progress":
-            run = self._store(project_id).load_run(run_id, include_plan=False)
-            updated = record_progress(project_dir, run, event, now)
+        if progress_run is not None:
+            updated = record_progress(project_dir, progress_run, event, now)
             self._notify(run_id, updated)
             return
 

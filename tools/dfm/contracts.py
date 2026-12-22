@@ -2974,6 +2974,7 @@ class RunRecord:
     worker_stderr_path: str | None = None
     external_job_id: str | None = None
     completed_fragment_refs: list[str] = field(default_factory=list)
+    progress_detail: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -3001,6 +3002,7 @@ class RunRecord:
             "worker_stderr_path": self.worker_stderr_path,
             "external_job_id": self.external_job_id,
             "completed_fragment_refs": list(self.completed_fragment_refs),
+            **({"progress_detail": self.progress_detail} if self.progress_detail else {}),
         }
 
     @classmethod

@@ -34,6 +34,7 @@ def test_dfm_background_progress_maps_to_desktop_tool_events(monkeypatch, server
         run_id="run-1",
         stage="render_evidence",
         percent=64,
+        progress_detail="候选面对 50/100",
         artifact_count=3,
         latest_artifact="runs/run-1/artifacts/DFM-001_front.png",
         latest_artifact_kind="evidence_image",
@@ -52,6 +53,7 @@ def test_dfm_background_progress_maps_to_desktop_tool_events(monkeypatch, server
     assert emitted[0][0] == "tool.progress"
     assert emitted[0][2]["tool_id"] == "tool-1"
     assert emitted[0][2]["percent"] == 64
+    assert emitted[0][2]["progress_detail"] == "候选面对 50/100"
     assert emitted[0][2]["latest_artifact_kind"] == "evidence_image"
     assert emitted[1][0] == "tool.complete"
     assert emitted[1][2]["status"] == "succeeded"

@@ -1,7 +1,7 @@
 from dataclasses import replace
 
 from tools.dfm.contracts import GeometricRequest, PlanFragmentRecord, PlanRecord
-from tools.dfm.runtime.geometric_batches import next_geometric_batch
+from tools.dfm.runtime.geometric_batches import PublicationWindow, next_geometric_batch
 
 
 def test_snapshot_approvals_survive_plan_storage_without_expanding_fragment_dependencies():
@@ -191,6 +191,38 @@ def test_same_g_is_sent_once_but_keeps_every_consumer_fragment():
     assert {
         owner.fragment_id for owners in batch.owners().values() for owner in owners
     } == {"a", "b"}
+
+
+def test_publication_window_adapts_only_for_repeated_work():
+    frozen = plan(*(fragment(f"f{i}", "G_RIB_WIDTH", feature=f"rib-{i}", bindings=()) for i in range(80)))
+    window = PublicationWindow(8)
+    first = window.next(frozen, set())
+    assert len(first.owners()) == 8
+    window.record(frozen, first, 5)
+    assert len(window.next(replace(frozen, plan_id="revised"), first.fragment_refs).owners()) == 8
+    combined = window.next(frozen, first.fragment_refs)
+    assert len(combined.owners()) == 32
+    completed = set(first.fragment_refs)
+    while native := next_geometric_batch(frozen, completed, selected=combined.fragment_refs,
+                                         max_requests=8, preserve_feature_groups=True):
+        assert len(native.owners()) == 8
+        completed.update(native.fragment_refs)
+    assert len(completed) == 40
+    window.record(frozen, combined, 120)
+    assert len(window.next(frozen, completed).owners()) == 8
+    window.record(frozen, first, 5)
+    changed = plan(*(fragment(f"f{i}", "G_WALL_STEP_COUNT", feature=f"wall-{i}", bindings=()) for i in range(80)))
+    assert len(window.next(changed, set()).owners()) == 8
+
+
+def test_publication_window_never_creates_a_short_extra_rpc():
+    frozen = plan(*(fragment(f"f{i}-{j}", f"G_{j}", feature=f"rib-{i}", bindings=())
+                    for i in range(50) for j in range(5)))
+    window = PublicationWindow(8)
+    first = window.next(frozen, set())
+    window.record(frozen, first, 3)
+    grouped = window.next(frozen, first.fragment_refs)
+    assert len(grouped.owners()) == 4 * 5
 
 
 def test_large_publication_cohort_still_uses_small_native_calls_and_finalizes_once():

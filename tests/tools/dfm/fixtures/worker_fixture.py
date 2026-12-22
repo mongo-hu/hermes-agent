@@ -266,6 +266,7 @@ def serve_v2():
                     "contract_version": contract,
                     "schema_bundle_version": "2.14.0",
                     "engine_version": "contract-fixture-1",
+                    "review_approvals": True,
                     "dependency_fingerprint": dependency_fingerprint,
                     "backend": "occt",
                     "transport": "stdio-jsonrpc",
@@ -556,6 +557,13 @@ def serve_v2():
         elif method == "geometrics.compute":
             snapshot_id = params["snapshot_id"]
             state = snapshots[snapshot_id]
+            approvals = params.get("review_approvals", {})
+            # The fixture accepts proposals from this snapshot for this call
+            # only, without rewriting the persistent discovery state.
+            for key, collection in (("forming_scope_id", "forming_scopes"), ("annotation_id", "annotations")):
+                proposed = {row[key] for row in state[collection] if row.get("status") != "stale"}
+                accepted = approvals.get(key + "s", [])
+                assert len(accepted) == len(set(accepted)) and set(accepted) <= proposed
             ref = geometry_ref(state["input_sha256"], state["topology_snapshot_id"])
             approvals = params.get("review_approvals", {})
             allowed = {

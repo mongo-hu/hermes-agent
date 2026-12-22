@@ -4499,6 +4499,9 @@ class DFMService:
                 f"DFM {updated.status.value}: {updated.stage or 'working'} "
                 f"({updated.progress_percent}%, {len(updated.artifacts)} artifacts{latest_text})"
             )
+            detail = updated.progress_detail if updated.status is RunStatus.RUNNING else None
+            if detail:
+                preview += f" · {detail}"
             timeout = {}
             if updated.status is RunStatus.FAILED and updated.error:
                 code = updated.error.get("code")
@@ -4519,6 +4522,7 @@ class DFMService:
                     status=updated.status.value,
                     stage=updated.stage,
                     percent=updated.progress_percent,
+                    progress_detail=detail,
                     artifact_count=len(updated.artifacts),
                     latest_artifact=(latest.relative_path if latest else None),
                     latest_artifact_kind=(latest.kind if latest else None),

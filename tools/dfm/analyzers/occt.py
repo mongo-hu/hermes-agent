@@ -9,6 +9,7 @@ import logging
 import os
 from contextlib import nullcontext
 from pathlib import Path
+import re
 import shutil
 import time
 from typing import Any, Callable, Mapping
@@ -71,6 +72,40 @@ _LEGACY_ROUTING_FIELDS = {
     "face_indices",
     "task_id",
 }
+_LEGACY_JSON_KEY = re.compile(
+    rb'"(?:' + b"|".join(re.escape(key.encode("ascii")) for key in sorted(_LEGACY_ROUTING_FIELDS)) + rb')"\s*:'
+)
+
+
+def _metric_detail(raw: Mapping, requests: int, elapsed: float) -> str:
+    """Worker percentages restart per operation. Label only concrete local work."""
+    details = raw.get("details")
+    details = details if isinstance(details, Mapping) else {}
+    parts = [f"本批 {requests} 项"]
+    phase = details.get("phase")
+    if isinstance(phase, str) and phase:
+        parts.append({
+            "boundary_exclusion": "边界排除", "local_transition_measurement": "壁厚过渡测量",
+            "sphere_field": "壁厚采样", "support": "支撑面分析", "segmentation": "区域分割",
+            "mesh": "网格准备", "nominal_regions": "标称壁厚分区",
+        }.get(phase, phase[:64]))
+    for key in ("feature_id", "geometric_id"):
+        value = details.get(key)
+        if isinstance(value, str) and value:
+            parts.append(value[:80])
+    for done, total, label in (
+        ("pair_index", "candidate_pairs", "候选面对"),
+        ("completed_candidates", "candidate_count", "候选区域"),
+        ("boundary_processed_cells", "sampled_cells", "边界单元"),
+    ):
+        n, count = details.get(done), details.get(total)
+        if type(n) is int and type(count) is int and 0 <= n <= count and count > 0:
+            if done == "boundary_processed_cells" and phase != "boundary_exclusion":
+                continue
+            parts.append(f"{label} {n}/{count}（{100*n//count}%）")
+            break
+    parts.append(f"本批用时 {int(elapsed)//60}分{int(elapsed)%60:02d}秒")
+    return " · ".join(parts)
 
 
 def _utc_now() -> str:
@@ -141,7 +176,7 @@ def _write_result_json(path: Path, payload: dict) -> None:
 
 def _reject_legacy_routing(value: Any) -> None:
     if isinstance(value, Mapping):
-        forbidden = set(value).intersection(_LEGACY_ROUTING_FIELDS)
+        forbidden = _LEGACY_ROUTING_FIELDS.intersection(value)
         if forbidden:
             raise DFMError(
                 "geometry_protocol_invalid",
@@ -163,6 +198,22 @@ def _validate_scalar_field(
     input_sha256: str,
     submitted_keys: set[tuple[str, str, str]],
 ) -> None:
+    if isinstance(payload, bytes):
+        # Scan the exact UTF-8 document we decode. Escaped names can hide a
+        # forbidden key, so those documents still take the structural path.
+        encoded = payload
+        try:
+            payload = json.loads(encoded.decode("utf-8-sig"))
+        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+            raise DFMError(
+                "geometry_artifact_invalid",
+                "A Worker scalar field is not valid UTF-8 JSON.",
+                {"artifact_id": artifact_id},
+            ) from exc
+        if b"\\u" in encoded or _LEGACY_JSON_KEY.search(encoded):
+            _reject_legacy_routing(payload)
+    else:
+        _reject_legacy_routing(payload)
     if not isinstance(payload, Mapping):
         raise DFMError(
             "geometry_artifact_invalid",
@@ -171,7 +222,6 @@ def _validate_scalar_field(
         )
     missing = _V2_SCALAR_REQUIRED - set(payload)
     unknown = set(payload) - _V2_SCALAR_ALLOWED
-    _reject_legacy_routing(payload)
     context = payload.get("context")
     geometric_ids = payload.get("geometric_ids")
     if (
@@ -377,6 +427,7 @@ class OcctAnalyzer:
             raw = status.get("progress")
             if not isinstance(raw, Mapping):
                 return
+            elapsed = time.monotonic() - started
             context.event_sink(
                 WorkerEvent(
                     schema_version=1,
@@ -384,7 +435,8 @@ class OcctAnalyzer:
                     stage="geometrics.batch.completed" if raw.get("stage") == "completed" else str(raw.get("stage") or "geometrics.compute"),
                     percent=(progress_range[1] if raw.get("stage") == "completed" else progress_range[0])
                             if progress_range else int(raw.get("percent") or 0),
-                    elapsed_seconds=time.monotonic() - started,
+                    elapsed_seconds=elapsed,
+                    message=_metric_detail(raw, request_count, elapsed),
                     external_job_id=external_job_id,
                 )
             )
@@ -697,7 +749,17 @@ class OcctAnalyzer:
                 automatic_results[live_snapshot_id] = automatic
                 if stage_status is not None:
                     postprocessing[live_snapshot_id] = stage_status
-            for raw in raw_artifacts:
+            validation_started = next_update = time.monotonic()
+            for index, raw in enumerate(raw_artifacts):
+                if context.event_sink is not None and time.monotonic() >= next_update:
+                    cancellation.raise_if_cancelled()
+                    elapsed = time.monotonic() - validation_started
+                    context.event_sink(WorkerEvent(
+                        1, "progress", stage="geometrics.evidence_validation", percent=progress_range[1],
+                        external_job_id=external_job_id, elapsed_seconds=elapsed,
+                        message=f"已校验 {index}/{len(raw_artifacts)} 份几何证据 · 用时 {int(elapsed)} 秒",
+                    ))
+                    next_update = time.monotonic() + 5
                 if (
                     not isinstance(raw, Mapping)
                     or raw.get("kind") != "scalar_field"
@@ -727,16 +789,8 @@ class OcctAnalyzer:
                         "A Worker scalar field content hash does not match its descriptor.",
                         {"artifact_id": artifact_id},
                     )
-                try:
-                    scalar_payload = json.loads(artifact_bytes)
-                except (UnicodeDecodeError, json.JSONDecodeError) as exc:
-                    raise DFMError(
-                        "geometry_artifact_invalid",
-                        "A Worker scalar field is not valid UTF-8 JSON.",
-                        {"artifact_id": artifact_id},
-                    ) from exc
                 _validate_scalar_field(
-                    scalar_payload,
+                    artifact_bytes,
                     artifact_id=artifact_id,
                     snapshot_id=live_snapshot_id,
                     input_sha256=input_record.sha256,

@@ -3825,6 +3825,7 @@ def _on_tool_progress(
             "artifact_count",
             "latest_artifact",
             "latest_artifact_kind",
+            "progress_detail",
             "run_id",
             "project_id",
             "viewer_manifest",

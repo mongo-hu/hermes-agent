@@ -22,9 +22,6 @@ def materialize_evaluated_findings(
     evaluations_artifact = by_kind.get("evaluations")
     if measurements_artifact is None or evaluations_artifact is None:
         return []
-    measurements_payload = _read_object(
-        project_dir, measurements_artifact, "measurements_invalid"
-    )
     evaluations_payload = _read_object(
         project_dir, evaluations_artifact, "evaluations_invalid"
     )
@@ -34,7 +31,7 @@ def materialize_evaluated_findings(
             if item.relative_path == selected_path and item.kind in {"geometric_results", "measurements"}), None)
         if measurements_artifact is None:
             raise DFMError("measurements_invalid", "The evaluations reference an unavailable measurement artifact.")
-        measurements_payload = _read_object(project_dir, measurements_artifact, "measurements_invalid")
+    measurements_payload = _read_object(project_dir, measurements_artifact, "measurements_invalid")
     evidence_payload = (
         _read_object(project_dir, by_kind["evidence_records"], "evidence_invalid")
         if "evidence_records" in by_kind

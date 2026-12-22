@@ -85,7 +85,6 @@ def materialize_viewer_manifest(
         return None
 
     geometric_run = objective_artifact.kind == "geometric_results"
-    measurements_payload = _read(project_dir, objective_artifact)
     features_payload = (
         _read(project_dir, by_kind["features"])
         if "features" in by_kind
@@ -110,7 +109,7 @@ def materialize_viewer_manifest(
             raise DFMError("viewer_input_invalid", "The evaluations reference an unavailable measurement artifact.")
         objective_artifact = selected
         geometric_run = selected.kind == "geometric_results"
-        measurements_payload = _read(project_dir, selected)
+    measurements_payload = _read(project_dir, objective_artifact)
     scene_payload = _read(project_dir, by_kind["render_scene"])
     topology_payload = _read(project_dir, by_kind["topology_map"])
     result_manifest_payload = (

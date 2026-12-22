@@ -180,6 +180,49 @@ def native_region(row, identity="gap_region_" + "c"*24):
     return row
 
 
+def test_nearby_failed_gaps_merge_on_shared_side_after_rules_and_keep_paired_evidence(tmp_path):
+    base, _, _ = fixture(tmp_path)
+    rows, issues = {}, []
+    # The shared face can occur on either side. Locations 0, 10 and 19 must
+    # not form one chain. The 10 mm point is suppressed, never a new anchor.
+    for idx, (name, side, y, width, height) in enumerate([
+            ("near", 1, 10., .7, 9.), ("worst", 1, 0., .3, 4.),
+            ("far", 1, 19., .8, 7.), ("other", 99, 2., .5, 5.)]):
+        row = deepcopy(base)
+        row["quality"]["measurement_instance_id"] = name
+        native_region(row, "gap_region_" + str(idx)*24)
+        row["value"] = width
+        faces, points = [side, 20+idx], [[0, y, 3], [width, y, 3]]
+        if idx == 0:
+            faces.reverse()
+            points.reverse()
+        row["quality"]["gap_region"]["side_face_indices"] = [[face] for face in faces]
+        row["quality"]["gap_section"].update(side_a_face_index=faces[0], side_b_face_index=faces[1],
+                                             witness_a=points[0], witness_b=points[1])
+        row["result_id"] = name
+        rows[name] = row
+        rows[name + "_h"] = dict(row, result_id=name + "_h", value=height, geometric_id="G_WALL_SPACING_HEIGHT")
+        issues.append({"id": name, "check_id": "C_WALL_SPACING", "measurement_ids": [name],
+                       "images": [name], "feature_refs": [name]})
+    attach_gap_regions(issues, rows)
+    before = deepcopy(issues)
+    displayed = group_gap_issues(issues)
+    assert issues == before
+    assert [i["id"] for i in displayed] == ["worst", "far", "other"]
+    worst = displayed[0]
+    assert worst["gap_measurements"]["height"]["value"] == 4.
+    assert worst["images"] == ["worst"]
+    assert set(worst["source_evaluation_ids"]) == {"worst", "near"}
+    assert worst["feature_refs"] == ["near", "worst"]
+    for field, value in [("scopes", ["SIDE"]), ("direction", [1,0,0])]:
+        separate = deepcopy(issues)
+        separate[0]["gap_location"][field] = value
+        assert len(group_gap_issues(separate)) == 4
+    revised = deepcopy(issues)
+    revised[0]["source_snapshot_id"] = "new"
+    assert len(group_gap_issues(revised)) == 4
+
+
 def test_worker_region_is_stable_when_the_extreme_witness_moves_and_snapshots_remain_isolated(tmp_path):
     row, _, _ = fixture(tmp_path)
     native_region(row)

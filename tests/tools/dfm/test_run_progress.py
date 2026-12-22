@@ -30,6 +30,21 @@ def progress_run(tmp_path):
         manager.shutdown()
 
 
+def test_pinned_metric_progress_is_lightweight_and_scoped(progress_run, monkeypatch):
+    manager, store, project_id, run = progress_run
+    guard = Mock()
+    monkeypatch.setattr(manager, "require_report_support", guard)
+    event = WorkerEvent(1, "progress", stage="thin_steel.sections", percent=51, message="候选面对 5/25")
+    manager._record_event(project_id, run.run_id, event, validated_plan_id=run.plan_id)
+    guard.assert_not_called()
+    assert manager.status(project_id, run.run_id).to_dict()["progress_detail"] == event.message
+    manager._record_event(project_id, run.run_id, replace(event, message=None, percent=2), validated_plan_id="old")
+    guard.assert_called_once()
+    updated = manager.status(project_id, run.run_id)
+    assert updated.progress_detail is None
+    assert updated.progress_percent == 51
+
+
 def test_progress_neither_copies_nor_commits_model_and_survives_reader_restart(progress_run, monkeypatch):
     manager, store, project_id, run = progress_run
     before = store.cached_state_token()

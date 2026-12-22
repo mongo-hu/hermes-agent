@@ -40,7 +40,7 @@ export function DfmWorkbench({ analysisView, measurementActions, onContinueAnaly
   const isFactPreview = Boolean(report?.dfmReport?.isFactPreview)
   const activeProgress =
     reportProgress &&
-    reportProgress.status === 'reporting' &&
+    (reportProgress.status === 'reporting' || (reportProgress.status === 'running' && !!reportProgress.detail)) &&
     (!target || (target.projectId === reportProgress.projectId && (!target.runId || target.runId === reportProgress.runId)))
       ? reportProgress
       : null
@@ -254,7 +254,15 @@ export function DfmWorkbench({ analysisView, measurementActions, onContinueAnaly
                 事实版已就绪，可先查看；AI 解读生成中…
               </span>
             )}
-            {!isFactPreview && activeProgress && (
+            {activeProgress?.status === 'running' && !target?.failure && (
+              <div className="basis-full space-y-1 text-xs text-muted-foreground" role="status">
+                <div className="break-all">{activeProgress.detail}</div>
+                {activeProgress.percent !== undefined && (
+                  <progress aria-label="DFM 分析总进度" className="block h-1 w-full" max={100} value={activeProgress.percent} />
+                )}
+              </div>
+            )}
+            {!isFactPreview && activeProgress?.status === 'reporting' && (
               <span className="basis-full text-xs text-muted-foreground" role="status">
                 报告生成中：{formatDfmReportStage(activeProgress.stage)}
                 {activeProgress.percent !== undefined ? `（${activeProgress.percent}%）` : ''}

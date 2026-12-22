@@ -716,6 +716,19 @@ def test_persistent_job_timeout_cancels_job_without_closing_shared_session():
     ]
 
 
+def test_metric_progress_distinguishes_phase_from_whole_batch():
+    detail = occt_module._metric_detail({"details": {
+        "phase": "local_transition_measurement", "geometric_id": "G_WALL_STEP_COUNT",
+        "completed_candidates": 11, "candidate_count": 50,
+    }}, 60, 123.1)
+    assert "本批 60 项" in detail and "壁厚过渡测量" in detail and "G_WALL_STEP_COUNT" in detail
+    assert "11/50（22%）" in detail and "2分03秒" in detail
+    assert "候选面对 3/10" in occt_module._metric_detail(
+        {"details": {"pair_index": 3, "candidate_pairs": 10}}, 1, 2)
+    assert "候选面对" not in occt_module._metric_detail(
+        {"details": {"pair_index": 1, "candidate_pairs": 0}}, 1, 2)
+
+
 def test_scalar_field_accepts_only_feature_g_context_identity():
     context = {}
     context_json = json.dumps(context, sort_keys=True, separators=(",", ":"))
@@ -749,6 +762,22 @@ def test_scalar_field_accepts_only_feature_g_context_identity():
         input_sha256="c" * 64,
         submitted_keys=submitted,
     )
+    def check_bytes(document):
+        _validate_scalar_field(
+            document, artifact_id="field-test", snapshot_id="snapshot-test",
+            input_sha256="c" * 64, submitted_keys=submitted,
+        )
+
+    check_bytes(json.dumps(payload).encode())
+    nested = json.dumps({**payload, "cells": [{"metadata": {"task_id": "legacy"}}]}).encode()
+    for document in (nested, nested.replace(b'task_id"', br'task\u005fid"  ')):
+        with pytest.raises(DFMError) as error:
+            check_bytes(document)
+        assert error.value.code == "geometry_protocol_invalid"
+    for document in (b"{", b"\xff", json.dumps({**payload, "snapshot_id": "stale"}).encode()):
+        with pytest.raises(DFMError) as error:
+            check_bytes(document)
+        assert error.value.code == "geometry_artifact_invalid"
     payload["task_id"] = "removed-routing-id"
     with pytest.raises(DFMError) as exc_info:
         _validate_scalar_field(

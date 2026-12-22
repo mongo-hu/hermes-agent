@@ -4,8 +4,13 @@ import hashlib
 import json
 import math
 import re
+from collections import defaultdict
 
 from .automatic_results import CORE_KINDS, THIN_STEEL_GEOMETRICS, THIN_STEEL_IDS
+
+# Presentation radius between failed locations on a side, independent of
+# the Worker's retention limit on the width across a gap.
+_NEARBY_SIDE_MM = 10.0
 
 
 def _is_thin_steel_measurement(row):
@@ -129,6 +134,18 @@ def attach_gap_regions(issues, measurements):
             core = (row.get("quality") or {}).get("core_region")
             if core:
                 issue["thin_steel_kind"] = core["feature_kind"]
+            else:
+                width = pair.get("width", row)
+                section = thin_steel_section(width)
+                points = gap_witness(width)
+                faces = [section.get("side_a_face_index"), section.get("side_b_face_index")]
+                region = width["quality"].get("gap_region")
+                if (region and points and region.get("draw_direction") and region.get("forming_scope_ids")
+                        and all(type(face) is int and face > 0 for face in faces)):
+                    issue["gap_location"] = {
+                        "faces": faces, "points": points, "scopes": sorted(region["forming_scope_ids"]),
+                        "direction": region["draw_direction"],
+                    }
             issue["gap_measurements"] = {
                 name: {"value": r.get("value") if r.get("status") == "ok" else None,
                        "status": r.get("status"), "reason": r.get("reason"), "unit": r.get("unit")}
@@ -158,6 +175,41 @@ def _related_checks(members):
     return list(checks.values())
 
 
+def _gap_rank(row):
+    pair = row.get("gap_measurements", {})
+    width = pair.get("width", {}).get("value")
+    return (width if isinstance(width, (int, float)) else math.inf,
+            pair.get("height", {}).get("status") != "ok")
+
+
+def _nearby_groups(groups):
+    """Choose narrowest failures first. A merged point never extends the radius."""
+    anchors = defaultdict(list)
+    merged = set()
+    for group in sorted(groups, key=lambda g: _gap_rank(g)):
+        location = group.get("gap_location")
+        snapshot = group.get("source_snapshot_id")
+        if not location or not snapshot or group.get("thin_steel_kind") or not math.isfinite(_gap_rank(group)[0]):
+            continue
+        scope = (snapshot, tuple(location["scopes"]), tuple(location["direction"]))
+        ends = [(scope + (face,), point) for face, point in zip(location["faces"], location["points"])]
+        # Compare the two actual side witnesses, never the floor or the gap midpoint.
+        nearest = None
+        distance = math.inf
+        for key, point in ends:
+            for position, other in anchors[key]:
+                delta = math.dist(point, position)
+                if delta <= _NEARBY_SIDE_MM and delta < distance:
+                    nearest, distance = other, delta
+        if nearest is None:
+            for key, point in ends:
+                anchors[key].append((point, group))
+        else:
+            nearest["related_issues"].extend(group["related_issues"])
+            merged.add(id(group))
+    return merged
+
+
 def group_gap_issues(issues):
     """One presentation shared by list, counts, report prose and unioned 3D support."""
     displayed, grouped = [], {}
@@ -172,17 +224,19 @@ def group_gap_issues(issues):
             grouped[key] = representative
             displayed.append(representative)
         grouped[key]["related_issues"].append(issue)
-    for ordinal, issue in enumerate(grouped.values(), start=1):
+    for issue in grouped.values():
+        # Keep the width, height, location and image of ONE source observation.
         members = issue["related_issues"]
-        # Width and height stay paired to ONE source observation. Never combine
-        # the minimum width of one sample with the maximum height of another.
-        def rank(row):
-            pair = row.get("gap_measurements", {})
-            width = pair.get("width", {}).get("value")
-            return (width if isinstance(width, (int, float)) else math.inf,
-                    pair.get("height", {}).get("status") != "ok")
-        issue.update(min(members, key=rank))
+        issue.update(min(members, key=_gap_rank))
         issue["related_issues"] = members
+    merged = _nearby_groups(grouped.values())
+    displayed = [issue for issue in displayed if id(issue) not in merged]
+    ordinal = 0
+    for issue in grouped.values():
+        if id(issue) in merged:
+            continue
+        ordinal += 1
+        members = issue["related_issues"]
         issue["related_checks"] = _related_checks(members)
         issue["title"] = f"薄钢区域 {ordinal}"
         issue["issue_type_id"], issue["issue_type_label"] = "thin_steel", "薄钢问题"

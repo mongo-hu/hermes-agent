@@ -215,9 +215,20 @@ export interface DfmReportProgress {
   status: string
   stage: string
   percent?: number
+  detail?: string
 }
 
 const REPORT_STAGE_LABELS: Record<string, string> = {
+  'geometrics.compute.queued': '等待几何测量',
+  'geometrics.compute': '计算技术指标',
+  'geometrics.batch.completed': '本批几何计算完成',
+  'geometrics.evidence_validation': '校验几何证据',
+  'geometrics.batch.publish': '更新判定结果',
+  'thin_steel.sections': '薄钢截面测量',
+  'hole_core.measure': '孔芯测量',
+  main_wall_field: '主体壁厚度场计算',
+  measure_rib_wall_faces: '加强筋壁面测量',
+  measure_wall_thickness_faces: '壁厚测量',
   report_materialize: '固化报告输入',
   report_queued: '排队生成报告',
   report_projecting: '整理工程事实',
@@ -245,8 +256,9 @@ export function dfmReportProgressFromToolEvent(payload?: GatewayEventPayload): D
   const projectId = stringField(payload.project_id, result.project_id, run.project_id, args.project_id)
   const runId = stringField(payload.run_id, result.run_id, run.run_id, args.run_id)
   const percent = numberField(payload.percent, run.progress_percent, result.progress_percent)
+  const detail = stringField(payload.progress_detail, run.progress_detail, result.progress_detail)
   if (!projectId || !runId || !status) return null
-  return { projectId, runId, status, stage, ...(percent !== undefined ? { percent } : {}) }
+  return { projectId, runId, status, stage, ...(percent !== undefined ? { percent } : {}), ...(detail ? { detail } : {}) }
 }
 
 /** Allow opening a registered report_fact_html during reporting while AI interpretation runs. */

@@ -72,3 +72,35 @@ def test_repeated_instance_matching_scans_fragments_once(monkeypatch):
     result, _ = EvaluationEngine().evaluate(rows, pinned)
     assert len(result) == 20
     assert calls == [pinned.plan_id]
+
+
+@pytest.mark.parametrize("deferred", [False, True])
+def test_partial_evaluation_keeps_group_selection_and_invalidates_changes(monkeypatch, deferred):
+    _, compiled = compile_publication(publication(deferred=deferred))
+    pinned = plan(compiled)
+    evaluator = EvaluationEngine()
+    cache = engine.PartialEvaluations()
+    rows = [replace(row, result_id=f"{row.result_id}.{instance}",
+                    quality={**row.quality, "measurement_instance_id": instance})
+            for instance in ("a", "b") for row in measured(classified=deferred)]
+    calls = []
+    original = evaluator._evaluate
+    def track(inputs, group):
+        calls.append(group.rule_bindings[0].binding_id)
+        return original(inputs, group)
+    monkeypatch.setattr(evaluator, "_evaluate", track)
+    def check(inputs, current=pinned):
+        calls.clear()
+        assert cache.evaluate(evaluator, inputs, current) == EvaluationEngine().evaluate(inputs, current)
+    check(rows)
+    assert calls
+    check(rows + [replace(rows[0], result_id="unrelated", geometric_id="G_UNRELATED")])
+    assert not calls
+    check([replace(rows[0], value=9.5), *rows[1:]])
+    assert calls
+    check(rows[:len(rows)//2])
+    assert calls
+    check(rows)
+    assert calls
+    check(rows, replace(pinned, plan_fragments=[replace(f, status="unavailable") for f in pinned.plan_fragments]))
+    assert calls
