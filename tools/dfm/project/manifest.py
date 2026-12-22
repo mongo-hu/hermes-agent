@@ -262,15 +262,20 @@ class ManifestStore:
             with self._process_lock():
                 return self._load_state_unlocked().manifest
 
-    def _read_projection(self, project: Callable[[ProjectManifest], dict]) -> dict:
+    def _read_projection(self, project: Callable[[ProjectManifest], dict], *, blocking=True) -> dict | None:
         """Run a trusted, pure internal projection; detach every returned value.
 
         The callback borrows committed state under the project lock and must
         never mutate it. Public load()/update() callers still receive copies.
         """
-        with self._lock:
+        # A desktop poll can defer a read while a large project is being committed.
+        if not self._lock.acquire(blocking=blocking):
+            return None
+        try:
             state = self._projection_state_unlocked()
             return deepcopy(project(state.manifest))
+        finally:
+            self._lock.release()
 
     def load_review_save_state(self) -> ReviewSaveState:
         with self._lock:

@@ -301,7 +301,11 @@ class JobManager:
         return self._measurement_status(project_id, run_id, cancel=True)
 
     def _measurement_status(self, project_id: str, run_id: str, *, cancel: bool) -> str:
-        with self._lock:
+        # A large launch/checkpoint can own the scheduler for seconds. Only
+        # explicit cancellation should wait in line, never a periodic poll.
+        if not self._lock.acquire(blocking=cancel):
+            return "unconfirmed"
+        try:
             if self._owners.get(run_id) == (project_id, run_id):
                 token = self._tokens.get(run_id)
                 if token is not None:
@@ -316,6 +320,8 @@ class JobManager:
                     and run.runtime_id == self.runtime_id):
                 return "cancelled"
             return "inactive"
+        finally:
+            self._lock.release()
 
     def append_plan(
         self,
@@ -1011,7 +1017,7 @@ class JobManager:
                             if published_plan_id != latest_plan.plan_id:
                                 retired_findings = self._refresh_partial_outputs(
                                     project_id, run_id, latest_plan, checked_by_path, manifest.features,
-                                    completed_refs=completed_fragment_refs,
+                                    token=token, completed_refs=completed_fragment_refs,
                                 )
                                 published_plan_id = latest_plan.plan_id
                                 self._publish_batch(project_id, run_id, list(checked_by_path.values()),
@@ -1096,7 +1102,7 @@ class JobManager:
                     ), validated_plan_id=latest_run.plan_id)
                 retired_findings = self._refresh_partial_outputs(
                     project_id, run_id, plan, checked_by_path, latest_manifest.features,
-                    completed_refs=completed_fragment_refs, partial=partial,
+                    token=token, completed_refs=completed_fragment_refs, partial=partial,
                     previous_ids=published_finding_ids,
                 )
                 published_plan_id = plan.plan_id
@@ -1262,7 +1268,7 @@ class JobManager:
         return list(by_path.values())
 
     def _refresh_partial_outputs(self, project_id, run_id, plan, by_path, features, *,
-                                 completed_refs=None, partial=None, previous_ids=None):
+                                 token: CancellationToken, completed_refs=None, partial=None, previous_ids=None):
         """Refresh conclusions even when a revised plan contains no runnable G."""
         started = time.monotonic()
         # Progress events may already have published an incremental evaluation
@@ -1274,14 +1280,19 @@ class JobManager:
         if not any(item.kind == "geometric_results" for item in artifacts):
             return set()
         project_dir = self.workspace.project_dir(project_id)
+        # A single batch can spend seconds in each step. Stop between complete
+        # operations, never partway through writing an artifact.
+        token.raise_if_cancelled()
         prior = previous_ids if previous_ids is not None else {
             item.finding_id for item in materialize_evaluated_findings(project_dir, artifacts)}
         logger.info("DFM batch project=%s run=%s stage=prior_findings_ready elapsed=%.2fs", project_id, run_id, time.monotonic() - started)
+        token.raise_if_cancelled()
         preferred = sorted(artifacts, key=lambda item: item.relative_path.endswith(".incremental.json"))
         evaluation = self._validate_artifact(project_dir, self.evaluation_engine.materialize(
             project_dir, run_id, plan, preferred, partial=partial))
         by_path[evaluation.relative_path] = evaluation
         logger.info("DFM batch project=%s run=%s stage=rule_evaluation_ready elapsed=%.2fs", project_id, run_id, time.monotonic() - started)
+        token.raise_if_cancelled()
         viewer = materialize_viewer_manifest(project_dir, run_id, plan, list(by_path.values()), features=features,
                                              completed_fragment_refs=completed_refs)
         if viewer is not None:
