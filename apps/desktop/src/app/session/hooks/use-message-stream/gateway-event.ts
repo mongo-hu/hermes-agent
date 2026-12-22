@@ -86,6 +86,13 @@ interface GatewayEventDeps {
   ) => void
 }
 
+// Background runs can outlive the turn and reuse its tool_id. Only the
+// original tool result belongs to chat. Run notifications still drive the viewer.
+function isDfmRunNotification(payload?: GatewayEventPayload): boolean {
+  return payload?.name === 'dfm_analysis' && payload.result === undefined &&
+    Boolean(payload.project_id && payload.run_id && payload.status)
+}
+
 /** The gateway-event dispatcher, extracted from useMessageStream. */
 export function useGatewayEventHandler(deps: GatewayEventDeps) {
   const {
@@ -377,11 +384,13 @@ export function useGatewayEventHandler(deps: GatewayEventDeps) {
           return
         }
 
-        flushQueuedDeltas(sessionId)
-        upsertToolCall(sessionId, toTodoPayload(payload) ?? payload, 'running', event.type)
+        if (event.type === 'tool.start' || !isDfmRunNotification(payload)) {
+          flushQueuedDeltas(sessionId)
+          upsertToolCall(sessionId, toTodoPayload(payload) ?? payload, 'running', event.type)
 
-        if (isActiveEvent) {
-          setPetActivity({ reasoning: false, toolRunning: true })
+          if (isActiveEvent) {
+            setPetActivity({ reasoning: false, toolRunning: true })
+          }
         }
 
         if (event.type === 'tool.progress') {
@@ -399,7 +408,7 @@ export function useGatewayEventHandler(deps: GatewayEventDeps) {
           }
         }
       } else if (event.type === 'tool.complete') {
-        if (sessionId) {
+        if (sessionId && !isDfmRunNotification(payload)) {
           flushQueuedDeltas(sessionId)
           upsertToolCall(sessionId, toTodoPayload(payload) ?? payload, 'complete', event.type)
 

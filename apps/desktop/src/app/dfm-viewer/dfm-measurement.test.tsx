@@ -3,9 +3,9 @@ import { createRef } from 'react'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
 import type { HermesGateway } from '@/hermes'
-import { setDfmReportProgress } from '@/store/dfm-viewer'
+import { $dfmReportProgress, setDfmReportProgress } from '@/store/dfm-viewer'
 import { $gateway } from '@/store/gateway'
-import { $activeSessionId, $gatewayState, $selectedStoredSessionId } from '@/store/session'
+import { $activeSessionId, $gatewayState, $messages, $selectedStoredSessionId } from '@/store/session'
 
 import { DfmMeasurement } from './dfm-measurement'
 
@@ -30,6 +30,8 @@ beforeEach(() => {
 
 afterEach(() => {
   cleanup()
+  vi.useRealTimers()
+  $messages.set([])
   setDfmReportProgress('live', null)
   $gateway.set(null)
   $gatewayState.set('idle')
@@ -38,6 +40,145 @@ afterEach(() => {
 })
 
 describe('DFM measurement controls', () => {
+  it('keeps the confirmed target on a slow poll, then checks a lost cancel reply without resending', async () => {
+    vi.useFakeTimers()
+    await act(async () => { show() })
+    let resolvePoll!: (response: unknown) => void
+    request.mockReturnValueOnce(new Promise(resolve => { resolvePoll = resolve }))
+    await act(async () => { await vi.advanceTimersByTimeAsync(8000) })
+    expect(request).toHaveBeenCalledTimes(2)
+    expect(screen.getByText(/正在核对测量状态/)).toBeTruthy()
+    fireEvent.click(screen.getByRole('button', { name: '取消本次分析' }))
+    request.mockRejectedValueOnce(new Error('cancel timed out'))
+      .mockResolvedValueOnce({ ...identity, status: 'unconfirmed' })
+      .mockResolvedValue({ ...identity, status: 'cancelled' })
+    await act(async () => { fireEvent.click(screen.getByRole('button', { name: '确认取消' })) })
+    await act(async () => { resolvePoll({ ...identity, status: 'measuring' }) })
+    expect(screen.queryByText(/已取消/)).toBeNull()
+    expect(screen.queryByRole('button', { name: '取消本次分析' })).toBeNull()
+    await act(async () => { await vi.advanceTimersByTimeAsync(12000) })
+    expect(screen.getByText(/已取消，本次未生成报告/)).toBeTruthy()
+    expect(request.mock.calls.filter(([method]) => method === 'dfm.measurement.cancel')).toHaveLength(1)
+  })
+
+  it('recovers from repeated status failures after chat stops, with no progress events', async () => {
+    vi.useFakeTimers()
+    request.mockRejectedValueOnce(new Error('timeout')).mockRejectedValueOnce(new Error('timeout'))
+    await act(async () => { show() })
+    expect(screen.queryByRole('button', { name: '取消本次分析' })).toBeNull()
+    await act(async () => { await vi.advanceTimersByTimeAsync(12000) })
+    expect(screen.getByRole('button', { name: '取消本次分析' })).toBeTruthy()
+  })
+
+  it.each(['timeout', 'project lock', 'scheduler lock'])('keeps the confirmed target during %s', async reason => {
+    vi.useFakeTimers()
+    await act(async () => { show() })
+    if (reason === 'timeout') {
+      request.mockRejectedValueOnce(new Error('timeout'))
+    } else {
+      request.mockResolvedValueOnce({ ...identity, status: 'unconfirmed', run_id: reason === 'project lock' ? null : 'run_1' })
+    }
+    await act(async () => { await vi.advanceTimersByTimeAsync(2000) })
+    act(() => { expect(stopRef.current?.()).toBe(true) })
+    request.mockResolvedValue({ ...identity, status: 'cancelling' })
+    await act(async () => {
+      fireEvent.click(within(screen.getByRole('dialog')).getByRole('button', { name: '取消本次分析' }))
+    })
+    expect(request).toHaveBeenCalledWith('dfm.measurement.cancel', {
+      session_id: 'live', expected_session_key: 'saved', ...identity
+    }, 5000)
+  })
+
+  it('keeps tracking a queued run if its predecessor is still the last committed cancellation', async () => {
+    vi.useFakeTimers()
+    setDfmReportProgress('live', { runId: 'run_1', projectId: 'dfm_1', status: 'queued', stage: 'queued' })
+    request.mockResolvedValueOnce({ ...identity, run_id: 'old', status: 'cancelled' })
+    await act(async () => { show() })
+    expect(screen.queryByText(/已取消/)).toBeNull()
+    await act(async () => { await vi.advanceTimersByTimeAsync(2000) })
+    expect(screen.getByRole('button', { name: '取消本次分析' })).toBeTruthy()
+  })
+
+  it('discards the old target on a run change even when the next status is delayed', async () => {
+    await act(async () => { show() })
+    fireEvent.click(screen.getByRole('button', { name: '取消本次分析' }))
+    request.mockResolvedValue({ ...identity, status: 'unconfirmed', run_id: null })
+    await act(async () => {
+      setDfmReportProgress('live', { runId: 'new', projectId: 'dfm_1', status: 'running', stage: 'starting' })
+    })
+    expect(screen.queryByRole('dialog')).toBeNull()
+    expect(screen.queryByRole('button', { name: '取消本次分析' })).toBeNull()
+    expect(request.mock.calls.every(([method]) => method === 'dfm.measurement.status')).toBe(true)
+  })
+
+  it.each(['submitting', 'queued', 'retrying'])('warns on Stop while %s and follows the launch without cancelling it', async stage => {
+    vi.useFakeTimers()
+    if (stage === 'queued') {
+      setDfmReportProgress('live', { runId: 'run_1', projectId: 'dfm_1', status: 'queued', stage })
+    } else {
+      $messages.set([{ id: 'm', role: 'assistant', pending: true, parts: [
+        { type: 'tool-call', toolName: 'dfm_analysis', toolCallId: 'start', args: {} }
+      ] }])
+    }
+    request.mockResolvedValueOnce({ ...identity, run_id: null, status: stage === 'retrying' ? 'blocked' : 'inactive' })
+    await act(async () => { show() })
+    act(() => { expect(stopRef.current?.()).toBe(true) })
+    expect(screen.getByText(/后台分析可能继续/)).toBeTruthy()
+    expect(screen.queryByRole('button', { name: '取消本次分析' })).toBeNull()
+    fireEvent.click(screen.getByRole('button', { name: '仅停止对话' }))
+    expect(stopChat).toHaveBeenCalledOnce()
+    await act(async () => { await vi.advanceTimersByTimeAsync(4000) })
+    expect(screen.getByRole('button', { name: '取消本次分析' })).toBeTruthy()
+    expect(request.mock.calls.every(([method]) => method === 'dfm.measurement.status')).toBe(true)
+  })
+
+  it('shows the blocking project immediately if submission is refused after stopping chat', async () => {
+    vi.useFakeTimers()
+    $messages.set([{ id: 'm', role: 'assistant', pending: true, parts: [
+      { type: 'tool-call', toolName: 'dfm_analysis', toolCallId: 'start', args: {} }
+    ] }])
+    request.mockResolvedValueOnce({ ...identity, run_id: null, status: 'inactive' })
+      .mockResolvedValue({ ...identity, status: 'blocked',
+        blocker: { project_id: 'dfm_2', run_id: 'run_2', name: '复杂结构', session_key: 'other', measuring: true } })
+    await act(async () => { show() })
+    act(() => { stopRef.current?.() })
+    await act(async () => { fireEvent.click(screen.getByRole('button', { name: '仅停止对话' })) })
+    expect(screen.getByRole('alert').textContent).toContain('复杂结构')
+    fireEvent.click(screen.getByRole('button', { name: '查看并取消分析' }))
+    expect(openSession).toHaveBeenCalledWith('other')
+    expect(request.mock.calls.every(([method]) => method === 'dfm.measurement.status')).toBe(true)
+  })
+
+  it('updates the open Stop dialog when measurement starts without submitting a cancellation', async () => {
+    vi.useFakeTimers()
+    setDfmReportProgress('live', { runId: 'run_1', projectId: 'dfm_1', status: 'queued', stage: 'queued' })
+    request.mockResolvedValueOnce({ ...identity, status: 'unconfirmed' })
+    await act(async () => { show() })
+    act(() => { stopRef.current?.() })
+    expect(screen.getByText(/后台分析可能继续/)).toBeTruthy()
+    await act(async () => { await vi.advanceTimersByTimeAsync(2000) })
+    expect(within(screen.getByRole('dialog')).getByRole('button', { name: '取消本次分析' })).toBeTruthy()
+    expect(request.mock.calls.every(([method]) => method === 'dfm.measurement.status')).toBe(true)
+  })
+
+  it('follows a submitted tool across reconnect without carrying a cancellation intent', async () => {
+    vi.useFakeTimers()
+    $messages.set([{ id: 'm', role: 'assistant', pending: true, parts: [
+      { type: 'tool-call', toolName: 'dfm_analysis', toolCallId: 'start', args: {} }
+    ] }])
+    request.mockResolvedValue({ ...identity, run_id: null, status: 'inactive' })
+    await act(async () => { show() })
+    act(() => { stopRef.current?.() })
+    await act(async () => { fireEvent.click(screen.getByRole('button', { name: '仅停止对话' })) })
+    act(() => { $gatewayState.set('closed') })
+    await act(async () => { $gatewayState.set('open') })
+    request.mockResolvedValue({ ...identity, status: 'measuring' })
+    await act(async () => { await vi.advanceTimersByTimeAsync(2000) })
+    expect(screen.getByRole('button', { name: '取消本次分析' })).toBeTruthy()
+    expect(screen.queryByRole('dialog')).toBeNull()
+    expect(request.mock.calls.every(([method]) => method === 'dfm.measurement.status')).toBe(true)
+  })
+
   it('confirms the exact run without tool progress and waits for backend release even after a terminal event', async () => {
     show()
     fireEvent.click(await screen.findByRole('button', { name: '取消本次分析' }))
@@ -54,6 +195,21 @@ describe('DFM measurement controls', () => {
     expect(await screen.findByText(/已取消，本次未生成报告/)).toBeTruthy()
     expect(screen.queryByRole('button', { name: '取消本次分析' })).toBeNull()
     expect(request.mock.calls.filter(([method]) => method === 'dfm.measurement.cancel')).toHaveLength(1)
+  })
+
+  it('clears the running progress on reconnect when the cancellation event was lost', async () => {
+    setDfmReportProgress('live', {
+      projectId: 'dfm_1', runId: 'run_1', status: 'running', stage: 'thin_steel.sections', detail: '薄钢截面测量'
+    })
+    show()
+    await screen.findByRole('button', { name: '取消本次分析' })
+    act(() => $gatewayState.set('closed'))
+    expect($dfmReportProgress.get()?.detail).toBe('薄钢截面测量')
+    request.mockResolvedValue({ ...identity, status: 'cancelled' })
+    act(() => $gatewayState.set('open'))
+    expect(await screen.findByText(/已取消，本次未生成报告/)).toBeTruthy()
+    expect($dfmReportProgress.get()).toBeNull()
+    expect(request.mock.calls.every(([method]) => method === 'dfm.measurement.status')).toBe(true)
   })
 
   it('offers a chat-only Stop and a safe return without cancelling the measurement', async () => {

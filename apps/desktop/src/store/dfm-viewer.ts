@@ -32,10 +32,15 @@ export function setDfmReportProgress(sessionId: string, progress: DfmReportProgr
   if (!id) return
   const current = { ...$dfmReportProgressMap.get() }
   if (!progress || ['succeeded', 'failed', 'cancelled'].includes(progress.status)) {
-    delete current[id]
-    if (sessionId !== id) delete current[sessionId]
+    for (const key of [id, sessionId]) {
+      const active = current[key]
+      if (!progress || (active?.projectId === progress.projectId && active.runId === progress.runId)) {
+        delete current[key]
+      }
+    }
   } else {
     current[id] = progress
+    if (sessionId !== id) delete current[sessionId]
   }
   $dfmReportProgressMap.set(current)
 }

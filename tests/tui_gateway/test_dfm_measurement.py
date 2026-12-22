@@ -21,9 +21,9 @@ def desk(tmp_path, monkeypatch):
 
     def project_store(pid):
         blocked = pid == "Q"
-        run = SimpleNamespace(run_id="run-" + pid, status=SimpleNamespace(value="blocked" if blocked else "running"),
+        run = SimpleNamespace(run_id="run-" + pid, stage="starting", status=SimpleNamespace(value="blocked" if blocked else "running"),
                               error={"code": "concurrency_limit"} if blocked else None)
-        return SimpleNamespace(_read_projection=lambda fn: fn(SimpleNamespace(name="零件" + pid, runs=[run])))
+        return SimpleNamespace(_read_projection=lambda fn, **kw: fn(SimpleNamespace(name="零件" + pid, runs=[run])))
 
     jobs = SimpleNamespace(active_run_ids=lambda: [("P", "run-P")],
                            measurement_status=lambda p, r: "measuring" if p == "P" else "inactive",
@@ -45,6 +45,57 @@ def test_desktop_measurement_control(desk):
     assert query("cancel", **target)["result"]["status"] == "cancelling"
     assert calls == [("P", "run-P")]
     assert sessions["first"]["_dfm_stopped"] and not sessions["second"].get("_dfm_stopped")
+
+
+def test_poll_follows_only_a_live_launch(desk):
+    _, jobs, calls, query = desk
+    jobs.measurement_status = lambda p, r: "inactive"
+    assert query("status")["result"]["status"] == "unconfirmed"
+    jobs.active_run_ids = lambda: []
+    assert query("status")["result"]["status"] == "inactive"
+    assert not calls
+
+
+def test_status_defers_during_project_write_but_cancel_rechecks_committed_run(desk, tmp_path, monkeypatch):
+    import threading
+    from concurrent.futures import ThreadPoolExecutor
+    from tools.dfm import service
+    from tools.dfm.project.manifest import ManifestStore
+
+    _, _, calls, query = desk
+    store = ManifestStore(tmp_path)
+    run = SimpleNamespace(run_id="new", status=SimpleNamespace(value="running"), stage="starting")
+    monkeypatch.setattr(store, "_projection_state_unlocked", lambda: SimpleNamespace(manifest=SimpleNamespace(runs=[run])))
+    monkeypatch.setattr(service._SERVICES[tmp_path.resolve()], "_store", lambda pid: store)
+    started = threading.Event()
+
+    def cancel():
+        started.set()
+        return query("cancel", project_id="P", run_id="run-P")
+
+    with ThreadPoolExecutor() as pool:
+        with store._lock:
+            status = pool.submit(query, "status").result(timeout=2)["result"]
+            assert status["status"] == "unconfirmed" and not status["run_id"]
+            pending = pool.submit(cancel)
+            assert started.wait(2)
+        assert "error" in pending.result(timeout=2)
+    assert not calls
+
+
+def test_blocker_lookup_defers_busy_scheduler_and_keeps_a_name_during_owner_write(desk, tmp_path, monkeypatch):
+    from tools.dfm import service
+
+    _, jobs, calls, query = desk
+    svc = service._SERVICES[tmp_path.resolve()]
+    store = svc._store
+    busy = SimpleNamespace(_read_projection=lambda fn, *, blocking: None if not blocking else pytest.fail())
+    monkeypatch.setattr(svc, "_store", lambda pid: busy if pid == "P" else store(pid))
+    assert query("status", session_id="second")["result"]["blocker"]["name"] == "P"
+    jobs.measurement_status = lambda p, r: "unconfirmed"
+    jobs.active_run_ids = lambda: pytest.fail("must not wait for a busy scheduler")
+    assert query("status", session_id="second")["result"]["status"] == "unconfirmed"
+    assert not calls
 
 
 def test_concurrency_points_to_owner_without_cancelling_it(desk):

@@ -18,7 +18,7 @@ def _blocker(service, home, sessions):
     if len(active) != 1:
         return None
     project_id, run_id = active[0]
-    name = service._store(project_id)._read_projection(lambda project: project.name)
+    name = service._store(project_id)._read_projection(lambda project: project.name, blocking=False) or project_id
     owner = next((s["session_key"] for s in sessions.values()
                   if s.get("source") == "desktop" and s.get("session_key")
                   and _home(s) == home and active_dfm_project_id(s["session_key"]) == project_id), None)
@@ -42,11 +42,18 @@ def measurement(session, sessions, params, *, cancel):
 
     def current(project):
         if not project.runs:
-            return None, False
+            return None, False, False
         run = project.runs[-1]
-        return run.run_id, (run.status.value == "blocked" and (run.error or {}).get("code") == "concurrency_limit")
+        blocked = run.status.value == "blocked" and (run.error or {}).get("code") == "concurrency_limit"
+        starting = run.status.value == "queued" or (run.status.value == "running" and run.stage == "starting")
+        return run.run_id, blocked, starting
 
-    run_id, blocked = service._store(project_id)._read_projection(current)
+    # Never queue status polls behind a project write. A user cancellation
+    # still waits for the committed identity and checks it before acting.
+    latest = service._store(project_id)._read_projection(current, blocking=cancel)
+    if latest is None:
+        return {**result, "status": "unconfirmed"}
+    run_id, blocked, starting = latest
     if cancel:
         if (not run_id or params.get("run_id") != run_id or params.get("project_id") != project_id
                 or active_dfm_project_id(key) != project_id):
@@ -58,7 +65,9 @@ def measurement(session, sessions, params, *, cancel):
         return result
     else:
         status = service.jobs.measurement_status(project_id, run_id)
-        if blocked:
+        if status == "inactive" and starting and (project_id, run_id) in service.jobs.active_run_ids():
+            status = "unconfirmed"
+        if blocked and status != "unconfirmed":
             status = 'blocked'
             blocker = _blocker(service, home, sessions)
             if blocker:

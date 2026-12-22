@@ -10,9 +10,11 @@ import pytest
 from tools.dfm.analyzers.occt import OcctAnalyzer
 from tools.dfm.analyzers.registry import AnalyzerRegistry
 from tools.dfm.config import DFMConfig
-from tools.dfm.contracts import Capability, CapabilityStatus, RunStatus
+from tools.dfm.contracts import (
+    ArtifactRecord, Capability, CapabilityStatus, GeometricRequest, PlanFragmentRecord, PlanRecord, RunStatus,
+)
 from tools.dfm.project.workspace import DFMWorkspace
-from tools.dfm.runtime import process
+from tools.dfm.runtime import jobs, process
 from tools.dfm.runtime.jobs import JobManager
 
 
@@ -93,6 +95,12 @@ def rig():
         def run(self, context, token):
             if context.project_id == other:
                 return []
+            if context.plan:
+                occt._compute_batch(context, token, "snapshot", [], include_scan=False)
+                path = f"runs/{context.run_id}/artifacts/geometric_results.json"
+                (context.project_dir / path).parent.mkdir(parents=True, exist_ok=True)
+                (context.project_dir / path).write_text('{"results":[]}', encoding="utf-8")
+                return [ArtifactRecord("geometry", "geometric_results", path, "application/json", "now")]
             try:
                 occt._compute_batch(context, token, "snapshot", [], include_scan=False)
                 state.between.set()
@@ -152,6 +160,54 @@ def test_stop_between_batches_neither_submits_nor_closes_worker(rig, monkeypatch
     eventually(lambda: m.measurement_status(p, r) == "cancelled")
     assert len(rig.batches) == 1
     assert not rig.cancel.is_set() and not rig.worker.terminated.is_set()
+
+
+def test_poll_defers_during_scheduling_without_changing_the_run(rig):
+    from concurrent.futures import ThreadPoolExecutor
+
+    m, p = rig.manager, rig.project
+    run = m.start(p, "test").run_id
+    assert rig.first.wait(5)
+    with ThreadPoolExecutor() as pool:
+        with m._lock:
+            assert pool.submit(m.measurement_status, p, run).result(timeout=2) == "unconfirmed"
+    assert m.measurement_status(p, run) == "measuring"
+    assert not rig.cancel.is_set()
+    rig.acknowledge.set()
+    rig.release.set()
+
+
+@pytest.mark.parametrize("stop_during", ["findings", "evaluation"])
+def test_stop_during_batch_refresh_skips_remaining_work(rig, monkeypatch, stop_during):
+    rig.two_batches = True
+    m, p = rig.manager, rig.project
+    fragment = PlanFragmentRecord("ready", "s1", "d1", "caps", "a" * 64, [], [],
+                                  [GeometricRequest("wall", ["G_THICKNESS"], {})])
+    plan = PlanRecord("p1", "step", ["test"], "ready", "now", plan_fragments=[fragment])
+    stages = []
+
+    def track(stage, operation):
+        def tracked(*args, **kwargs):
+            if stage == stop_during:
+                rig.between.set()
+                assert rig.release.wait(5)
+            result = operation(*args, **kwargs)
+            stages.append(stage)
+            return result
+        return tracked
+
+    monkeypatch.setattr(jobs, "materialize_evaluated_findings", track("findings", jobs.materialize_evaluated_findings))
+    monkeypatch.setattr(m.evaluation_engine, "materialize", track("evaluation", m.evaluation_engine.materialize))
+    monkeypatch.setattr(jobs, "materialize_viewer_manifest", lambda *args, **kwargs: stages.append("viewer"))
+    r = m.start(p, "test", plan=plan).run_id
+    assert rig.between.wait(3)
+    assert m.cancel_measurement(p, r) == "cancelling"
+    assert m.active_run_ids() == [(p, r)]
+    rig.release.set()
+    eventually(lambda: m.measurement_status(p, r) == "cancelled")
+    assert stages == (["findings"] if stop_during == "findings" else ["findings", "evaluation"])
+    assert len(rig.batches) == 1 and not rig.cancel.is_set()
+    assert not m.status(p, r).completed_fragment_refs and not m.active_run_ids()
 
 
 def test_stuck_cancel_wakes_rpc_and_waits_for_original_process_exit(rig, monkeypatch):
