@@ -99,15 +99,16 @@ def test_native_hole_core_rules_and_report_are_paired_cached_and_grouped(tmp_pat
     pool = GeometrySessionPool(EXECUTABLE, request_timeout_seconds=30, job_timeout_seconds=180,
                                poll_interval_seconds=.02, idle_timeout_seconds=300, max_sessions=1, memory_budget_mb=4096)
     submitted, completed = [], []
-    original_call, original_wait = pool.call, pool.wait_job
-    def call(project_id, method, params):
+    original_call, original_wait = pool._call, pool.wait_job
+    # Both direct RPCs and cancellable measurement_batch submissions pass here.
+    def call(owned, method, params, **options):
         if method == "geometrics.compute": submitted.append(params)
-        return original_call(project_id, method, params)
+        return original_call(owned, method, params, **options)
     def wait(project_id, job_id, **kwargs):
         result = original_wait(project_id, job_id, **kwargs)
         if "automatic_results" in result: completed.append(result)
         return result
-    pool.call, pool.wait_job = call, wait
+    pool._call, pool.wait_job = call, wait
     try:
         discovery = OCCTCppFeatureRecognitionProvider(EXECUTABLE, session_pool=pool).recognize(
             record, process="injection", facts={"pull_dir": [0,0,1]}, project_dir=project)

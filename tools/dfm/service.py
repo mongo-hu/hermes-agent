@@ -4142,10 +4142,13 @@ class DFMService:
 
         deadline = time.monotonic() + timeout
         while True:
-            run = self.jobs.status(project_id, run_id)
+            run = self.jobs.progress(project_id, run_id)
             if run.status not in {RunStatus.QUEUED, RunStatus.RUNNING}:
+                # Terminal/report actions need the pinned plan and artifacts.
+                run = self.jobs.status(project_id, run_id)
+                if run.status in {RunStatus.QUEUED, RunStatus.RUNNING}:
+                    continue
                 break
-            self.jobs.require_report_support(run)
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 return {
@@ -4207,7 +4210,7 @@ class DFMService:
             self.jobs.start_report(project_id, run_id, on_update=on_update)
             while True:
                 context = self.jobs.report_interpretation_context(project_id, run_id)
-                current = self.jobs.status(project_id, run_id)
+                current = self.jobs.progress(project_id, run_id)
                 if context is not None:
                     return {"ok": True, "project_id": project_id, "ready": True, "complete": False,
                             "next_action": "render_html", "interpretation_context": context["context"],
@@ -5004,25 +5007,21 @@ class DFMService:
         store = self._store(project_id)
         # Refuse only the selected plan/run, before clarification reconciliation
         # or review recovery can write a successor. Other plans remain usable.
-        selected_plans = store._read_projection(lambda current: {"plans": [
-            replace(plan, plan_fragments=[], rule_bindings=[], operations=[], regions=[], rules={})
-            for plan in current.plans
-        ]})["plans"]
         selected_plan_id = params.get("plan_id") if action == "start" else params.get("base_plan_id") if action == "plan" else None
         if selected_plan_id:
-            selected_plan = next((item for item in selected_plans if item.plan_id == selected_plan_id), None)
+            selected_plan = store._read_projection(lambda current: next(
+                (replace(plan, plan_fragments=[], rule_bindings=[], operations=[], regions=[], rules={})
+                 for plan in current.plans if plan.plan_id == selected_plan_id), None))
             if selected_plan is not None:
                 self.jobs.require_plan_report_support(selected_plan)
         if action in {"report_context", "render_html"}:
-            selected_run_id = store._read_projection(lambda current: {
-                "run_id": self._resolve_run_id(current, params.get("run_id"), action),
-            })["run_id"]
-            selected_run = self.jobs.status(project_id, selected_run_id)
-            if not (selected_run.status is RunStatus.SUCCEEDED and any(
-                item.kind == "report_html" for item in selected_run.artifacts
-            )):
-                self.jobs.require_report_support(selected_run)
-        manifest = reconcile_legacy_confirmation_failure(store, summary_only=True)
+            selected_run_id = store._read_projection(
+                lambda current: self._resolve_run_id(current, params.get("run_id"), action))
+            params["run_id"] = selected_run_id
+            self.jobs.check_report_version(project_id, selected_run_id)
+        manifest = reconcile_legacy_confirmation_failure(
+            store, summary_only=True, include_groups=action in EDIT_ACTIONS
+        )
         identity = save_identity(action, params, manifest)
         barrier = manifest.capabilities.get("review_save_failure")
         retry = is_save_retry(barrier, identity, manifest)
@@ -6341,9 +6340,8 @@ class DFMService:
                 "project_id": project_id,
                 "run": self._run_dict(project_id, run),
             }
-        run_id = self._resolve_run_id(
-            self._store(project_id).load(), params.get("run_id"), action
-        )
+        run_id = self._store(project_id)._read_projection(
+            lambda current: self._resolve_run_id(current, params.get("run_id"), action))
         if action == "report_context":
             return self._report_context(
                 project_id,

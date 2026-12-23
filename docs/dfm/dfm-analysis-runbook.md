@@ -90,7 +90,9 @@ Desktop 附件路径只是输入来源。登记后应使用项目 `inputs/` 副�
 | Plan 的片段及 G 批次结果 | 发送了哪些 Feature/G/context，结果绑定到哪些来源片段 |
 | `events.jsonl`、Run 进度与错误 | 执行停在哪个阶段，是否完成／取消／失败 |
 | Worker 异常中的 stderr_tail、Hermes 日志 | 子进程异常、DLL、编码与消息解析故障；不保证每个 Run 都有独立 stdout/stderr 文件 |
-| `geometric_results.json`、`geometric_batch_*.incremental.json` | 当前累计客观结果及不可变的各批次结果；累计表按身份替换，不重复叠加 |
+| `geometric_results.json`、`geometric_batch_*.incremental.json` | 累计表随发布窗口更新，增量文件每次调用后保存。按同一 Run、快照和文件名解析 `model_scan_ref`，保留被引用的增量。 |
+| `DFM measurement window` | `rpc` 为窗口内 Worker 调用用时，`analyzer` 含调用、校验与增量保存。两者之差可定位适配器开销。 |
+| `DFM cumulative results`、`DFM batch` | 分别查看累计表写入、规则判定、Viewer 生成与项目提交。规则和 Viewer 从同一起点计时，发布可与下一窗口计算重叠。端到端耗时按起止时间统计。 |
 | `evaluations.json` | 哪条规则、哪些变量、什么数值和判定结果 |
 | `scalar_*.json` | 厚度、角度等局部场及有效采样 |
 | `render_scene.json`、`topology_map.json` | 显示模型与 B-Rep 面如何对应 |

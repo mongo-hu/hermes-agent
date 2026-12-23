@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from contextlib import contextmanager
 from dataclasses import replace
 import hashlib
 import json
@@ -212,13 +213,13 @@ def test_reference_wall_review_unlocks_only_its_g_and_resumes_the_same_native_ru
         # production confirmation now submits every ready G in one snapshot batch.
         from tools.dfm.analyzers import occt as occt_module
         native_batch = occt_module.next_geometric_batch
-        from tools.dfm.runtime import jobs as jobs_module
+        from tools.dfm.runtime import geometric_batches as batches_module
         # This fault-injection scenario intentionally splits requests so the
         # second response can fail after an earlier conclusion was published.
         bounded_batch = lambda *args, **kwargs: native_batch(*args, **{
             **kwargs, "max_requests": 2, "preserve_feature_groups": False})
         monkeypatch.setattr(occt_module, "next_geometric_batch", bounded_batch)
-        monkeypatch.setattr(jobs_module, "next_geometric_batch", bounded_batch)
+        monkeypatch.setattr(batches_module, "next_geometric_batch", bounded_batch)
     service = DFMService(
         config=DFMConfig(
             geometry_backend="occt_cpp_external",
@@ -317,13 +318,19 @@ def test_reference_wall_review_unlocks_only_its_g_and_resumes_the_same_native_ru
         submitted_gs = []
         submitted_batches = []
         first_batch_proof = {}
-        original_call = service.geometry_sessions.call
+        original_batch = service.geometry_sessions.measurement_batch
 
-        def observe_call(pid, method, params):
-            if method == "geometrics.compute":
+        @contextmanager
+        def observe_batch(pid, cancellation):
+            def observe_submit(params):
                 if mode != "deferred" and submitted_batches:
-                    # The second RPC must start only after the first viewer is committed.
+                    # Production can overlap transport and publication. Inject
+                    # this failure specifically AFTER the first durable viewer.
+                    deadline = time.monotonic() + 15
                     current = service._store(pid).load().runs[-1]
+                    while not current.completed_fragment_refs and time.monotonic() < deadline:
+                        time.sleep(0.02)
+                        current = service._store(pid).load_run(current.run_id, include_plan=False)
                     assert current.completed_fragment_refs
                     viewer = next(
                         row for row in current.artifacts if row.kind == "dfm_viewer"
@@ -375,9 +382,12 @@ def test_reference_wall_review_unlocks_only_its_g_and_resumes_the_same_native_ru
                     for item in params["items"]
                     for geometric_id in item["geometric_ids"]
                 )
-            return original_call(pid, method, params)
+                return submit(params)
 
-        monkeypatch.setattr(service.geometry_sessions, "call", observe_call)
+            with original_batch(pid, cancellation) as submit:
+                yield observe_submit
+
+        monkeypatch.setattr(service.geometry_sessions, "measurement_batch", observe_batch)
         original_wait = service.geometry_sessions.wait_job
 
         def incomplete_batch(*args, **kwargs):

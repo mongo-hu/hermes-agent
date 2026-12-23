@@ -318,7 +318,7 @@ def test_running_shutdown_preserves_explicit_cancel_and_never_relabels_exit_fail
         if unexpected:
             raise RuntimeError("transport closed during shutdown")
         raise DFMError("run_cancelled", "Private worker stopped")
-    monkeypatch.setattr("tools.dfm.runtime.jobs.require_saved_review", stop)
+    monkeypatch.setattr("tools.dfm.project.manifest.require_saved_review", stop)
     manager._execute(manifest.project_id, run.run_id, object(), token)
     persisted = store.load().runs[0]
     assert persisted.status is (RunStatus.CANCELLED if user_cancel else RunStatus.RUNNING)

@@ -13,14 +13,19 @@ from copy import deepcopy
 from dataclasses import dataclass, fields, is_dataclass, replace
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Callable, Iterator
+from typing import Callable, Iterator, Literal, TypeVar, overload
 from uuid import uuid4
 
-from ..contracts import MANIFEST_SCHEMA_VERSION, ProjectManifest, RunRecord, FeatureRecord, InputRecord
+from ..contracts import (
+    MANIFEST_SCHEMA_VERSION, FeatureRecord, GeometricFindingRecord, InputRecord,
+    PlanRecord, ProjectManifest, RunRecord, RunStatus,
+)
 from ..errors import DFMError, ManifestCommitError
+from .review_barrier import require_saved_review
 from . import journal
 
 
+_Projection = TypeVar("_Projection")
 _LOCKS_GUARD = threading.Lock()
 _LOCKS: dict[Path, threading.RLock] = {}
 _WINDOWS_REPLACE_ATTEMPTS = 6
@@ -83,6 +88,17 @@ class ExecutionProjectView:
     runs: list[RunRecord]
     capabilities: dict
     geometry_edits: list[dict]
+
+
+@dataclass(frozen=True)
+class ExecutionInputs:
+    """Detached, read-only inputs pinned to one executor and plan version."""
+    project_id: str
+    input_mode: str | None
+    inputs: list[InputRecord]
+    features: list[FeatureRecord]
+    plan_id: str | None
+    plan: PlanRecord | None
 
 
 @dataclass(frozen=True)
@@ -262,7 +278,16 @@ class ManifestStore:
             with self._process_lock():
                 return self._load_state_unlocked().manifest
 
-    def _read_projection(self, project: Callable[[ProjectManifest], dict], *, blocking=True) -> dict | None:
+    @overload
+    def _read_projection(self, project: Callable[[ProjectManifest], _Projection], *,
+                         blocking: Literal[True] = True) -> _Projection: ...
+
+    @overload
+    def _read_projection(self, project: Callable[[ProjectManifest], _Projection], *,
+                         blocking: bool) -> _Projection | None: ...
+
+    def _read_projection(self, project: Callable[[ProjectManifest], _Projection], *,
+                         blocking: bool = True) -> _Projection | None:
         """Run a trusted, pure internal projection; detach every returned value.
 
         The callback borrows committed state under the project lock and must
@@ -277,11 +302,14 @@ class ManifestStore:
         finally:
             self._lock.release()
 
-    def load_review_save_state(self) -> ReviewSaveState:
+    def load_review_save_state(self, *, include_groups: bool = True) -> ReviewSaveState:
         with self._lock:
             current = self._projection_state_unlocked().manifest
             failure = current.capabilities.get("review_save_failure")
-            return deepcopy(ReviewSaveState(current.review_groups,
+            # Save retries and legacy recovery must see the complete group set.
+            # Healthy read-only requests need only pending edits and the barrier.
+            groups = current.review_groups if include_groups or failure else []
+            return deepcopy(ReviewSaveState(groups,
                 [{"edit_id": row.get("edit_id"), "status": row.get("status")} for row in current.geometry_edits],
                 {"review_save_failure": failure} if failure else {}))
 
@@ -289,11 +317,64 @@ class ManifestStore:
         """Copy just one committed run; progress never needs the CAD snapshot."""
         with self._lock:
             state = self._projection_state_unlocked()
-            run = next((item for item in state.manifest.runs if item.run_id == run_id), None)
-            if run is None:
-                raise DFMError("run_not_found", "The DFM run was not found.", {"run_id": run_id})
+            run = self._select_run(state.manifest, run_id)
             selected = run if include_plan else replace(run, plan_snapshot=None)
         return deepcopy(selected)
+
+    def progress_run(self, run_id: str, *, notify: bool = False) -> RunRecord:
+        """Polling needs only scalars. Listener events also carry the last viewer."""
+        with self._lock:
+            current = self._projection_state_unlocked().manifest
+            run = self._select_run(current, run_id)
+            summary = deepcopy(replace(run, plan_snapshot=None, artifacts=[], completed_fragment_refs=[]))
+            # ArtifactRecord is frozen and contains only scalars. A detached
+            # list keeps counts and viewer links without cloning every record.
+            if notify:
+                return replace(summary, artifacts=list(run.artifacts),
+                               completed_fragment_refs=list(run.completed_fragment_refs))
+            return summary
+
+    @staticmethod
+    def _select_run(current, run_id):
+        run = next((item for item in current.runs if item.run_id == run_id), None)
+        if run is None:
+            raise DFMError("run_not_found", "The DFM run was not found.", {"run_id": run_id})
+        return run
+
+    def execution_reader(self, run_id: str, validate: Callable[[PlanRecord], None]):
+        """Private to a run. Recheck the save barrier on every read.
+
+        Committed state is copy-on-write. Only keep references to compare input
+        identities, never hand a borrowed feature/snapshot to the analyzer.
+        """
+        previous = None
+        inputs = features = snapshot = None
+
+        def read() -> ExecutionInputs:
+            nonlocal previous, inputs, features, snapshot
+            with self._lock:
+                current = self._projection_state_unlocked().manifest
+                run = self._select_run(current, run_id)
+            require_saved_review(current)
+            same_plan = (previous is not None and previous.plan_id == run.plan_id
+                         and snapshot is run.plan_snapshot)
+            if (same_plan and current.inputs is inputs and current.features is features
+                    and previous.input_mode == current.input_mode):
+                return previous
+            if same_plan:
+                plan = previous.plan
+            else:
+                plan = PlanRecord.from_dict(_copy_record(run.plan_snapshot, {})) if run.plan_snapshot else None
+                if plan is not None:
+                    validate(plan)
+            previous = ExecutionInputs(current.project_id, current.input_mode,
+                previous.inputs if current.inputs is inputs else _copy_record(current.inputs, {}),
+                previous.features if current.features is features else _copy_record(current.features, {}),
+                run.plan_id, plan)
+            inputs, features, snapshot = current.inputs, current.features, run.plan_snapshot
+            return previous
+
+        return read
 
     def _projection_state_unlocked(self) -> _CommittedState:
         try:
@@ -492,6 +573,62 @@ class ManifestStore:
                     "updated_at": updated.updated_at, "runs": [owned.to_dict()]}
                 self._commit_unlocked(state, updated, journal.encode(before, after), owned=True)
                 return selected
+
+    def commit_measurement(self, run_id, *, now, delta=None, job_id=None, plan_id=None,
+                           artifacts=(), completed_refs=(), findings=None, retired_ids=()):
+        """Journal one transport delta or one publication, without copying the CAD tree.
+
+        Later deltas can arrive while a previous publication is rendering.
+        Merge them under the same lock as the plan check and keep the existing
+        snapshot owned by the store. Only serialized changes enter the journal.
+        """
+        with self._lock, self._process_lock():
+            state = _cached_owned(self.path, self._state_signature()) or self._load_state_unlocked()
+            current = state.manifest
+            require_saved_review(current)
+            run = self._select_run(current, run_id)
+            if run.status not in {RunStatus.QUEUED, RunStatus.RUNNING}:
+                raise DFMError("run_cancelled", "An inactive Run cannot publish measurements.")
+            if delta is None and run.plan_id != plan_id:
+                return False
+            changes = {}
+            if delta is not None:
+                previous = next((a for a in run.artifacts if a.relative_path == delta.relative_path), None)
+                if previous is not None:
+                    if previous.sha256 != delta.sha256 or previous.size_bytes != delta.size_bytes:
+                        raise DFMError("artifact_identity_conflict", "A measurement delta changed after registration.")
+                    return True
+                # Do not change the progress base during a later RPC.
+                selected = replace(run, artifacts=[*run.artifacts, deepcopy(delta)],
+                                   heartbeat_at=now, external_job_id=job_id or run.external_job_id)
+            else:
+                owned = _copy_record(list(artifacts), {})
+                paths = {row.relative_path for row in owned}
+                pending = [row for row in run.artifacts if row.kind == "geometric_batch"
+                           and row.relative_path not in paths]
+                selected = replace(run, artifacts=owned + pending,
+                                   completed_fragment_refs=sorted(completed_refs), heartbeat_at=now)
+                if findings is not None:
+                    combined = {row.relative_path: row for row in current.artifacts}
+                    combined.update((row.relative_path, row) for row in owned)
+                    changes["artifacts"] = list(combined.values())
+                    ids = {item.finding_id for item in findings}
+                    changes["findings"] = [
+                        replace(item, status="stale", validity_status="stale", stale_reason="plan_replaced")
+                        if isinstance(item, GeometricFindingRecord) and item.finding_id in retired_ids else item
+                        for item in current.findings if item.finding_id not in ids
+                    ] + _copy_record(findings, {})
+            updated = replace(current, **changes, updated_at=now, revision=current.revision + 1,
+                              runs=[selected if item.run_id == run_id else item for item in current.runs])
+
+            def projection(document, item):
+                part = document.to_dict(fields={"revision", "project_id", "updated_at", *changes})
+                part["runs"] = [replace(item, plan_snapshot=None).to_dict()]
+                return part
+
+            event = journal.encode(projection(current, run), projection(updated, selected))
+            self._commit_unlocked(state, updated, event, owned=True)
+            return True
 
     def _commit_unlocked(self, state: _CommittedState, updated: ProjectManifest,
                          event: bytes, *, owned: bool = False) -> None:

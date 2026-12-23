@@ -84,12 +84,13 @@ def test_native_gap_height_catalog_rule_and_finding_share_one_physical_instance(
                                poll_interval_seconds=.02, idle_timeout_seconds=300,
                                max_sessions=1, memory_budget_mb=4096)
     calls, completed = [], []
-    native_call, native_wait = pool.call, pool.wait_job
+    native_call, native_wait = pool._call, pool.wait_job
 
-    def observe(project, method, params):
+    # Both direct RPCs and cancellable measurement_batch submissions pass here.
+    def observe(owned, method, params, **options):
         if method == "geometrics.compute":
             calls.append(params)
-        return native_call(project, method, params)
+        return native_call(owned, method, params, **options)
 
     def wait(project, job_id, **kwargs):
         result = native_wait(project, job_id, **kwargs)
@@ -97,7 +98,7 @@ def test_native_gap_height_catalog_rule_and_finding_share_one_physical_instance(
             completed.append(result)
         return result
 
-    pool.call, pool.wait_job = observe, wait
+    pool._call, pool.wait_job = observe, wait
     try:
         provider = OCCTCppFeatureRecognitionProvider(EXECUTABLE, session_pool=pool)
         discovery = provider.recognize(input_record, process="injection", facts={"pull_dir": [0, 0, 1]},

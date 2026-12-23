@@ -24,7 +24,6 @@ from ..analyzers.registry import AnalyzerRegistry
 from ..config import DFMConfig
 from ..contracts import (
     ArtifactRecord,
-    GeometricFindingRecord,
     PlanRecord,
     ProjectManifest,
     RunRecord,
@@ -46,9 +45,9 @@ from ..evidence import FieldEvidenceEngine
 from ..evaluation import EvaluationEngine
 from ..evaluation.engine import PartialEvaluations
 from ..findings import materialize_evaluated_findings
-from ..project.manifest import ManifestStore, ExecutionProjectView
+from ..project.manifest import ManifestStore, ExecutionInputs, ExecutionProjectView
 from ..project.workspace import DFMWorkspace
-from ..report_catalog import REPORT_FORMAT_VERSION, require_report_support
+from ..report_catalog import REPORT_FORMAT_VERSION, require_report_header, require_report_support
 from ..reporting.fact_runtime import CANDIDATE_KINDS, FACT_KINDS, FALLBACK_KINDS, SOURCE_FAILURE_CODES, choose_fact_fallback, generate_fact_candidate, input_identity
 from ..reporting.fact_interpretation import interpretation_context, validate_interpretation
 from ..reporting.html import materialize_html_runtime
@@ -127,6 +126,32 @@ class JobManager:
 
     def status(self, project_id: str, run_id: str) -> RunRecord:
         return overlay_progress(self.workspace.project_dir(project_id), self._store(project_id).load_run(run_id))
+
+    def check_report_version(self, project_id: str, run_id: str) -> None:
+        """Validate only the pinned catalog at entry, not meshes or report sources."""
+        store = self._store(project_id)
+
+        def header(current):
+            run = self._find_run(current, run_id)
+            if run.status is RunStatus.SUCCEEDED and any(a.kind == "report_html" for a in run.artifacts):
+                return None
+            plan = run.plan_snapshot or {}
+            metadata = plan.get("report_metadata")
+            if metadata is None:
+                return None
+            if not isinstance(metadata, dict):
+                raise DFMError("plan_report_metadata_invalid", "Report metadata must be an object.")
+            keys = ("contract_version", "report_format_version", "report_catalog", "source")
+            return ({key: metadata.get(key) for key in keys},
+                    plan.get("ontology_snapshot_id", ""), plan.get("ontology_snapshot_sha256", ""))
+
+        selected = store._read_projection(header)
+        if selected is not None:
+            require_report_header(*selected, supported_formats=self.SUPPORTED_REPORT_FORMATS)
+
+    def progress(self, project_id: str, run_id: str) -> RunRecord:
+        return overlay_progress(self.workspace.project_dir(project_id),
+                                self._store(project_id).progress_run(run_id))
 
     @classmethod
     def require_plan_report_support(cls, plan: PlanRecord) -> None:
@@ -914,7 +939,7 @@ class JobManager:
         ), float("inf")
 
     @staticmethod
-    def _plan_input_sha256(manifest: ProjectManifest | ExecutionProjectView, plan: PlanRecord | None) -> str:
+    def _plan_input_sha256(manifest: ProjectManifest | ExecutionProjectView | ExecutionInputs, plan: PlanRecord | None) -> str:
         if plan is None:
             return ""
         by_id = {item.input_id: item.sha256 for item in manifest.inputs}
@@ -937,26 +962,16 @@ class JobManager:
 
         return self._store(project_id).update_run(run_id, update)
 
-    def _execute(self, project_id: str, run_id: str, analyzer, token: CancellationToken) -> None:
-        current = self.status(project_id, run_id)
-        if current.status not in {RunStatus.QUEUED, RunStatus.RUNNING}:
-            return
-        # Outside the failure handler: a compatibility refusal must not rewrite
-        # an imported/newer Run as failed, or schedule a v1 replacement report.
-        self.require_report_support(current)
-        try:
-            self._replace_run(
-                project_id,
-                run_id,
-                lambda run: replace(
-                    run,
-                    status=RunStatus.RUNNING,
-                    updated_at=_utc_now(),
-                    heartbeat_at=_utc_now(),
-                    stage="starting",
-                    progress_percent=max(run.progress_percent, 1),
-                ),
-            )
+    def _measure(self, project_id, run_id, analyzer, token, current):
+        store = self._store(project_id)
+        read_inputs = store.execution_reader(run_id, self.require_plan_report_support)
+        buffer_factory = getattr(analyzer, "create_run_buffer", None)
+        buffer = buffer_factory() if buffer_factory and current.plan_snapshot else None
+        pending = None
+        # Only one publication may own the working documents at a time. The
+        # next window measures against memory while the previous one publishes.
+        # Drain before sealing, waiting for review, or propagating an error.
+        with ThreadPoolExecutor(max_workers=1, thread_name_prefix="dfm-publish") as publisher:
             completed_fragment_refs = set(current.completed_fragment_refs)
             checked_by_path = {item.relative_path: item for item in current.artifacts}
             published_plan_id = None
@@ -965,15 +980,11 @@ class JobManager:
             published_finding_ids = None
             while True:
                 token.raise_if_cancelled()
-                manifest = self._store(project_id).load_execution_context(run_id)
-                require_saved_review(manifest)
-                persisted_run = self._find_run(manifest, run_id)
-                self.require_report_support(persisted_run)
-                plan = (
-                    PlanRecord.from_dict(persisted_run.plan_snapshot)
-                    if persisted_run.plan_snapshot
-                    else None
-                )
+                if pending is not None and pending.done():
+                    published_plan_id, published_finding_ids, checked_by_path = pending.result()
+                    pending = None
+                manifest = read_inputs()
+                plan = manifest.plan
                 context = AnalyzerContext(
                     project_id,
                     self.workspace.project_dir(project_id),
@@ -981,9 +992,10 @@ class JobManager:
                     manifest.inputs,
                     run_id,
                     plan,
-                    lambda event, pinned=persisted_run.plan_id: self._record_event(
+                    lambda event, pinned=manifest.plan_id: self._record_event(
                         project_id, run_id, event, validated_plan_id=pinned),
                     frozenset(completed_fragment_refs),
+                    geometry_buffer=buffer,
                 )
                 input_sha256 = self._plan_input_sha256(manifest, plan)
                 ready_fragment_refs = (
@@ -996,10 +1008,12 @@ class JobManager:
                 )
                 pending_fragment_refs = ready_fragment_refs - completed_fragment_refs
                 if plan is not None and (plan.plan_fragments or plan.pending_inputs) and not pending_fragment_refs:
+                    if pending is not None:
+                        published_plan_id, published_finding_ids, checked_by_path = pending.result()
+                        pending = None
                     with self._lock:
-                        latest_run = self.status(project_id, run_id)
-                        self.require_report_support(latest_run)
-                        latest_plan = PlanRecord.from_dict(latest_run.plan_snapshot or {})
+                        manifest = read_inputs()
+                        latest_plan = manifest.plan
                         latest_ready = {
                             item.fragment_id
                             for item in latest_plan.active_plan_fragments(
@@ -1011,7 +1025,6 @@ class JobManager:
                         if token.finish_measurement():
                             return
                         plan = latest_plan
-                        manifest = self._store(project_id).load()
                         waiting = latest_plan.active_plan_fragments(statuses={"pending_review", "waiting_input", "needs_attention"})
                         if waiting or latest_plan.pending_inputs:
                             if published_plan_id != latest_plan.plan_id:
@@ -1021,7 +1034,8 @@ class JobManager:
                                 )
                                 published_plan_id = latest_plan.plan_id
                                 self._publish_batch(project_id, run_id, list(checked_by_path.values()),
-                                                    completed_fragment_refs, retired_findings)
+                                                    completed_fragment_refs, retired_findings,
+                                                    plan_id=plan.plan_id, token=token)
                             waiting_stage = plan_wait_details(latest_plan)["stage"]
                             parked = self._replace_run(
                                 project_id, run_id,
@@ -1067,11 +1081,18 @@ class JobManager:
                     artifacts = analyzer.run(context, token)
                     token.raise_if_cancelled()
                     if batch is not None:
-                        window.record(plan, batch, time.monotonic() - started)
+                        elapsed = time.monotonic() - started
+                        rpc = buffer.rpc_seconds if buffer is not None else elapsed
+                        window.record(plan, batch, rpc)
+                        logger.info("DFM measurement window run=%s fragments=%s rpc=%.3fs analyzer=%.3fs",
+                                    run_id, len(selected_fragment_refs), rpc, elapsed)
                 else:
                     self._advance_stage(
                         project_id, run_id, STAGE_OBJECTIVE_READY, 70
                     )
+                if pending is not None:
+                    published_plan_id, published_finding_ids, checked_by_path = pending.result()
+                    pending = None
                 for item in artifacts:
                     checked = self._validate_artifact(context.project_dir, item,
                         allow_cached_geometry=bool(plan is not None and plan.plan_fragments and analyzer.key == "occt_cpp"))
@@ -1091,28 +1112,67 @@ class JobManager:
                 completed_fragment_refs.update(selected_fragment_refs)
                 # A review/edit can replace the plan while this batch is running.
                 # Publish against the current plan, never revive its retired inputs.
-                latest_manifest = self._store(project_id).load_execution_context(run_id)
-                latest_run = self._find_run(latest_manifest, run_id)
-                self.require_report_support(latest_run)
-                plan = PlanRecord.from_dict(latest_run.plan_snapshot or {})
+                latest_manifest = read_inputs()
+                plan = latest_manifest.plan
                 if analyzer.key == "occt_cpp":
                     self._record_event(project_id, run_id, WorkerEvent(
                         1, "progress", stage="geometrics.batch.publish",
                         message=f"已完成 {len(completed_fragment_refs)} 个计划片段，正在更新规则结果和三维高亮",
-                    ), validated_plan_id=latest_run.plan_id)
-                retired_findings = self._refresh_partial_outputs(
-                    project_id, run_id, plan, checked_by_path, latest_manifest.features,
-                    token=token, completed_refs=completed_fragment_refs, partial=partial,
-                    previous_ids=published_finding_ids,
-                )
-                published_plan_id = plan.plan_id
+                    ), validated_plan_id=latest_manifest.plan_id)
                 token.raise_if_cancelled()
-                published_finding_ids = self._publish_batch(
-                    project_id, run_id, list(checked_by_path.values()), completed_fragment_refs, retired_findings)
+                args = (project_id, run_id, latest_manifest, checked_by_path, frozenset(completed_fragment_refs),
+                        partial, published_finding_ids, token)
+                if buffer is not None:
+                    pending = publisher.submit(self._publish_window, *args, snapshot=buffer.freeze())
+                else:
+                    published_plan_id, published_finding_ids, checked_by_path = self._publish_window(*args)
+            return replace(context, geometry_buffer=None), plan, checked_by_path
 
-            if token.finish_measurement():
+    def _publish_window(self, project_id, run_id, inputs, by_path, refs, partial, previous_ids,
+                        token, *, snapshot=None):
+        token.raise_if_cancelled()
+        plan = inputs.plan
+        if snapshot is not None:
+            started = time.monotonic()
+            result = snapshot.write(self.workspace.project_dir(project_id))
+            by_path[result.relative_path] = result
+            logger.info("DFM cumulative results run=%s rows=%s bytes=%s elapsed=%.3fs",
+                        run_id, len(snapshot.rows), result.size_bytes, time.monotonic() - started)
+        retired = self._refresh_partial_outputs(
+            project_id, run_id, plan, by_path, inputs.features, completed_refs=refs,
+            partial=partial, previous_ids=previous_ids, token=token)
+        published = self._publish_batch(project_id, run_id, list(by_path.values()), refs, retired,
+                                        plan_id=plan.plan_id, token=token)
+        if published is None:
+            # A review superseded the pinned plan during evaluation. Keep the
+            # immutable measurements, never publish findings for that old plan.
+            return None, previous_ids, by_path
+        return plan.plan_id, published, by_path
+
+    def _execute(self, project_id: str, run_id: str, analyzer, token: CancellationToken) -> None:
+        current = self.status(project_id, run_id)
+        if current.status not in {RunStatus.QUEUED, RunStatus.RUNNING}:
+            return
+        # Outside the failure handler: a compatibility refusal must not rewrite
+        # an imported/newer Run as failed, or schedule a v1 replacement report.
+        self.require_report_support(current)
+        try:
+            self._replace_run(
+                project_id,
+                run_id,
+                lambda run: replace(
+                    run,
+                    status=RunStatus.RUNNING,
+                    updated_at=_utc_now(),
+                    heartbeat_at=_utc_now(),
+                    stage="starting",
+                    progress_percent=max(run.progress_percent, 1),
+                ),
+            )
+            outcome = self._measure(project_id, run_id, analyzer, token, current)
+            if outcome is None or token.finish_measurement():
                 return
-            del partial
+            context, plan, checked_by_path = outcome
             # Report assembly needs semantic artifacts and observation provenance
             # from full snapshots; only the per-batch execution reads are narrow.
             manifest = self._store(project_id).load()
@@ -1271,11 +1331,12 @@ class JobManager:
                                  token: CancellationToken, completed_refs=None, partial=None, previous_ids=None):
         """Refresh conclusions even when a revised plan contains no runnable G."""
         started = time.monotonic()
-        # Progress events may already have published an incremental evaluation
-        # while the analyzer returns only the completed batch. Keep its source
-        # artifact in the same reference set before reading that evaluation.
-        for artifact in self.status(project_id, run_id).artifacts:
-            by_path.setdefault(artifact.relative_path, artifact)
+        token.raise_if_cancelled()
+        if partial is None or previous_ids is None:
+            # A resumed/legacy run can already have published working files.
+            for artifact in self._store(project_id).load_run(run_id, include_plan=False).artifacts:
+                if artifact.kind != "geometric_batch":
+                    by_path.setdefault(artifact.relative_path, artifact)
         artifacts = list(by_path.values())
         if not any(item.kind == "geometric_results" for item in artifacts):
             return set()
@@ -1302,38 +1363,25 @@ class JobManager:
                     project_id, run_id, len(completed_refs or ()), time.monotonic() - started)
         return prior
 
-    def _publish_batch(self, project_id, run_id, artifacts, completed_refs, retired_finding_ids=frozenset()) -> set[str]:
-        """Commit partial results and findings before waiting or final reporting."""
+    def _publish_batch(self, project_id, run_id, artifacts, completed_refs, retired_finding_ids, *,
+                       plan_id, token) -> set[str] | None:
+        """Publish only the current plan, preserving concurrent reviews and deltas."""
         started = time.monotonic()
-        require_saved_review(self._store(project_id).load_review_save_state())
-        findings = materialize_evaluated_findings(self.workspace.project_dir(project_id), artifacts)
-        finding_ids = {item.finding_id for item in findings}
-
-        def update(current):
-            require_saved_review(current)
-            selected_run = self._find_run(current, run_id)
-            if selected_run.status is RunStatus.CANCELLED:
-                raise DFMError("run_cancelled", "A cancelled Run cannot publish another batch.")
-            all_artifacts = {item.relative_path: item for item in current.artifacts}
-            all_artifacts.update({item.relative_path: item for item in artifacts})
-            runs = [replace(run, artifacts=artifacts, completed_fragment_refs=sorted(completed_refs),
-                            updated_at=_utc_now(), heartbeat_at=_utc_now())
-                    if run.run_id == run_id else run for run in current.runs]
-            if selected_run.analyzer_key == "occt_cpp" and self.config.geometry_measurement_timeout_seconds is not None:
-                # Keep resumable previews local to the run. Publishing partial
-                # findings could overwrite a previous run with the same IDs.
-                return replace(current, runs=runs, updated_at=_utc_now())
-            return replace(current, runs=runs, artifacts=list(all_artifacts.values()),
-                           findings=[replace(item, status="stale", validity_status="stale", stale_reason="plan_replaced")
-                               if isinstance(item, GeometricFindingRecord) and item.finding_id in retired_finding_ids else item
-                               for item in current.findings if item.finding_id not in finding_ids] + findings,
-                           updated_at=_utc_now())
-
-        self._store(project_id).update(update)
-        self._notify(run_id, self.status(project_id, run_id))
+        token.raise_if_cancelled()
+        store = self._store(project_id)
+        local = (self.config.geometry_measurement_timeout_seconds is not None
+                 and store.progress_run(run_id).analyzer_key == "occt_cpp")
+        findings = None if local else materialize_evaluated_findings(self.workspace.project_dir(project_id), artifacts)
+        token.raise_if_cancelled()
+        if not store.commit_measurement(run_id, now=_utc_now(), plan_id=plan_id,
+                artifacts=artifacts, completed_refs=completed_refs, findings=findings, retired_ids=retired_finding_ids):
+            return None
+        if run_id in self._listeners:
+            self._notify(run_id, overlay_progress(self.workspace.project_dir(project_id),
+                                                  store.progress_run(run_id, notify=True)))
         logger.info("DFM batch project=%s run=%s stage=batch_published completed_fragments=%s elapsed=%.2fs",
                     project_id, run_id, len(completed_refs), time.monotonic() - started)
-        return finding_ids
+        return {item.finding_id for item in findings or ()}
 
     @staticmethod
     def _materialize_result_manifest(
@@ -1736,8 +1784,9 @@ class JobManager:
     def _record_event(self, project_id: str, run_id: str, event: WorkerEvent, *, validated_plan_id=None) -> None:
         # _execute checked the pinned plan before entering this batch. A
         # replacement or an independent caller must pass the guard again.
-        progress_run = self._store(project_id).load_run(run_id, include_plan=False) if event.type == "progress" else None
-        if not validated_plan_id or progress_run is None or progress_run.plan_id != validated_plan_id:
+        store = self._store(project_id)
+        progress_run = store.progress_run(run_id, notify=run_id in self._listeners)
+        if not validated_plan_id or progress_run.plan_id != validated_plan_id:
             self.require_report_support(self.status(project_id, run_id))
         now = _utc_now()
         project_dir = self.workspace.project_dir(project_id)
@@ -1746,12 +1795,17 @@ class JobManager:
         with event_path.open("a", encoding="utf-8") as handle:
             handle.write(json.dumps(event.to_dict(), ensure_ascii=False) + "\n")
 
-        if progress_run is not None:
+        if event.type == "progress":
             updated = record_progress(project_dir, progress_run, event, now)
             self._notify(run_id, updated)
             return
 
         artifact = self._artifact_from_event(project_dir, run_id, event, now)
+        if artifact is not None and artifact.kind == "geometric_batch":
+            delta = self._validate_artifact(project_dir, replace(
+                artifact, artifact_id="artifact_" + Path(artifact.relative_path).stem))
+            store.commit_measurement(run_id, now=now, delta=delta, job_id=event.external_job_id)
+            return
 
         def update(run: RunRecord) -> RunRecord:
             if run.status not in {RunStatus.QUEUED, RunStatus.RUNNING}:

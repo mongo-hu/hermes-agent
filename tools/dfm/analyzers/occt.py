@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from dataclasses import dataclass, field
 from datetime import datetime, timezone
 import hashlib
 import json
@@ -165,10 +166,10 @@ def _geometric_record(
 def _write_result_json(path: Path, payload: dict) -> None:
     temporary = path.with_name(f".{path.name}.{uuid4().hex}.tmp")
     try:
-        temporary.write_text(
-            json.dumps(payload, ensure_ascii=False, separators=(",", ":"), allow_nan=False),
-            encoding="utf-8",
-        )
+        with temporary.open("w", encoding="utf-8") as stream:
+            stream.write(json.dumps(payload, ensure_ascii=False, separators=(",", ":"), allow_nan=False))
+            stream.flush()
+            os.fsync(stream.fileno())
         os.replace(temporary, path)
     finally:
         temporary.unlink(missing_ok=True)
@@ -301,7 +302,84 @@ def probe_geometry_executable(executable: str) -> dict[str, Any]:
         session.close()
 
 
+@dataclass(frozen=True)
+class GeometryPublication:
+    """Shallow snapshot. The measurement thread replaces rows, never mutates them."""
+    run_id: str
+    input_sha256: str
+    rows: tuple[GeometricResultRecord, ...]
+    model_scans: dict
+    automatic_results: dict
+    postprocessing: dict
+
+    def write(self, project_dir: Path) -> ArtifactRecord:
+        path = project_dir / "runs" / self.run_id / "artifacts" / "geometric_results.json"
+        size, digest = write_result_document(path, "geometric_results", {
+            "schema_version": 1, "contract_version": SESSION_CONTRACT,
+            "run_id": self.run_id, "input_sha256": self.input_sha256,
+            "results": [row.to_dict() for row in self.rows],
+            "model_scans": self.model_scans, "automatic_results": self.automatic_results,
+            "postprocessing": self.postprocessing,
+        })
+        return ArtifactRecord(artifact_id=f"artifact_{self.run_id}_geometric_results",
+            kind="geometric_results", relative_path=path.relative_to(project_dir).as_posix(),
+            media_type="application/json", created_at=_utc_now(), run_id=self.run_id,
+            size_bytes=size, sha256=digest)
+
+
+@dataclass
+class GeometryRunBuffer:
+    """Owned by one execution, including all its transport and publication windows."""
+    rows: dict = field(default_factory=dict)
+    model_scans: dict = field(default_factory=dict)
+    scan_files: dict = field(default_factory=dict)
+    automatic_results: dict = field(default_factory=dict)
+    postprocessing: dict = field(default_factory=dict)
+    rpc_seconds: float = 0.0
+    identity: tuple[Path, str, str] | None = None
+
+    def open(self, path: Path, run_id: str, input_sha256: str) -> None:
+        key = (path, run_id, input_sha256)
+        if self.identity is not None:
+            if self.identity != key:
+                raise DFMError("geometric_result_invalid", "Cannot reuse another run's geometry buffer.")
+            return
+        if path.is_file():
+            try:
+                doc = read_result_document(path, "geometric_results")
+                if (doc.get("contract_version") != SESSION_CONTRACT or doc.get("run_id") != run_id
+                        or doc.get("input_sha256") != input_sha256 or not isinstance(doc.get("results"), list)):
+                    raise ValueError("result identity mismatch")
+                self.model_scans.update(doc.get("model_scans", {}))
+                self.automatic_results.update(doc.get("automatic_results", {}))
+                self.postprocessing.update(doc.get("postprocessing", {}))
+                for raw in doc["results"]:
+                    row = GeometricResultRecord.from_dict(raw)
+                    self.rows[_result_binding_key(row)] = row
+            except (OSError, TypeError, KeyError, ValueError, AttributeError) as exc:
+                raise DFMError("geometric_result_invalid", "The Run's existing Geometric results cannot be extended safely.",
+                               {"run_id": run_id}) from exc
+        self.identity = key
+
+    def write_delta(self, path: Path, snapshot_id: str, scan: dict | None, payload: dict) -> None:
+        """Only refer to an earlier, successfully written scan in this execution."""
+        previous = self.scan_files.get(snapshot_id)
+        if previous is not None and previous[0] == scan:
+            _write_result_json(path, {**payload, "snapshot_id": snapshot_id, "model_scan_ref": previous[1]})
+        else:
+            _write_result_json(path, {**payload, "snapshot_id": snapshot_id, "model_scan": scan})
+            self.scan_files[snapshot_id] = (scan, path.name)
+
+    def freeze(self) -> GeometryPublication:
+        if self.identity is None:
+            raise DFMError("geometric_result_invalid", "Geometry buffer was not opened.")
+        return GeometryPublication(self.identity[1], self.identity[2], tuple(self.rows.values()),
+                                   self.model_scans.copy(), self.automatic_results.copy(), self.postprocessing.copy())
+
+
 class OcctAnalyzer:
+    create_run_buffer = GeometryRunBuffer
+
     key = "occt_cpp"
     version = SESSION_CONTRACT
     supported_inputs = ("step",)
@@ -582,37 +660,15 @@ class OcctAnalyzer:
                 )
             )
         path = output_dir / "geometric_results.json"
-        results: list[GeometricResultRecord] = []
-        model_scans: dict[str, Any] = {}
-        automatic_results: dict[str, Any] = {}
-        postprocessing: dict[str, Any] = {}
-        if path.is_file():
-            try:
-                existing_payload = read_result_document(path, "geometric_results")
-                if (
-                    not isinstance(existing_payload, Mapping)
-                    or existing_payload.get("contract_version") != SESSION_CONTRACT
-                    or existing_payload.get("run_id") != context.run_id
-                    or existing_payload.get("input_sha256") != input_record.sha256
-                    or not isinstance(existing_payload.get("results"), list)
-                ):
-                    raise ValueError("result identity mismatch")
-                model_scans = dict(existing_payload.get("model_scans", {}))
-                automatic_results = dict(existing_payload.get("automatic_results", {}))
-                postprocessing = dict(existing_payload.get("postprocessing", {}))
-                results = [
-                    GeometricResultRecord.from_dict(item)
-                    for item in existing_payload["results"]
-                ]
-            except (OSError, TypeError, ValueError, json.JSONDecodeError) as exc:
-                raise DFMError(
-                    "geometric_result_invalid",
-                    "The Run's existing Geometric results cannot be extended safely.",
-                    {"run_id": context.run_id},
-                ) from exc
+        buffer = context.geometry_buffer or GeometryRunBuffer()
+        buffer.open(path, context.run_id, input_record.sha256)
+        buffer.rpc_seconds = 0.0
+        model_scans = buffer.model_scans
+        automatic_results = buffer.automatic_results
+        postprocessing = buffer.postprocessing
         scalar_artifacts: dict[str, ArtifactRecord] = {}
         batch_artifacts: list[ArtifactRecord] = []
-        results_by_binding = {_result_binding_key(record): record for record in results}
+        results_by_binding = buffer.rows
         processed = set(context.completed_plan_fragment_refs)
 
         while batch := next_geometric_batch(
@@ -639,6 +695,7 @@ class OcctAnalyzer:
             total = max(1, len(ready_ids))
             progress_range = (70 * len(processed & ready_ids) // total,
                               70 * len((processed | batch.fragment_refs) & ready_ids) // total)
+            rpc_start = time.monotonic()
             try:
                 external_job_id, completed = self._compute_batch(
                     context, cancellation, live_snapshot_id, items, include_scan=model_scan is None,
@@ -659,6 +716,7 @@ class OcctAnalyzer:
                     progress_range=progress_range,
                 )
                 model_scan = {"status": "deferred", "reason": exc.code, "detail": exc.message}
+            buffer.rpc_seconds += time.monotonic() - rpc_start
             if completed.get("snapshot_id") != live_snapshot_id:
                 raise DFMError(
                     "geometry_snapshot_conflict",
@@ -749,6 +807,7 @@ class OcctAnalyzer:
                 automatic_results[live_snapshot_id] = automatic
                 if stage_status is not None:
                     postprocessing[live_snapshot_id] = stage_status
+            batch_fields = []
             validation_started = next_update = time.monotonic()
             for index, raw in enumerate(raw_artifacts):
                 if context.event_sink is not None and time.monotonic() >= next_update:
@@ -809,20 +868,21 @@ class OcctAnalyzer:
                     size_bytes=artifact_path.stat().st_size,
                     sha256=artifact_sha256,
                 )
+                batch_fields.append(scalar_artifacts[artifact_id].to_dict())
 
             cancellation.raise_if_cancelled()
             incremental_path = (
                 output_dir / f"geometric_batch_{uuid4().hex[:16]}.incremental.json"
             )
-            _write_result_json(
-                incremental_path,
+            buffer.write_delta(
+                incremental_path, live_snapshot_id, model_scan,
                 {
                     "schema_version": 1,
                     "contract_version": SESSION_CONTRACT,
                     "run_id": context.run_id,
                     "input_sha256": input_record.sha256,
                     "fragment_refs": sorted(batch.fragment_refs),
-                    "model_scan": model_scan,
+                    "scalar_artifacts": batch_fields,
                     "automatic_results": automatic,
                     "postprocessing": stage_status,
                     "results": [item.to_dict() for item in batch_results],
@@ -843,7 +903,6 @@ class OcctAnalyzer:
                     sha256=hashlib.sha256(content).hexdigest(),
                 )
             )
-            results = list(results_by_binding.values())
             processed.update(batch.fragment_refs)
             if context.event_sink is not None:
                 context.event_sink(
@@ -856,32 +915,12 @@ class OcctAnalyzer:
                     )
                 )
 
-        result_size, result_sha256 = write_result_document(
-            path,
-            "geometric_results",
-            {
-                "schema_version": 1,
-                "contract_version": SESSION_CONTRACT,
-                "run_id": context.run_id,
-                "input_sha256": input_record.sha256,
-                "results": [item.to_dict() for item in results],
-                "model_scans": model_scans,
-                "automatic_results": automatic_results,
-                "postprocessing": postprocessing,
-            },
-        )
+        # A managed run writes a cumulative view only at publication boundaries.
+        # Direct analyzer clients still receive the complete standalone document.
+        cumulative = [] if context.geometry_buffer is not None else [buffer.freeze().write(context.project_dir)]
         return [
             *shared_artifacts,
-            ArtifactRecord(
-                artifact_id=f"artifact_{context.run_id}_geometric_results",
-                kind="geometric_results",
-                relative_path=path.relative_to(context.project_dir).as_posix(),
-                media_type="application/json",
-                created_at=_utc_now(),
-                run_id=context.run_id,
-                size_bytes=result_size,
-                sha256=result_sha256,
-            ),
+            *cumulative,
             *scalar_artifacts.values(),
             *batch_artifacts,
         ]

@@ -30,6 +30,7 @@ from tools.dfm.findings import materialize_evaluated_findings
 from tools.dfm.config import DFMConfig
 from tools.dfm.feature_recognition.occt_cpp import OCCTCppFeatureRecognitionProvider
 from tools.dfm.runtime.process import (
+    GeometrySession,
     GeometrySessionPool,
     geometry_capability_identity,
 )
@@ -634,7 +635,7 @@ def test_followup_confirmation_creates_a_new_manifest_without_rewriting_stage_re
 
 
 @pytest.mark.skipif(not EXECUTABLE, reason="DFM_GEOMETRY_E2E_EXECUTABLE is unset")
-def test_one_persistent_model_serves_discovery_and_direct_g_computation(tmp_path):
+def test_one_persistent_model_serves_discovery_and_direct_g_computation(tmp_path, monkeypatch):
     source = (
         Path(__file__).resolve().parents[2]
         / "fixtures"
@@ -667,15 +668,16 @@ def test_one_persistent_model_serves_discovery_and_direct_g_computation(tmp_path
     )
     calls = []
     methods = []
-    native_call = pool.call
+    # Both pool.call and cancellable measurement_batch submit through the session.
+    native_call = GeometrySession.call
 
-    def observe(project_id, method, params):
+    def observe(session, method, params, **kwargs):
         methods.append(method)
         if method == "geometrics.compute":
             calls.append(params)
-        return native_call(project_id, method, params)
+        return native_call(session, method, params, **kwargs)
 
-    pool.call = observe
+    monkeypatch.setattr(GeometrySession, "call", observe)
     try:
         discovery = OCCTCppFeatureRecognitionProvider(
             EXECUTABLE, session_pool=pool
@@ -762,7 +764,7 @@ def test_one_persistent_model_serves_discovery_and_direct_g_computation(tmp_path
             "direction_source": "user_confirmed",
         }
         # A confirmed main direction must not hide unresolved local ownership.
-        pending_job = native_call("project-v2", "geometrics.compute", {
+        pending_job = pool.call("project-v2", "geometrics.compute", {
             "snapshot_id": confirmed_scope["snapshot_id"],
             "items": [{"feature_id": wall.feature_id,
                        "geometric_ids": ["G_SCOPE_DRAFT_MIN"], "context": forming_context}],

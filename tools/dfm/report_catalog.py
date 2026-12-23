@@ -275,14 +275,18 @@ def require_report_support(
     A compatibility-only client passes ``supported_formats=()``.  Merely
     reading or serializing a plan must not invoke this execution guard.
     """
-    metadata = plan.report_metadata
+    require_report_header(plan.report_metadata, plan.ontology_snapshot_id, plan.ontology_snapshot_sha256,
+                          supported_formats=supported_formats)
+
+
+def require_report_header(metadata, snapshot_id, snapshot_sha256, *, supported_formats):
     if metadata is None:
         return
     if (metadata.get("contract_version") != REPORT_METADATA_VERSION
             or metadata.get("report_format_version") not in supported_formats):
         raise DFMError("report_version_unsupported", "This client cannot continue or regenerate the report format pinned by this plan.")
     catalog = metadata.get("report_catalog")
-    validate_report_catalog(catalog, snapshot_id=plan.ontology_snapshot_id, snapshot_sha256=plan.ontology_snapshot_sha256)
+    validate_report_catalog(catalog, snapshot_id=snapshot_id, snapshot_sha256=snapshot_sha256)
     if metadata.get("source") != catalog["source"]:
         raise DFMError("report_snapshot_mismatch", "Report metadata and catalog sources differ.")
 

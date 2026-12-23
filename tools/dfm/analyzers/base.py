@@ -12,6 +12,7 @@ from ..errors import DFMError
 
 if TYPE_CHECKING:
     from ..runtime.process import MeasurementJob
+    from .occt import GeometryRunBuffer
 
 
 @dataclass(frozen=True)
@@ -26,6 +27,7 @@ class AnalyzerContext:
     completed_plan_fragment_refs: FrozenSet[str] = frozenset()
     # Internal transport selection only; never sent as a Worker task/Check ID.
     selected_plan_fragment_refs: FrozenSet[str] | None = None
+    geometry_buffer: GeometryRunBuffer | None = None
 
 
 class CancellationToken:

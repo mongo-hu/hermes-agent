@@ -1,7 +1,7 @@
 ---
 title: "DFM 部署环境定义"
 status: implementation-reference
-updated: 2026-12-21
+updated: 2026-12-22
 type: deployment-guide
 ---
 
@@ -11,29 +11,36 @@ type: deployment-guide
 
 本文件只维护依赖、配置、启动与环境验证。总体流程在[主流程](dfm-main-workflow-explained.md)，常驻 Worker、单轮识别与分组确认的目标接入在[会话设计](dfm-geometric-session-contract.md)，不在此复制全流程图。
 
-当前随仓交付 Worker 3.4.2 / `dfm.geometry/v2` / bundle 2.14.0。客户端要求 `backend=occt`，随包构建指纹以 `39e3a8b04284` 开头。部署时整套更新 EXE、DLL 和 Schema。下文的 2.11.0、2.13.0 验收记录仅适用于历史构建。Schema 5 规则的几何门槛、外观分类和独立比较对象见[会话记录](dfm-geometric-session-contract.md)与[规则契约](dfm-rule-catalog-database-design.md)。PythonOCC 仅在选择内部参考后端时需要。
-
-随包构建提供 62 项几何指标，并声明 `review_approvals: true`。替换运行包后，重启仍在使用旧 Worker 的 Hermes 后台。若构建指纹变化，请重新生成计算计划。没有人工几何修改的项目可以重新识别，自动同步的主脱模方向会重新确认。已保存人工几何修改的项目需要保留原构建及恢复日志，避免丢失选面或方向修改。
-
-2026-12-07 薄钢报告及不等高侧壁修复已同步：开发构建、`out/install/hermes-subprocess` 与 Hermes 随仓目录均为指纹 `ed75bbd1ed538e12fa50fc8a29ebb42595b3549373d00546f2b20970884fcf2b`，版本仍为 3.4.2 / 2.13.0。完整运行包的 59 个文件逐一核对哈希，包含九类特征和六个正式薄钢 G。当前配置的 `dfm-geometry-exe/windows-x64/dfm-geometry.exe` 路径无需改变，重启 Hermes 后台及 Desktop 即可加载修复。旧项目应重新识别、确认并生成计划，不能静默恢复旧构建的审查快照。具体身份和验收见[薄钢核对](dfm-thin-steel-rule-alignment.md)。
-
-`available` 表示依赖与能力探测成功，不等于算法已获工程认证。不要将参考结果或旧 Capability 直接当作生产发布依据。
-
-> 2026-12-11 一般孔运行包已迁入：合并后的完整 59 文件已同步到 `dfm-geometry-exe/windows-x64`，保留正式孔芯五项及共享底厚兼容，增加一般孔指标。Worker 3.4.2 / bundle 2.13.0，构建指纹前缀 `7ea2f3228e14`。194 项消费端／真实联调与 22 项会话契约通过；随仓路径另复测 12 项通过（已计入前述覆盖范围）。身份、底厚模式、备份及重启说明见[一般孔指标接入](dfm-geometric-session-contract.md#一般孔指标按加强筋通用链路接入2026-12-11)。本次未强制重启现有后台。
-
 ## 1. 版本基线
 
-2026-11-27 基线记录（薄钢新构建差异见上文）：
+Windows 随仓运行包对应 OCCT Worker 提交 `aaaae50`，包含利用定模、动模属性确定薄钢测量方向的改动。多次开发构建都显示 `3.4.2`，请用 `dependency_fingerprint` 核对实际运行的版本。
 
-| 位置 | 实测或源码要求 | 用途 |
-| --- | --- | --- |
-| Hermes `tools/dfm/runtime/process.py` | 接受 bundle 2.11.0 / 2.13.0 | 旧安装可加载旧规则；新版语义和测量选项另按实际 capability 核验 |
-| Worker 当前安装输出 | 引擎 3.4.2 / bundle 2.13.0 | 随 EXE 交付同版 DLL、Schema 和许可证 |
-| Hermes `dfm-geometry-exe/windows-x64/dfm-geometry.exe` | 引擎 3.4.2 / bundle 2.13.0 | 安装输出 `bin/` 的文件放在该目录根部，`share/` 保持子目录；默认 executable 路径不变 |
+| 核对项 | 2026-12-22 随仓版本 |
+| --- | --- |
+| 引擎与通信协议 | `occt-dfm-geometry-3.4.2` · `dfm.geometry/v2` · `stdio-jsonrpc` |
+| Agent 的握手要求 | `backend=occt`，`schema_bundle_version=2.14.0` |
+| 能力清单 | 62 个几何指标，`review_approvals=true` |
+| 构建指纹 | `8cba299fcef65442a688f353ffafd3fcf4c2b80711789dea633c34392fab0991` |
+| EXE 的 SHA-256 | `6f609f289cda34cb346f8cccc0a05fcf7cae60caf9a533466200652c97de770a` |
 
-上述基线当时的 59 个安装输出曾与随包目录逐文件核对；EXE 的 SHA-256 为 `ae5f2566ca648fae8ab07c49a760ba49ec696cd8fb1b13b940e175db0ffd372c`，dependency fingerprint 为 `db9de905d51508025da20049de8006a2edc027a876f0818efd3ba9f4edbcfcfb`。这是历史验证身份，不代表当前随仓包或薄钢新构建。旧运行目录和已有项目不自动替换。安装包不再携带旧 `dfm-geometry-worker.exe` 及旧 gRPC `protocol/` 制品；当前外部链路使用 `dfm-geometry.exe` 的 stdio v2 会话。
+### Windows 本地启动前检查
 
-安装时交付完整目录中的 EXE、DLL 和 Schema；不能只把版本号或一个 EXE 替换掉。先验证独立安装目录，再修改 `dfm.geometry.executable` 并重启持有旧 Worker 的 Hermes 后台。详细构建与安装步骤由 Worker 仓库维护。
+在 Hermes 仓库根目录激活后台使用的 Python 环境，先运行 `python .\hermes dfm doctor`。查找 `External OCCT C++ executable`，把实际路径填入下方 `$exe`。示例使用与 Hermes 同级的 Worker 安装目录。
+
+```powershell
+$exe = '..\occt-worker\out\install\hermes-subprocess\bin\dfm-geometry.exe'
+$cap = & $exe capabilities | ConvertFrom-Json
+$cap | Select-Object engine_version, backend, contract_version, schema_bundle_version, dependency_fingerprint
+$cap.geometrics.Count
+(Get-FileHash -LiteralPath $exe -Algorithm SHA256).Hash
+```
+
+- 开发机配置了 `dfm.geometry.executable` 时，Hermes 优先使用该路径。若它仍指向旧 EXE，更新随仓目录不会改变这台机器运行的版本。
+- 使用随仓版本时，清空显式配置和 `DFM_GEOMETRY_EXE` 环境变量，或直接将 `dfm.geometry.executable` 设为 `dfm-geometry-exe/windows-x64/dfm-geometry.exe`。
+- 后台启动后会复用常驻 Worker。仅更新运行包时，重启持有旧进程的 Hermes 后台即可，无需重新构建 Desktop。新建分析后查看启动日志和 `occt_cpp: available`。健康检查只验证连接和能力，模型仍需单独验证。
+- 已有项目固定了构建指纹。升级前保留旧运行包和恢复日志。没有人工几何修订的项目可以重新识别、确认并生成新计划。有人工选面或方向修订时，先用原构建核实恢复状态。
+
+规则包 Schema 5 的几何门槛、外观分类和独立比较对象见[会话设计](dfm-geometric-session-contract.md)与[规则契约](dfm-rule-catalog-database-design.md)。PythonOCC 仅在选择内部参考后端时需要。
 
 ### 1.1 Hermes 与 PythonOCC 参考环境
 
@@ -69,7 +76,7 @@ Hermes 不链接或 vendoring C++ 内部库，只发现已构建的可执行程�
 | 几何通信 | EXE 能力、runtime/process.py 和 Worker schemas/session-v2.schema.json | contract_version=dfm.geometry/v2、schema_bundle_version、engine_version、dependency_fingerprint；与实际安装文件匹配 |
 | 显示与测量制品 | 实际 Artifact Schema、Manifest 和内容哈希 | 几何／网格身份、采样精度和制品版本，不混用三角形编号 |
 
-Agent 当前接受规则包 Schema 2/3/4/5；Schema 5 要求每条规则包含可空的 `evaluation_gate_json`，旧包不接受该字段。规则包版本不等于几何通信 v2。当前外部链路接受会话 bundle 2.11.0/2.13.0；逐面外观规则还要求 G 能力声明 `requires_annotations: ["appearance"]`，仅版本匹配不足以证明可执行。受审 `USES_OPERAND` 的 `minimum_schema_bundle_version` 和 `measurement_context` 分别核对实际 bundle 与该 G 的 context schema；缺失能力输出 unsupported，不回退到另一测量位置。方向、成型范围等运行上下文仍来自用户确认结果。BOSS 外根与孔底通过同一公开 G 的独立测量上下文分别判定，未知或不适用不转换为零。EXE、DLL 和 Schema 必须来自匹配的安装产物；正式规则身份及 `ontology_version` 的命名边界见[规则契约第 8、9 节](dfm-rule-catalog-database-design.md#8-发布物同步与运行绑定)。
+Agent 当前接受规则包 Schema 2/3/4/5；Schema 5 要求每条规则包含可空的 `evaluation_gate_json`，旧包不接受该字段。规则包版本不等于几何通信 v2。当前外部链路要求会话 bundle 2.14.0 和 `backend=occt`；逐面外观规则还要求 G 能力声明 `requires_annotations: ["appearance"]`，仅版本匹配不足以证明可执行。受审 `USES_OPERAND` 的 `minimum_schema_bundle_version` 和 `measurement_context` 分别核对实际 bundle 与该 G 的 context schema；缺失能力输出 unsupported，不回退到另一测量位置。方向、成型范围等运行上下文仍来自用户确认结果。BOSS 外根与孔底通过同一公开 G 的独立测量上下文分别判定，未知或不适用不转换为零。EXE、DLL 和 Schema 必须来自匹配的安装产物；正式规则身份及 `ontology_version` 的命名边界见[规则契约第 8、9 节](dfm-rule-catalog-database-design.md#8-发布物同步与运行绑定)。
 
 ## 2. 当前 Python 依赖
 
@@ -141,15 +148,22 @@ Chromium，不会创建报告。`dfm doctor` 的顶层 `ok` 仅反映配置与�
 - VS Code C/C++ 与 CMake Tools；
 - 与 MSVC ABI 匹配的 OCCT 构建或二进制发布物。
 
-`dfm-geometry` 独立项目典型命令：
+使用已配置好的 `session-v2` 构建目录时，在 OCCT Worker 仓库根目录的 Visual Studio 开发者 PowerShell 中执行。首次配置按 Worker 仓库的构建说明完成。
 
 ```powershell
-cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Debug
-cmake --build build
-ctest --test-dir build --output-on-failure
+$build = '.\out\build\session-v2'
+$install = '.\out\install\hermes-subprocess'
+cmake --build $build --config Release --target dfm-geometry dfm_geometry_tests
+if ($LASTEXITCODE) { throw 'Worker build failed' }
+ctest --test-dir $build -C Release --output-on-failure
+if ($LASTEXITCODE) { throw 'Worker tests failed' }
+cmake --install $build --config Release
+if ($LASTEXITCODE) { throw 'Worker install failed' }
+python .\scripts\format-json-contracts.py --export-capabilities "$install\bin\dfm-geometry.exe" --output "$install\share\dfm-geometry\schemas\geometry_capability_v1.json"
+if ($LASTEXITCODE) { throw 'Capability export failed' }
 ```
 
-实际 OCCT 路径、Toolchain 和 Preset 由 C++ 项目维护，不写死在 Hermes 配置中。
+安装前退出使用旧包的后台，备份原安装目录。发布到 Hermes 时，将 `bin` 内的 EXE 和 DLL 放入 `dfm-geometry-exe/windows-x64/`，完整保留 `share/` 下的 Schema 和许可证。用已安装的 EXE 导出能力清单，避免沿用其他构建的指纹。逐文件核对两个目录，并按第 1 节验证实际加载的 EXE。
 
 ### 3.3 Hermes 启动
 
@@ -162,7 +176,7 @@ npm run dev --workspace apps/desktop
 
 1. 在实际运行的 Hermes checkout 保存本地改动，再同步团队 `dfm-hermes-agent` 分支。完整保留 `dfm-geometry-exe/windows-x64` 内的 EXE、DLL、Schema 和许可证；本轮不要求重新编译 Worker，也未新增 Python/npm 依赖。
 2. 核对启动器、IDE、`HERMES_DESKTOP_HERMES_ROOT` 或桌面的远程后端地址是否仍指旧 checkout/服务；同一 `HERMES_HOME` 下核对 `dfm.geometry.executable` 和 `dfm.ontology.endpoint`。显式旧 EXE 路径会优先于新随包程序。
-3. 确认该档案中的分析和编辑已结束，包括等待人工输入的任务。正常关闭旧桌面和后台，冷备配置、规则缓存、聊天、工程、报告和原完整运行包。按原部署方式更新后台和桌面，开发环境需重新构建桌面。单独关闭桌面不会替换独立后台。
+3. 确认该档案中的分析和编辑已结束，包括等待人工输入的任务。正常关闭旧桌面和后台，冷备配置、规则缓存、聊天、工程、报告和原完整运行包。按原部署方式更新后台和桌面。仅替换 Worker 运行包时无需构建桌面。单独关闭桌面不会替换独立后台。
 4. 使用后台的同一 Python、同一 profile 执行 `python .\hermes dfm doctor --json`，核对实际 EXE、本页所列配套版本、所需 G 和 `html_report.ready`。仅缺少已有依赖时按第 2 节补齐，不要清空已有环境。
 5. 按下方步骤核对规则。`dfm_project` 的 `sync_ontology` 和 `ontology_status` 是后台工具操作。配置规则源后，本地缺少有效归档时会下载，随后默认每 300 秒检查一次。固定档案继续使用固定版本。
 6. 用新项目/新 Run 做一次 STEP 上传、分组确认、分析及 HTML 报告验收。已有 Run 固定原规则快照；跨 Worker 构建恢复旧会话会明确报 `geometry_recovery_dependency_changed`，不能承诺旧任务原地续跑。保留旧 profile/程序用于查阅，勿删除历史数据。
@@ -206,7 +220,7 @@ Windows 安装版若没有 `hermes` 命令，用原启动器的 Python。标准�
 
 识别结果合并使用 Worker 已声明的可选任务模式：对 `snapshots.merge` 发送顶层 `as_job: true`，等待过程中查询任务、续租并打印阶段、实际工作计数及耗时；恢复日志只记录成功的最终快照。重放合并时也使用任务模式。Worker 须同时具备真实工作进度记录、关系索引查重和正确错误传播的修复，不能只更新 Hermes。`snapshot_conflict: geometry_operation_timeout: ...` 属于旧版错误包装，实际是超时，不应反复按语义冲突重试。Hermes 的任务等待与 Worker 的“无进展／总时限”是不同预算；提高前者不会修复 Worker 的无进展误判。2026-12-10 起改用下文独立的 `request_timeout_seconds` 与 `job_timeout_seconds`，原 `timeout_seconds` 作为旧配置读取。此改动仅涉及 Python 后台和 Worker 运行包，Desktop 无需为此再次构建。
 
-2026-12-08 修复构建已同步到 `dfm-geometry-exe/windows-x64`；引擎仍显示开发版本 `3.4.2`，用构建指纹前缀 `63ec7f0d75eb` 区分之前的 `61992abb3bcd`。启动时应重启 Python 后台以加载任务模式的客户端代码。旧构建快照按现有恢复约束处理：仅有自动识别及主方向的项目可通过审核准备重新生成；保存了人工几何修订的项目不可直接清除恢复记录。`6_steel.stp` 独立验证识别全流程约 357 秒、合并约 23 秒，日志及运行包备份位于 `D:/workspace/Mold/work/dfm-merge-fix-20261208/`。
+2026-12-08 修复构建已同步到 `dfm-geometry-exe/windows-x64`；引擎仍显示开发版本 `3.4.2`，用构建指纹前缀 `63ec7f0d75eb` 区分之前的 `61992abb3bcd`。启动时应重启 Python 后台以加载任务模式的客户端代码。旧构建快照按现有恢复约束处理：仅有自动识别及主方向的项目可通过审核准备重新生成；保存了人工几何修订的项目不可直接清除恢复记录。`6_steel.stp` 独立验证识别全流程约 357 秒、合并约 23 秒。
 
 若 Desktop 显示 `DFM backend did not become ready`，先核对 `desktop.log` 中连接地址与后端 `agent.log` 的事件循环阻塞记录。2026-12-08 的实测中，9120 后端仍返回 HTTP 200，但 `/api/status` 响应约 18 秒，超过旧的 15 秒启动请求预算。线程栈同时定位到分析条件准备按条目重复深拷贝完整项目，现改为整批复用一次项目读取和因子／特征索引；项目缓存深拷贝移出全局缓存锁，仍保持调用方的数据隔离。启动探测单次最多 30 秒、总等待 120 秒，远程连接复查也使用 30 秒；普通业务 API 的默认超时不变。此修复需重启 Python 后台和 Desktop，不能只重启前端连接。
 
@@ -363,7 +377,7 @@ Agent 已将计划的 Feature/G 绑定校验改为索引查询，保留精确 co
 | 浏览器 | Chromium 实际打开独立网页及编辑器；页数、摘要统计、模型像素、薄钢高亮、WebP 证据及离线源哈希校验通过，无脚本异常 |
 | 小模型回归 | `gap.stp` 仍有 2 处物理薄钢区域，51 条未通过判定合并成 47 条展示问题；三维与 50 页报告可打开 |
 
-Worker 构建与 `out/install/hermes-subprocess/bin/dfm-geometry.exe` 一致，版本 `3.4.2`、bundle `2.13.0`、构建指纹 `3ce4d022cd1c1ac0ce15b690afe5ecfecf7f289dcc100b5367b8c6a9509d1c83`。本机配置已经指向该安装目录，重启 Hermes 后台加载 Python 修改及新进程；Desktop 无源码改动，不需要重新构建。
+当时的 Worker 构建与 `out/install/hermes-subprocess/bin/dfm-geometry.exe` 一致，版本 `3.4.2`、bundle `2.13.0`、构建指纹 `3ce4d022cd1c1ac0ce15b690afe5ecfecf7f289dcc100b5367b8c6a9509d1c83`。本机配置已经指向该安装目录，重启 Hermes 后台加载 Python 修改及新进程；Desktop 无源码改动，不需要重新构建。
 
 验证目录：`D:/workspace/Mold/work/dfm-full-e2e-20261214`。大模型报告位于 `workspace/projects/dfm_583e3116ef474299/runs/run_a0877e737ede4ea1/artifacts/report.html`，普通网页为同目录 `report-standalone.html`；完整结果与浏览器记录见 `large-report-verification.json`。原始指标 SHA-256 始终为 `d13f7019d0fbf215e7d62d3b109f5057a6ef8954774af8ddcd133a92a86bd072`。
 
@@ -421,6 +435,10 @@ Adapter 可执行，不代表 Django 发布、签名同步、生产认证或模�
 每次部署仍需验证：同一健康会话 STEP 只导入一次；分组确认后就绪分支先算；续租／查询／取消通道可用；改局部方向只失效相关结果；Viewer 与同版报告使用一致证据；重启后旧句柄显式失效。单轮版本实施后，还须验证所有类别在同轮形成审核快照、倒扣面与成型面分开、Worker 私有面索引同版且无删除残留、普通响应不携带该索引；不得沿用旧两轮演示结果宣称新方案通过。已有源码专项证据见会话文档第 10 节，不把 doctor 的 available 当作这些行为已在当前安装环境全部验收。
 
 ### 6.3 历史 Worker 安装验证
+
+2026-12-07 薄钢报告及不等高侧壁修复已同步：开发构建、`out/install/hermes-subprocess` 与 Hermes 随仓目录均为指纹 `ed75bbd1ed538e12fa50fc8a29ebb42595b3549373d00546f2b20970884fcf2b`，版本仍为 3.4.2 / 2.13.0。完整运行包的 59 个文件逐一核对哈希，包含九类特征和六个正式薄钢 G。当时配置的 `dfm-geometry-exe/windows-x64/dfm-geometry.exe` 路径无需改变，重启 Hermes 后台及 Desktop 即可加载修复。旧项目应重新识别、确认并生成计划，不能静默恢复旧构建的审查快照。具体身份和验收见[薄钢核对](dfm-thin-steel-rule-alignment.md)。
+
+> 2026-12-11 一般孔运行包已迁入：合并后的完整 59 文件已同步到 `dfm-geometry-exe/windows-x64`，保留正式孔芯五项及共享底厚兼容，增加一般孔指标。Worker 3.4.2 / bundle 2.13.0，构建指纹前缀 `7ea2f3228e14`。194 项消费端／真实联调与 22 项会话契约通过；随仓路径另复测 12 项通过（已计入前述覆盖范围）。身份、底厚模式、备份及重启说明见[一般孔指标接入](dfm-geometric-session-contract.md#一般孔指标按加强筋通用链路接入2026-12-11)。本次未强制重启现有后台。
 
 以下是 2026-10-28 的历史记录，不能用于证明 2.5.0 已安装或通过验收。Windows 开发验证目录为 D:/workspace/occt-worker/out/install/session-2.3.0-verification-20261028。该目录的 bin/dfm-geometry.exe、运行库及 share/dfm-geometry/schemas 一起交付；不能只复制 EXE。已从其它工作目录、仅包含 Windows/System32 和 Windows 的 PATH 运行公共会话契约 9 项及 Hermes 解析几何联调 5 项，均通过。具体命令及完整构建脚本见 Worker 会话文档第 8.10 节。
 

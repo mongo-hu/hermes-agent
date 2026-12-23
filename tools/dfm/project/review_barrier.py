@@ -16,7 +16,7 @@ EDIT_ACTIONS = frozenset({
 SAVE_FAILURES = (ManifestCommitError, ReviewSaveError)
 
 
-def reconcile_legacy_confirmation_failure(store, *, summary_only=False):
+def reconcile_legacy_confirmation_failure(store, *, summary_only=False, include_groups=True):
     """Recover only a provably committed confirmation misclassified by older code.
 
     Real failed/pending geometry intents and classified save failures are never
@@ -33,7 +33,7 @@ def reconcile_legacy_confirmation_failure(store, *, summary_only=False):
                      if group.status == "confirmed" for ref in group.target_refs}
         return set(identity[1]) <= confirmed
 
-    manifest = store.load_review_save_state() if summary_only else store.load()
+    manifest = store.load_review_save_state(include_groups=include_groups) if summary_only else store.load()
     if not recoverable(manifest):
         return manifest
 
