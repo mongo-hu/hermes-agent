@@ -125,7 +125,7 @@ class JobManager:
 
     def _checkpoint_project(self, project_id: str) -> None:
         try:
-            self._store(project_id).checkpoint()
+            self._store(project_id).flush_checkpoint()
         except OSError:
             # The business update is already committed in the recovery log.
             # Retrying housekeeping must not rerun valid geometry or fail HTML.

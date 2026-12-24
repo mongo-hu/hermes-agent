@@ -279,12 +279,25 @@ class ManifestStore:
         return None
 
     def checkpoint(self) -> ProjectManifest:
-        """Seal a workflow boundary without creating another logical revision."""
-        with self._lock:
-            with self._process_lock():
-                state = self._checkpoint_unlocked(self._load_state_unlocked())
-                _remember(self.path, self._state_signature(), state)
-                return state.manifest
+        """Seal a workflow boundary and return a detached snapshot."""
+        with self._lock, self._process_lock():
+            return _copy_record(self._checkpoint_current(), {})
+
+    def flush_checkpoint(self) -> None:
+        """Seal a workflow boundary when no caller needs a copy of the CAD tree."""
+        with self._lock, self._process_lock():
+            self._checkpoint_current()
+
+    def _checkpoint_current(self) -> ProjectManifest:
+        try:
+            state = _cached_owned(self.path, self._state_signature())
+        except OSError as exc:
+            raise DFMError("manifest_invalid", "The DFM project checkpoint is missing.") from exc
+        if state is None:
+            state = self._load_state_unlocked()
+        committed = self._checkpoint_unlocked(state)
+        _remember_owned(self.path, self._state_signature(), committed)
+        return committed.manifest
 
     def load(self) -> ProjectManifest:
         with self._lock:
@@ -497,7 +510,7 @@ class ManifestStore:
                     )
                 # Transform a detached input; even in-place edits cannot change
                 # the committed baseline needed by delta/recovery validation.
-                updated = transform(deepcopy(current))
+                updated = transform(_copy_record(current, {}))
                 if updated.project_id != current.project_id:
                     raise DFMError(
                         "manifest_invalid", "Project id cannot change during update."
@@ -509,7 +522,7 @@ class ManifestStore:
                 event = journal.encode(current.to_dict(fields=selected), updated.to_dict(fields=selected))
                 # Only changed fields require a new owned copy. Historical
                 # snapshots and unchanged geometry remain private and shared.
-                owned = replace(current, **{name: deepcopy(getattr(updated, name)) for name in changed})
+                owned = replace(current, **{name: _copy_record(getattr(updated, name), {}) for name in changed})
                 self._commit_unlocked(state, owned, event, owned=True)
                 return updated
 

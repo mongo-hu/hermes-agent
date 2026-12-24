@@ -246,3 +246,22 @@ def test_slow_project_copy_does_not_block_another_project_cache(tmp_path, monkey
         finally:
             release.set()
         assert slow.result(timeout=2).project_id == "slow-copy"
+
+
+def test_boundary_flush_skips_snapshot_copy_and_checkpoint_stays_detached(tmp_path, monkeypatch):
+    store = ManifestStore(tmp_path)
+    store.save(replace(project(), capabilities={"nested": [1, 2]}))
+    edited = store.update(lambda current: replace(current, name="revised"))
+    edited.capabilities["nested"].append(3)
+    with monkeypatch.context() as scoped:
+        def unexpected(*args):
+            pytest.fail("A flush should never detach the cached CAD tree")
+        scoped.setattr(module, "_copy_record", unexpected)
+        assert store.flush_checkpoint() is None
+    assert not store.journal_path.read_bytes()
+    snapshot = store.checkpoint()
+    snapshot.capabilities["nested"].append(4)
+    assert store.load().capabilities == {"nested": [1, 2]}
+    assert store.load().revision == edited.revision
+    module._STATES.pop(store.path, None)
+    assert store.load().name == "revised" and store.load().capabilities == {"nested": [1, 2]}
