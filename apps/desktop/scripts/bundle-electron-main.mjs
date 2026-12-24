@@ -50,6 +50,15 @@ await build({
 })
 console.log(`bundled ${mainOut}${isDev ? ' (dev)' : ''}`)
 
+await build({
+  entryPoints: [resolve(root, 'electron/dfm-json-reader.ts')],
+  bundle: true,
+  platform: 'node',
+  format: 'cjs',
+  target: 'node20',
+  outfile: resolve(distDir, 'dfm-json-reader.cjs')
+})
+
 // Bundle preload.ts → dist/electron-preload.js
 await build({
   entryPoints: [preloadEntry],

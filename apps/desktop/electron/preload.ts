@@ -54,6 +54,7 @@ contextBridge.exposeInMainWorld('hermesDesktop', {
   readFileDataUrl: (filePath, options) => ipcRenderer.invoke('hermes:readFileDataUrl', filePath, options),
   readFileText: filePath => ipcRenderer.invoke('hermes:readFileText', filePath),
   readJsonFile: filePath => ipcRenderer.invoke('hermes:readJsonFile', filePath),
+  readJsonChunk: (filePath, offset) => ipcRenderer.invoke('hermes:readJsonChunk', filePath, offset),
   selectPaths: options => ipcRenderer.invoke('hermes:selectPaths', options),
   writeClipboard: text => ipcRenderer.invoke('hermes:writeClipboard', text),
   saveImageFromUrl: url => ipcRenderer.invoke('hermes:saveImageFromUrl', url),

@@ -1,9 +1,9 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
 import {
-  Box3, BufferGeometry, Color, DirectionalLight, DoubleSide, EdgesGeometry,
+  Box3, BufferAttribute, BufferGeometry, Color, DirectionalLight, DoubleSide, EdgesGeometry,
   Float32BufferAttribute, Group, HemisphereLight, LineBasicMaterial, LineSegments,
   MathUtils, Matrix4, Mesh, MeshStandardMaterial, OrthographicCamera,
-  Quaternion, Raycaster, Scene, Sphere, SRGBColorSpace, Uint32BufferAttribute,
+  Quaternion, Raycaster, Scene, Sphere, SRGBColorSpace,
   Vector2, Vector3, WebGLRenderer
 } from 'three'
 
@@ -14,18 +14,14 @@ import { type DfmViewCommand, DfmViewCompass, type DfmViewCompassHandle, DfmView
 import { type CameraOrientation, fitOrthographicCamera, nearestStandardPose, orthographicVisibleHeight, resizeOrthographicCamera,
   setOrthographicVisibleHeight, standardCameraPose, updateOrthographicClipping } from './dfm-viewer-camera'
 import { createFocusIndex, selectionCameraPose } from './dfm-viewer-focus'
-import { type GeometryReference, mergeRenderScene, type RenderPrimitive,
-  type RenderTriangleReference, resolveGeometryRefFaceIndices, resolveTriangleRefPositions, type TopologyFace } from './dfm-viewer-geometry'
+import { type GeometryReference, type PreparedScene,
+  type RenderTriangleReference, resolveGeometryRefFaceIndices, resolveTriangleRefPositions } from './dfm-viewer-geometry'
 
 interface ViewerFeature { geometry_refs: GeometryReference[] }
 interface ViewerIssue { geometry_refs: GeometryReference[]; triangle_refs?: RenderTriangleReference[] }
-interface RenderSceneDocument {
-  primitives: RenderPrimitive[]
-  render_mesh_snapshot: { render_mesh_snapshot_id?: string; triangle_count: number }
-  schema_version: 2
-}
 
 interface SceneResources {
+  invalidate: () => void
   cancelMenu: () => void
   directionAxis: ReturnType<typeof createDirectionAxis>
   focus: (faces: ReadonlySet<number>) => void
@@ -53,7 +49,6 @@ export function ModelCanvas({
   pickedFaceIndex,
   selectedFaceIndices,
   formingScope,
-  topologyFaces,
   directionAxis,
   axisSelectable = true,
   onDirectionChange,
@@ -63,7 +58,7 @@ export function ModelCanvas({
 }: {
   activeFeatures: ViewerFeature[]
   activeIssue: ViewerIssue | null
-  document: RenderSceneDocument
+  document: PreparedScene
   fitRequest: number
   focusRequest: { sequence: number; faceIndices: number[] }
   onFacePick: (faceIndex: number) => void
@@ -77,7 +72,6 @@ export function ModelCanvas({
   onAxisSelected: () => void
   onObjectMenu: (faceIndex: number, point: CanvasMenuPoint) => void
   onDismissMenu: () => void
-  topologyFaces: TopologyFace[]
 }) {
   const hostRef = useRef<HTMLDivElement>(null)
   const compassRef = useRef<DfmViewCompassHandle>(null)
@@ -101,7 +95,7 @@ export function ModelCanvas({
   const issuePositions = useMemo(
     () =>
       resolveTriangleRefPositions(
-        document.primitives,
+        document,
         activeIssue?.triangle_refs,
         document.render_mesh_snapshot.render_mesh_snapshot_id
       ),
@@ -155,11 +149,11 @@ export function ModelCanvas({
     host.appendChild(renderer.domElement)
 
     const modelGroup = new Group()
-    const merged = mergeRenderScene(document.primitives, topologyFaces)
+    const merged = document.mesh
     const focusIndex = createFocusIndex(merged)
     const geometry = new BufferGeometry()
-    geometry.setAttribute('position', new Float32BufferAttribute(merged.positions, 3))
-    geometry.setIndex(new Uint32BufferAttribute(merged.indices, 1))
+    geometry.setAttribute('position', new BufferAttribute(merged.positions, 3))
+    geometry.setIndex(new BufferAttribute(merged.indices, 1))
     geometry.clearGroups()
 
     for (const faceGroup of merged.groups) {
@@ -211,7 +205,7 @@ export function ModelCanvas({
     const modelMesh = new Mesh(geometry, [normalMaterial, problemMaterial, featureMaterial, pickedMaterial])
     modelGroup.add(modelMesh)
 
-    const outline = new LineSegments(new EdgesGeometry(geometry, 24), edgeMaterial)
+    const outline = new LineSegments(new BufferGeometry().setAttribute('position', new BufferAttribute(document.outline, 3)), edgeMaterial)
     outline.renderOrder = 2
     modelGroup.add(outline)
     scene.add(modelGroup)
@@ -235,12 +229,35 @@ export function ModelCanvas({
     camera.position.copy(sphere.center).add(new Vector3(1.25, -1.55, 1.05).normalize().multiplyScalar(radius * 4))
     camera.lookAt(sphere.center)
 
-    const makeControls = (target: Vector3) => createDfmCameraControls(camera, renderer.domElement, target)
+    // Trackball uses staticMoving and applies deltas in its input handlers.
+    // Only focus interpolation needs another frame after a completed draw.
+    let frame: number | null = null
+    let inView = true
+    let disposed = false
+    let ready = false
+    let fitWhenVisible = false
+    const visible = () => !disposed && inView && !host.ownerDocument.hidden && !host.closest('[hidden]')
+    const invalidate = () => {
+      if (ready && frame === null && visible()) {frame = requestAnimationFrame(render)}
+    }
+    const visibilityChanged = () => {
+      if (visible()) {invalidate()}
+      else if (frame !== null) {
+        cancelAnimationFrame(frame)
+        frame = null
+      }
+    }
+    const makeControls = (target: Vector3) => {
+      const next = createDfmCameraControls(camera, renderer.domElement, target)
+      next.addEventListener('change', invalidate)
+
+      return next
+    }
 
     let controls = makeControls(sphere.center)
 
     const axisController = createDirectionAxis(scene, camera, renderer.domElement, controls, focusIndex,
-      (direction, origin) => directionChangeRef.current(direction, origin))
+      (direction, origin) => directionChangeRef.current(direction, origin), invalidate)
 
     axisController.update(directionRef.current)
 
@@ -250,6 +267,7 @@ export function ModelCanvas({
     const rebuildControls = () => {
       const target = controls.target.clone()
       controls.removeEventListener('start', cancelFocus)
+      controls.removeEventListener('change', invalidate)
       controls.dispose()
       controls = makeControls(target)
       controls.addEventListener('start', cancelFocus)
@@ -271,18 +289,24 @@ export function ModelCanvas({
     host.addEventListener('wheel', interruptAnimation, true)
 
     const resize = () => {
+      if (host.closest('[hidden]')) {return}
       const width = Math.max(host.clientWidth, 1)
       const height = Math.max(host.clientHeight, 1)
       resizeOrthographicCamera(camera, width / height)
       renderer.setSize(width, height, false)
       resizeDfmCameraControls(controls, camera, renderer.domElement)
+      if (fitWhenVisible) {
+        fitWhenVisible = false
+        fitOrthographicCamera(camera, controls.target, bounds)
+        rebuildControls()
+      }
+      invalidate()
     }
 
     const fit = () => {
       cancelFocus()
+      fitWhenVisible = true
       resize()
-      fitOrthographicCamera(camera, controls.target, bounds)
-      rebuildControls()
     }
 
     const animatePose = (pose: CameraOrientation, target = controls.target.clone(), height = (camera.top - camera.bottom) / camera.zoom) => {
@@ -293,6 +317,7 @@ export function ModelCanvas({
         distance: Math.max(camera.position.distanceTo(controls.target), radius * 4),
         fromHeight: (camera.top - camera.bottom) / camera.zoom, toHeight: height,
         fromTarget: controls.target.clone(), toTarget: target.clone(), up: pose.up.clone() }
+      invalidate()
     }
 
     const command = (action: DfmViewCommand) => {
@@ -310,10 +335,17 @@ export function ModelCanvas({
 
     const observer = new ResizeObserver(resize)
     observer.observe(host)
+    const intersection = typeof IntersectionObserver === 'undefined' ? null : new IntersectionObserver(entries => {
+      inView = entries[entries.length - 1].isIntersecting
+      visibilityChanged()
+    })
+    intersection?.observe(host)
+    host.ownerDocument.addEventListener('visibilitychange', visibilityChanged)
     fit()
 
     const faceGroups = new Map(merged.groups.map((faceGroup, index) => [faceGroup.faceIndex, index]))
     resourcesRef.current = {
+      invalidate,
       cancelMenu: () => canvasMenus.cancel(),
       directionAxis: axisController,
       command,
@@ -408,9 +440,15 @@ export function ModelCanvas({
     renderer.domElement.addEventListener('pointercancel', handlePointerCancel)
     renderer.domElement.addEventListener('pointerleave', handlePointerCancel)
 
-    let frame = 0
+    const lastRotation = new Quaternion(0, 0, 0, 0)
+    const lastTarget = new Vector3(NaN, NaN, NaN)
+    let lastZoom = NaN
+    const dataset = host.dataset
+    dataset.cameraProjection = 'orthographic'
 
-    const render = () => {
+    function render() {
+      frame = null
+      if (!visible()) {return}
       if (focusAnimation) {
         const t = window.matchMedia?.('(prefers-reduced-motion: reduce)').matches ? 1 : Math.min((performance.now() - focusAnimation.start) / 280, 1)
         const blend = t * t * (3 - 2 * t)
@@ -428,19 +466,31 @@ export function ModelCanvas({
         updateOrthographicClipping(camera, bounds)
       }
 
-      compassRef.current?.setCameraQuaternion(camera.quaternion)
-      host.dataset.cameraProjection = 'orthographic'
-      host.dataset.cameraDirection = JSON.stringify(camera.getWorldDirection(new Vector3()).toArray())
-      host.dataset.cameraTarget = JSON.stringify(controls.target.toArray())
-      host.dataset.cameraZoom = String(camera.zoom)
+      if (!lastRotation.equals(camera.quaternion)) {
+        lastRotation.copy(camera.quaternion)
+        compassRef.current?.setCameraQuaternion(camera.quaternion)
+        dataset.cameraDirection = JSON.stringify(camera.getWorldDirection(new Vector3()).toArray())
+      }
+      if (!lastTarget.equals(controls.target)) {
+        lastTarget.copy(controls.target)
+        dataset.cameraTarget = JSON.stringify(controls.target.toArray())
+      }
+      if (lastZoom !== camera.zoom) {
+        lastZoom = camera.zoom
+        dataset.cameraZoom = String(camera.zoom)
+      }
       renderer.render(scene, camera)
-      frame = requestAnimationFrame(render)
+      if (focusAnimation) {invalidate()}
     }
 
+    ready = true
     render()
 
     return () => {
-      cancelAnimationFrame(frame)
+      disposed = true
+      if (frame !== null) {cancelAnimationFrame(frame)}
+      host.ownerDocument.removeEventListener('visibilitychange', visibilityChanged)
+      intersection?.disconnect()
       observer.disconnect()
       host.removeEventListener('pointerdown', interruptAnimation, true)
       host.removeEventListener('wheel', interruptAnimation, true)
@@ -459,6 +509,7 @@ export function ModelCanvas({
 
       controls.dispose()
       controls.removeEventListener('start', cancelFocus)
+      controls.removeEventListener('change', invalidate)
       modelGroup.traverse(child => {
         if (child instanceof Mesh || child instanceof LineSegments) {
           child.geometry.dispose()
@@ -473,10 +524,11 @@ export function ModelCanvas({
       renderer.domElement.remove()
       resourcesRef.current = null
     }
-  }, [document, topologyFaces])
+  }, [document])
 
   useEffect(() => {
     resourcesRef.current?.directionAxis.update(directionAxis)
+    resourcesRef.current?.invalidate()
   }, [directionAxis, document])
 
   useEffect(() => {
@@ -496,6 +548,7 @@ export function ModelCanvas({
             ? 3
             : 0
     }
+    resources.invalidate()
   }, [featureFaces, originalFeatureFaces, pickedFaceIndex, problemFaces, selectedFaceIndices, formingScope, undercutFaces, document])
 
   useEffect(() => {
@@ -503,6 +556,7 @@ export function ModelCanvas({
 
     if (!resources) {return}
 
+    resources.invalidate()
     if (resources.formingOutline) {
       resources.modelGroup.remove(resources.formingOutline)
       resources.formingOutline.geometry.dispose()
@@ -546,6 +600,7 @@ export function ModelCanvas({
       return
     }
 
+    resources.invalidate()
     if (resources.issueOverlay) {
       resources.modelGroup.remove(resources.issueOverlay)
       resources.issueOverlay.geometry.dispose()
@@ -564,7 +619,7 @@ export function ModelCanvas({
     overlay.renderOrder = 3
     resources.modelGroup.add(overlay)
     resources.issueOverlay = overlay
-  }, [issuePositions])
+  }, [issuePositions, document])
 
   useEffect(() => {
     if (focusRequest.sequence > 0) {resourcesRef.current?.focus(new Set(focusRequest.faceIndices))}

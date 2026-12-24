@@ -69,6 +69,11 @@ declare global {
       readFileDataUrl: (filePath: string, options?: { purpose?: 'attachment' }) => Promise<string>
       readFileText: (filePath: string) => Promise<HermesReadFileTextResult>
       readJsonFile?: (filePath: string) => Promise<unknown>
+      readJsonChunk?: (filePath: string, offset: number | null) => Promise<{
+        bytes: ArrayBuffer
+        size: number
+        revision: string
+      }>
       selectPaths: (options?: HermesSelectPathsOptions) => Promise<string[]>
       writeClipboard: (text: string) => Promise<boolean>
       saveImageFromUrl: (url: string) => Promise<boolean>

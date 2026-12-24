@@ -1,8 +1,33 @@
 import { describe, expect, it } from 'vitest'
 
+import { prepareScene } from './dfm-prepare-scene'
 import { mergeRenderScene, resolveGeometryRefFaceIndices, resolveTriangleRefPositions } from './dfm-viewer-geometry'
 
 describe('resolveTriangleRefPositions', () => {
+  it('preserves primitive-local issue indices after packing and regrouping by face', () => {
+    const primitives = ['first', 'second'].map((primitive_id, z) => ({
+      primitive_id,
+      vertices: [[0, 0, z], [1, 0, z], [1, 1, z], [0, 1, z]],
+      triangles: [[0, 1, 2], [0, 2, 3]]
+    }))
+    const faces = [0, 1].map(triangle_id => ({
+      geometry_ref: { kind: 'face' as const, index: triangle_id + 1 },
+      triangle_refs: primitives.map(({ primitive_id }) => ({ primitive_id, triangle_id }))
+    }))
+    const scene = prepareScene({ schema_version: 2, primitives, render_mesh_snapshot: { triangle_count: 4 } },
+      { schema_version: 2, faces })
+    const refs = [
+      { primitive_id: 'second', triangle_id: 0, render_mesh_snapshot_id: 'mesh' },
+      { primitive_id: 'second', triangle_id: 0 },
+      { primitive_id: 'first', triangle_id: 1 },
+      { primitive_id: 'second', triangle_id: 1, render_mesh_snapshot_id: 'stale' },
+      { primitive_id: 'first', triangle_id: 2 }
+    ]
+    expect(resolveTriangleRefPositions(scene, refs, 'mesh')).toEqual(resolveTriangleRefPositions(primitives, refs, 'mesh'))
+    expect(Array.from(scene.mesh.triangleFaceIndices)).toEqual([1, 1, 2, 2])
+    expect(scene.outline.length).toBeGreaterThan(0)
+  })
+
   it('highlights exact failed triangles on the matching render snapshot', () => {
     const positions = resolveTriangleRefPositions(
       [{ primitive_id: 'face-9', triangles: [[0, 1, 2], [0, 2, 3]], vertices: [[0, 0, 0], [1, 0, 0], [1, 1, 0], [0, 1, 0]] }],

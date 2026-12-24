@@ -58,7 +58,8 @@ export function createDirectionAxis(
   element: HTMLElement,
   orbit: { enabled: boolean },
   focusIndex: FocusIndex,
-  onChange: (direction: [number, number, number], origin: [number, number, number]) => void
+  onChange: (direction: [number, number, number], origin: [number, number, number]) => void,
+  invalidate?: () => void
 ) {
   let currentOrbit = orbit
   const object = new Group()
@@ -94,6 +95,7 @@ export function createDirectionAxis(
 
   transform.addEventListener('dragging-changed', dragging)
   transform.addEventListener('objectChange', changed)
+  if (invalidate) {transform.addEventListener('change', invalidate)}
   const ray = new Raycaster()
   ray.params.Line = { threshold: length * 0.04 }
 
@@ -151,6 +153,7 @@ export function createDirectionAxis(
     dispose() {
       transform.removeEventListener('dragging-changed', dragging)
       transform.removeEventListener('objectChange', changed)
+      if (invalidate) {transform.removeEventListener('change', invalidate)}
       transform.detach()
       scene.remove(transform.getHelper(), object)
       transform.dispose()

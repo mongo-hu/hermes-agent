@@ -63,6 +63,7 @@ import {
   uninstallArgsForMode
 } from './desktop-uninstall'
 import { installEmbedReferer } from './embed-referer'
+import { readJsonArtifact, readJsonChunk } from './dfm-json'
 import { exportOpenReportPdf, prepareOpenReportSave } from './report-save'
 import { readDirForIpc } from './fs-read-dir'
 import { probeGatewayWebSocket } from './gateway-ws-probe'
@@ -7127,14 +7128,7 @@ ipcMain.handle('hermes:window:openDfmViewer', async (_event, manifestPath) => {
     if (!['dfm_viewer.json', 'dfm_discovery_viewer.json'].includes(path.basename(resolvedPath))) {
       return { ok: false, error: 'invalid_viewer_manifest' }
     }
-    const manifest = JSON.parse(await fs.promises.readFile(resolvedPath, 'utf8'))
-
-    if (
-      manifest?.contract_version !== 'hermes.dfm.viewer/v2' ||
-      typeof manifest.scene_path !== 'string' || !manifest.scene_path.trim() ||
-      typeof manifest.topology_path !== 'string' || !manifest.topology_path.trim() ||
-      !Array.isArray(manifest.issues)
-    ) {
+    if (!await readJsonArtifact(resolvedPath, true, TEXT_PREVIEW_SOURCE_MAX_BYTES)) {
       return { ok: false, error: 'invalid_viewer_manifest' }
     }
     createDfmViewerWindow(resolvedPath)
@@ -7702,19 +7696,8 @@ ipcMain.handle('hermes:readFileText', async (_event, filePath) => {
     await handle.close()
   }
 })
-ipcMain.handle('hermes:readJsonFile', async (_event, filePath) => {
-  // DFM 网格、拓扑和识别清单可能超过文本预览限额，完整读取后交给查看器。
-  // 保留路径、敏感文件及扩展名校验；通用文本预览继续使用自己的大小限制。
-  const { resolvedPath } = await resolveReadableFileForIpc(filePath, {
-    purpose: 'JSON artifact'
-  })
-
-  if (path.extname(resolvedPath).toLowerCase() !== '.json') {
-    throw new Error('JSON artifact path must end in .json')
-  }
-
-  return JSON.parse(await fs.promises.readFile(resolvedPath, 'utf8'))
-})
+ipcMain.handle('hermes:readJsonFile', (_event, filePath) => readJsonArtifact(filePath))
+ipcMain.handle('hermes:readJsonChunk', (_event, filePath, offset) => readJsonChunk(filePath, offset))
 
 ipcMain.handle('hermes:selectPaths', async (_event, options: any = {}) => {
   const properties = options?.directories ? ['openDirectory'] : ['openFile']
