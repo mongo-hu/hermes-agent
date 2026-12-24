@@ -9,14 +9,14 @@ not the whitelist of data allowed into the delivered HTML.
 from __future__ import annotations
 
 from datetime import datetime, timezone
-from dataclasses import replace
+from dataclasses import dataclass, replace
 import hashlib
 import json
 import os
 from pathlib import Path, PurePosixPath, PureWindowsPath
 import re
 import secrets
-from typing import Any
+from typing import Any, NamedTuple
 from uuid import uuid4
 
 from ..contracts import (
@@ -540,6 +540,52 @@ def read_report_input(project_dir: Path, artifact: ArtifactRecord, *,
     if _encoded({key: value for key, value in payload.items() if key not in _ENVELOPE_KEYS}) != _encoded(expected):
         raise _invalid("The report input is not the complete fixed source projection.")
     return payload
+
+
+class _FileSeal(NamedTuple):
+    relative_path: str
+    size_bytes: int
+    sha256: str
+
+
+@dataclass(frozen=True)
+class ValidatedReportInput:
+    """One job's validated projection. Never persisted or shared between runs."""
+
+    project: Path
+    artifact: ArtifactRecord
+    plan_id: str
+    plan_digest: bytes
+    files: tuple[_FileSeal, ...]
+
+    @classmethod
+    def validate(cls, project_dir: Path, artifact: ArtifactRecord, run: RunRecord) -> ValidatedReportInput:
+        payload = read_report_input(project_dir, artifact, run=run)
+        files = tuple(_FileSeal(row["relative_path"], row["size_bytes"], row["sha256"])
+                      for group in ("inputs", "sources") for row in payload[group])
+        return cls(project_dir.resolve(), artifact, payload["plan_id"],
+                   hashlib.sha256(_encoded(payload["plan_snapshot"])).digest(), files)
+
+    def recheck(self, project_dir: Path, artifact: ArtifactRecord, run: RunRecord) -> None:
+        if (self.project != project_dir.resolve() or self.artifact != artifact
+                or run.run_id != artifact.run_id or run.plan_id != self.plan_id
+                or hashlib.sha256(_encoded(run.plan_snapshot)).digest() != self.plan_digest):
+            raise _invalid("Validated report sources belong to another Run or Plan.")
+        _verified_bytes(project_dir, artifact, retain=False)
+        for source in self.files:
+            _verified_bytes(project_dir, source, retain=False)
+
+
+def recheck_render_input(project_dir: Path, artifact: ArtifactRecord, *, need_payload: bool):
+    """The parent has checked semantics. Reopen every sealed file across the process boundary."""
+    # Read the inventory from the verified envelope itself, never a separately
+    # supplied list of paths. Equal bytes imply the same validated projection.
+    payload = _decode(_verified_bytes(project_dir, artifact))
+    for group in ("inputs", "sources"):
+        for row in payload[group]:
+            source = _FileSeal(row["relative_path"], row["size_bytes"], row["sha256"])
+            _verified_bytes(project_dir, source, retain=False)
+    return payload if need_payload else None
 
 
 def materialize_report_input(project_dir: Path, manifest: ProjectManifest, run: RunRecord,

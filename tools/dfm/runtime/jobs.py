@@ -53,7 +53,7 @@ from ..reporting.fact_runtime import CANDIDATE_KINDS, FACT_KINDS, FALLBACK_KINDS
 from ..reporting.fact_interpretation import interpretation_context, validate_interpretation
 from ..reporting.html import materialize_html_runtime
 from ..reporting.result_assembler import materialize_result_reports
-from ..reporting.report_input import REPORT_INPUT_KIND, materialize_report_input, read_report_input
+from ..reporting.report_input import REPORT_INPUT_KIND, ValidatedReportInput, materialize_report_input
 from ..viewer import materialize_viewer_manifest
 from .objective_cache import ObjectiveOperationCache
 from .geometric_batches import PublicationWindow
@@ -726,7 +726,7 @@ class JobManager:
             paths.add(resolved)
         return [self._validate_artifact(project_dir, item) for item in candidates]
 
-    def _resolve_fact_fallback(self, project_id, run_id, original, input_artifact, facts, status: str, token):
+    def _resolve_fact_fallback(self, project_id, run_id, original, input_artifact, facts, status: str, token, validated):
         """Reuse pre-rendered fallback triple if present; otherwise render lazily from sealed facts."""
         kinds = FALLBACK_KINDS.get(status)
         if kinds and all(any(row.kind == kind for row in facts) for kind in kinds.values()):
@@ -737,7 +737,7 @@ class JobManager:
                 fallback_deadline = time.monotonic() + min(self.config.timeout_seconds, 120.0)
                 rows = generate_fact_candidate(
                     self.workspace.project_dir(project_id), original, input_artifact,
-                    deadline=fallback_deadline, cancellation=token,
+                    deadline=fallback_deadline, cancellation=token, validated=validated,
                     fallback_status=status, base_document=documents[0],
                 )
                 return self._validate_fact_candidates(self.workspace.project_dir(project_id), run_id, input_artifact, rows)
@@ -757,7 +757,7 @@ class JobManager:
         ai_enabled = self.config.report_ai_enabled and not recovering
         input_artifact = self._fixed_report_input(original)
         project_dir = self.workspace.project_dir(project_id)
-        read_report_input(project_dir, input_artifact, run=original)
+        validated = ValidatedReportInput.validate(project_dir, input_artifact, original)
         self._check_fact_commit(original, original, input_artifact, deadline, token)
         job_key = self._report_job_key(run_id)
         existing = [item for item in original.artifacts if item.kind in CANDIDATE_KINDS]
@@ -777,6 +777,7 @@ class JobManager:
             candidates = generate_fact_candidate(project_dir, original, input_artifact,
                                                   deadline=deadline, cancellation=token,
                                                   geometry_executable=self.config.geometry_executable,
+                                                  validated=validated,
                                                   ai_enabled=ai_enabled,
                                                   on_progress=on_fact_progress)
             candidates = self._validate_fact_candidates(project_dir, run_id, input_artifact, candidates)
@@ -803,7 +804,7 @@ class JobManager:
         final_deadline = deadline
         if not existing and ai_enabled:
             candidates, final_deadline = self._await_report_interpretation(
-                project_id, run_id, original, input_artifact, candidates, token)
+                project_id, run_id, original, input_artifact, candidates, token, validated)
         elif existing and any(row.kind == FALLBACK_KINDS["failed"]["html"] for row in candidates):
             candidates = choose_fact_fallback(candidates, "failed")
         final = [replace(item, kind={"report_fact_html": "report_html", "report_fact_pdf": "report_pdf"}.get(item.kind, item.kind))
@@ -819,7 +820,7 @@ class JobManager:
             persisted = self.status(project_id, run_id)
             facts = [row for row in persisted.artifacts if row.kind in CANDIDATE_KINDS]
             fallback_rows = self._resolve_fact_fallback(
-                project_id, run_id, original, input_artifact, facts, "timeout", token
+                project_id, run_id, original, input_artifact, facts, "timeout", token, validated
             )
             final = [replace(row, kind={"report_fact_html":"report_html", "report_fact_pdf":"report_pdf"}.get(row.kind, row.kind))
                      for row in fallback_rows]
@@ -897,7 +898,7 @@ class JobManager:
             window["wake"].set()
             return True
 
-    def _await_report_interpretation(self, project_id, run_id, original, source, facts, token):
+    def _await_report_interpretation(self, project_id, run_id, original, source, facts, token, validated):
         # Every operation after the fact registration (including context building,
         # model response, rendering, validation and commit) shares this deadline.
         deadline = time.monotonic() + self.config.report_ai_budget_seconds
@@ -917,7 +918,7 @@ class JobManager:
         def render():
             try:
                 rows = generate_fact_candidate(self.workspace.project_dir(project_id), original, source,
-                    deadline=deadline, cancellation=child_token,
+                    deadline=deadline, cancellation=child_token, validated=validated,
                     interpretation=window["submission"], base_document=window["document"])
                 rows = self._validate_fact_candidates(self.workspace.project_dir(project_id), run_id, source, rows)
                 with self._lock:
@@ -977,7 +978,7 @@ class JobManager:
             child_token.cancel()
         assert fallback_needed is not None
         return self._resolve_fact_fallback(
-            project_id, run_id, original, source, facts, fallback_needed, token
+            project_id, run_id, original, source, facts, fallback_needed, token, validated
         ), float("inf")
 
     @staticmethod

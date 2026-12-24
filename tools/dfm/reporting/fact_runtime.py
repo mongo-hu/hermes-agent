@@ -17,7 +17,7 @@ from uuid import uuid4
 from ..contracts import ArtifactRecord, RunRecord
 from ..errors import DFMError
 from .bounded_process import BoundedProcessCancelled, run_bounded
-from .report_input import read_report_input
+from .report_input import ValidatedReportInput, read_report_input, recheck_render_input
 
 
 FACT_KINDS = {"html": "report_fact_html", "pdf": "report_fact_pdf", "page_plan": "dfm_report_pages"}
@@ -124,7 +124,13 @@ def build_in_process(request: dict) -> dict:
             raise DFMError("report_candidate_invalid", "AI解读的事实来源已损坏。")
         return json.loads(raw)
 
-    payload = read_report_input(project_dir, artifact)
+    if request.get("validated_input") == artifact.sha256 and artifact.sha256:
+        payload = recheck_render_input(
+            project_dir, artifact,
+            need_payload=request.get("interpretation") is None and request.get("fallback_status") not in FALLBACK_KINDS,
+        )
+    else:
+        payload = read_report_input(project_dir, artifact)
     output_dir.mkdir(parents=True, exist_ok=False)
     include_black_pdf = bool(request.get("include_black_pdf", False))
     fallback_status = request.get("fallback_status")
@@ -175,9 +181,13 @@ def generate_fact_candidate(project_dir: Path, run: RunRecord, input_artifact: A
                             interpretation: dict | None = None,
                             base_document: ArtifactRecord | None = None,
                             fallback_status: str | None = None,
+                            validated: ValidatedReportInput | None = None,
                             on_progress=None) -> list[ArtifactRecord]:
     """Validate fixed inputs and build facts; no AI or mutable report state file."""
-    read_report_input(project_dir, input_artifact, run=run)
+    if validated is None:
+        read_report_input(project_dir, input_artifact, run=run)
+    else:
+        validated.recheck(project_dir, input_artifact, run)
     cancellation.raise_if_cancelled()
     remaining = deadline - time.monotonic()
     if remaining <= 0:
@@ -185,6 +195,7 @@ def generate_fact_candidate(project_dir: Path, run: RunRecord, input_artifact: A
     output_dir = project_dir / "runs" / run.run_id / "artifacts" / "report_candidates" / uuid4().hex
     request = {"project_dir": str(project_dir.resolve()), "output_dir": str(output_dir.resolve()),
                "input": input_artifact.to_dict(), "python_path": sys.path, "ai_enabled": ai_enabled}
+    request["validated_input"] = input_artifact.sha256
     # Private renderer process option only. Do not persist it in the report input or run.
     if geometry_executable:
         request["geometry_executable"] = geometry_executable

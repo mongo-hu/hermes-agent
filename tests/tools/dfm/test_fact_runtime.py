@@ -1,5 +1,7 @@
 """The renderer child cannot register mutable, foreign, or incomplete files."""
+from dataclasses import replace
 import json
+import os
 from pathlib import Path
 import subprocess
 import sys
@@ -108,3 +110,47 @@ def test_child_source_errors_keep_integrity_distinct_from_optional_render_failur
         fact_runtime.generate_fact_candidate(project, run, source,
             deadline=time.monotonic()+20, cancellation=CancellationToken())
     assert error.value.code == expected
+
+
+def test_verified_projection_stays_bound_to_plan_run_and_directory(managed_case, monkeypatch):
+    project, run, source = ready(managed_case)
+    verified = fact_runtime.ValidatedReportInput.validate(project, source, run)
+    monkeypatch.setattr(fact_runtime, "read_report_input", lambda *a, **kw: pytest.fail("duplicate validation"))
+
+    def capture(argv, **kwargs):
+        assert json.loads(kwargs["input"])["validated_input"] == source.sha256
+        return child_result(argv, **kwargs)
+
+    monkeypatch.setattr(fact_runtime, "run_bounded", capture)
+    fact_runtime.generate_fact_candidate(project, run, source, validated=verified,
+                                         deadline=time.monotonic() + 20, cancellation=CancellationToken())
+    for directory, current, artifact in [
+        (project.parent, run, source), (project, replace(run, plan_id="another"), source),
+        (project, replace(run, plan_snapshot={}), source), (project, replace(run, run_id="another"), source),
+        (project, run, replace(source, sha256="0" * 64)),
+    ]:
+        with pytest.raises(DFMError) as exc:
+            verified.recheck(directory, artifact, current)
+        assert exc.value.code == "report_input_invalid"
+
+
+@pytest.mark.parametrize("change", ["envelope", "input", "source"])
+def test_repeated_validation_detects_same_size_same_mtime_change(managed_case, change):
+    project, run, source = ready(managed_case)
+    verified = fact_runtime.ValidatedReportInput.validate(project, source, run)
+    payload = fact_runtime.recheck_render_input(project, source, need_payload=True)
+    assert payload == fact_runtime.read_report_input(project, source, run=run)
+    assert fact_runtime.recheck_render_input(project, source, need_payload=False) is None
+    path = project / {"envelope": source.relative_path, "input": payload["inputs"][0]["relative_path"],
+                      "source": payload["sources"][-1]["relative_path"]}[change]
+    stamp = path.stat()
+    data = path.read_bytes()
+    path.write_bytes(bytes([data[0] ^ 1]) + data[1:])
+    os.utime(path, ns=(stamp.st_atime_ns, stamp.st_mtime_ns))
+    with pytest.raises(DFMError) as parent:
+        verified.recheck(project, source, run)
+    assert parent.value.code == "report_input_invalid"
+    for need_payload in (True, False):
+        with pytest.raises(DFMError) as child:
+            fact_runtime.recheck_render_input(project, source, need_payload=need_payload)
+        assert child.value.code == "report_input_invalid"
