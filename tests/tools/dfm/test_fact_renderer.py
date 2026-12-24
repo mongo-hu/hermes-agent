@@ -2,12 +2,77 @@
 from __future__ import annotations
 
 from copy import deepcopy
+import hashlib
 import json
 from pathlib import Path
 
 import pytest
 
 from tools.dfm.reporting.fact_renderer import _validate_public_document, render_fact_document
+
+
+def test_offline_report_transfer_and_audit_are_scoped_to_one_page(tmp_path, monkeypatch):
+    from playwright.sync_api import Download, Locator, sync_playwright
+    from tools.dfm.reporting.fact_renderer import _delivery_bytes, _load_composed, VISIBLE_TEXT_SCRIPT
+
+    html = """<!doctype html><meta charset="utf-8"><style>
+        .dark .group {visibility:hidden} .dark .restore {visibility:visible}
+        .hidden {opacity:0}
+        </style><div id="reportPages"><div class="stage">
+        <details><summary>标题<b>摘要</b></summary><span>折叠正文</span></details>
+        <div class="hidden"><b>透明</b></div>
+        <div class="group">浅色<b class="restore">始终显示</b></div></div>
+        <div class="stage">第二页</div></div><script>window.loaded=true;</script>"""
+    transfer = tmp_path / "private"
+    transfer.mkdir()
+    data = "中文\r\n🙂" * 1024
+    digest = hashlib.sha256(data.encode()).hexdigest()
+
+    def unavailable(*args, **kwargs):
+        raise PermissionError("Restricted browser profile")
+
+    def stage(page, expected=digest):
+        page.evaluate("""([text, digest]) => {
+            window.__dfmDelivery=text;
+            window.reportRuntime={editor:{digest:async () => digest}};
+        }""", [data, expected])
+
+    with sync_playwright() as p:
+        browser = p.chromium.launch(headless=True, downloads_path=transfer)
+        try:
+            context = browser.new_context(service_workers="block", offline=True)
+            context.add_init_script("window.__DFM_HEADLESS_RENDER__ = true;")
+            context.route("**/*", lambda route: route.abort())
+            page = context.new_page()
+            _load_composed(page, html.encode(), transfer)
+            assert page.url == "https://dfm-report.invalid/"
+            assert page.evaluate("window.isSecureContext && !!crypto.subtle && !navigator.onLine")
+            assert page.evaluate("window.loaded && window.__DFM_HEADLESS_RENDER__ && !document.querySelector('input')")
+            assert not (transfer / "input.tmp").exists()
+            light = page.evaluate(VISIBLE_TEXT_SCRIPT)
+            assert "标题" in light["text"] and "摘要" in light["text"] and "浅色" in light["text"]
+            assert "透明" not in light["text"] and "折叠正文" not in light["text"]
+            assert light["blocks"][-1]["page"] == 2
+            page.evaluate("document.body.className='dark'")
+            dark = page.evaluate(VISIBLE_TEXT_SCRIPT)
+            assert "浅色" not in dark["text"] and "始终显示" in dark["text"]
+
+            stage(page)
+            assert _delivery_bytes(page, transfer) == data.encode()
+            assert page.evaluate("!window.__dfmURL && !window.__dfmDelivery")
+            stage(page, "0" * 64)
+            with pytest.raises(ValueError, match="bytes changed"):
+                _delivery_bytes(page, transfer)
+
+            # Unavailable temp files may use the original in-memory path.
+            monkeypatch.setattr(Locator, "set_input_files", unavailable)
+            monkeypatch.setattr(Download, "path", unavailable)
+            _load_composed(page, html.encode(), transfer)
+            assert page.evaluate(VISIBLE_TEXT_SCRIPT) == light
+            stage(page)
+            assert _delivery_bytes(page, transfer) == data.encode()
+        finally:
+            browser.close()
 
 
 def public_document(count: int = 1) -> dict:

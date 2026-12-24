@@ -11,6 +11,7 @@ import base64
 import json
 import re
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from typing import Any
 from time import monotonic
 
@@ -146,6 +147,97 @@ def _public_document(document: dict) -> dict:
     return public
 
 
+def _blank_report_page(page) -> None:
+    # The standard digest API needs a secure context. Fulfill this one
+    # navigation in memory, with the context offline and all other requests
+    # denied. Never navigate to a local file or start an HTTP server.
+    origin = "https://dfm-report.invalid/"
+    page.route(origin, lambda route: route.fulfill(
+        status=200, content_type="text/html", body="<!doctype html><body></body>"), times=1)
+    page.goto(origin, wait_until="domcontentloaded")
+
+
+def _load_composed(page, raw: bytes, transfer: Path) -> None:
+    """Give each layout its own offline page, even for large reports."""
+    from playwright.sync_api import Error as PlaywrightError
+
+    _blank_report_page(page)
+    source = transfer / "input.tmp"
+    try:
+        # Only an inert blank page receives the file. Read and detach it before
+        # running any report JS. A file:// navigation would grant a new origin.
+        with source.open("xb") as stream:
+            stream.write(raw)
+        page.evaluate("""() => {
+            const input = document.createElement('input');
+            input.type = 'file';
+            document.body.appendChild(input);
+        }""")
+        page.locator("input").set_input_files(source, timeout=30000)
+        length = page.evaluate("""async () => {
+            const input = document.querySelector('input'), file = input.files[0];
+            window.__dfmInput = await file.text();
+            input.remove();
+            return file.size;
+        }""")
+        with source.open("rb") as stream:
+            if length != len(raw) or hashlib.file_digest(stream, "sha256").digest() != hashlib.sha256(raw).digest():
+                raise ValueError("Report input changed during local transfer")
+        source.unlink()
+    except (OSError, PlaywrightError):
+        # Some service accounts cannot share a temporary file with Chromium.
+        # Only the transfer is retried. Never retry script, layout or audit failures.
+        _blank_report_page(page)
+        page.set_content(raw.decode("utf-8"), wait_until="domcontentloaded", timeout=30000)
+        return
+    page.evaluate("""() => {
+        const html = window.__dfmInput;
+        delete window.__dfmInput;
+        document.open(); document.write(html); document.close();
+    }""")
+    page.wait_for_load_state("domcontentloaded", timeout=30000)
+
+
+def _delivery_bytes(page, transfer: Path) -> bytes:
+    """Move the editor's exact serialization out of Chromium without a large JSON response."""
+    from playwright.sync_api import Error as PlaywrightError
+
+    meta = page.evaluate("""async () => {
+        const html = window.__dfmDelivery;
+        const digest = await window.reportRuntime.editor.digest(html);
+        const blob = new Blob([html], {type:'application/octet-stream'});
+        window.__dfmURL = URL.createObjectURL(blob);
+        return {size:blob.size, digest, url:window.__dfmURL};
+    }""")
+    try:
+        with page.expect_download(timeout=30000) as pending:
+            page.evaluate("""() => {
+                const a = document.createElement('a');
+                a.href = window.__dfmURL;
+                a.download = 'delivery.tmp';
+                a.click();
+            }""")
+        download = pending.value
+        if download.url != meta["url"] or not download.url.startswith("blob:"):
+            raise ValueError("Unexpected report download")
+        path = download.path().resolve()
+        if path.parent != transfer:
+            raise ValueError("Report download outside the private transfer directory")
+        data = path.read_bytes()
+        if len(data) != meta["size"] or hashlib.sha256(data).hexdigest() != meta["digest"]:
+            raise ValueError("Report bytes changed during local transfer")
+        return data
+    except (OSError, PlaywrightError):
+        # The original serialized value stays live until the transfer completes.
+        return page.evaluate("window.__dfmDelivery").encode("utf-8")
+    finally:
+        page.evaluate("""() => {
+            if (window.__dfmURL) URL.revokeObjectURL(window.__dfmURL);
+            delete window.__dfmURL;
+            delete window.__dfmDelivery;
+        }""")
+
+
 def render_fact_document(document: dict, output_dir: Path, *, page_plan: dict | None = None,
                          include_black_pdf: bool = True,
                          progress_callback=None) -> dict[str, Path]:
@@ -180,10 +272,11 @@ def render_fact_document(document: dict, output_dir: Path, *, page_plan: dict | 
         return re.sub("|".join(map(re.escape, values)), lambda match: values[match.group()], shell)
     try:
         from playwright.sync_api import sync_playwright
-        with sync_playwright() as p:
-            browser = p.chromium.launch(headless=True, timeout=15000)
+        with TemporaryDirectory(dir=output_dir) as private, sync_playwright() as p:
+            transfer = Path(private).resolve()
+            browser = p.chromium.launch(headless=True, timeout=15000, downloads_path=transfer)
             try:
-                context = browser.new_context(viewport={"width": 1280, "height": 900}, reduced_motion="reduce", service_workers="block")
+                context = browser.new_context(viewport={"width": 1280, "height": 900}, reduced_motion="reduce", service_workers="block", offline=True)
                 # Skip software SwiftShader WebGL mounting during server-side pagination
                 # and PDF export; serialized HTML still embeds full 3D viewer data/runtime.
                 context.add_init_script("window.__DFM_HEADLESS_RENDER__ = true;")
@@ -236,8 +329,8 @@ def render_fact_document(document: dict, output_dir: Path, *, page_plan: dict | 
                         measured_once = True
                         budget_audit.append({"bytes": size, "grade": deepcopy(candidate["report"].get("resource_grade"))})
                         return size
-                    composed = compose(candidate, _validate_public_document(candidate))
-                    composed_len = len(composed.encode("utf-8"))
+                    composed = compose(candidate, _validate_public_document(candidate)).encode("utf-8")
+                    composed_len = len(composed)
                     grade = candidate.get("report", {}).get("resource_grade") or {}
                     soft_lim = grade.get("soft_limit_bytes")
                     if (
@@ -254,8 +347,7 @@ def render_fact_document(document: dict, output_dir: Path, *, page_plan: dict | 
                     # set_content alone retains the old Window and its
                     # event handlers. A fresh document realm avoids stale
                     # ready flags and duplicate print/editor callbacks.
-                    page.goto("about:blank", wait_until="domcontentloaded")
-                    page.set_content(composed, wait_until="domcontentloaded", timeout=30000)
+                    _load_composed(page, composed, transfer)
                     page.wait_for_function("window.reportRuntime && (window.reportRuntime.interactiveReady || window.reportRuntime.error)", timeout=180000)
                     error = page.evaluate("window.reportRuntime.error")
                     if error or errors or requests:
@@ -335,8 +427,7 @@ def render_fact_document(document: dict, output_dir: Path, *, page_plan: dict | 
                     raise ValueError('Report-visible text contains internal provenance; see private visible-text-audit.json')
                 page.evaluate("window.reportRuntime.setTheme(false)")
                 page.locator("#pagePlan").evaluate("(node,value)=>node.textContent=value", _json(plan))
-                serialized = page.evaluate("() => { const html = window.__dfmDelivery; delete window.__dfmDelivery; return html }")
-                html_bytes = serialized.encode("utf-8")
+                html_bytes = _delivery_bytes(page, transfer)
                 if new_delivery_grade and document["report"]["resource_grade"]["delivery_bytes"] != len(html_bytes):
                     raise ValueError("Report bytes changed after fixed delivery budget measurement")
                 # Text-mode newline conversion on Windows would add bytes not
