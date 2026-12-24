@@ -72,6 +72,15 @@ model:
   #
 # max_tokens: 8192
 
+# For custom Chat Completions endpoints only. This selects the field name,
+# not the limit. Omit or use auto for normal host/model detection (including
+# GPT-6). Explicit choices also send caps supplied by auxiliary callers.
+# providers:
+#   my-gateway:
+#     base_url: https://gateway.example.com/v1
+#     key_env: MY_GATEWAY_API_KEY
+#     max_tokens_param: max_completion_tokens  # auto | max_tokens | max_completion_tokens
+
   # ── Custom request headers (optional) ─────────────────────────────────────
   #
   # default_headers: extra HTTP headers sent on every request to an

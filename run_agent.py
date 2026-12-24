@@ -1418,12 +1418,18 @@ class AIAgent:
         OpenAI-compatible endpoints. OpenRouter, local models, and older
         OpenAI models use 'max_tokens'.
 
-        The check is URL-first (api.openai.com / Azure / Copilot all use the
+        A configured endpoint override wins. Otherwise the check is URL-first
+        (api.openai.com / Azure / Copilot all use the
         new kwarg), then falls back to a model-name check so third-party
         OpenAI-compatible endpoints fronting those models are recognised —
         URL-only detection misses that case and silently sends the wrong
         kwarg, which the upstream model rejects with a 400.
         """
+        from hermes_cli.config import configured_max_tokens_param
+
+        override = configured_max_tokens_param(self.base_url, self.model, getattr(self, "provider", ""))
+        if override:
+            return {override: value}
         if (
             self._is_direct_openai_url()
             or self._is_azure_openai_url()

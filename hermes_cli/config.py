@@ -4714,7 +4714,7 @@ def _normalize_custom_provider_entry(
         "api_mode", "transport", "model", "default_model", "models",
         "context_length", "rate_limit_delay",
         "request_timeout_seconds", "stale_timeout_seconds",
-        "discover_models", "extra_body", "extra_headers",
+        "discover_models", "extra_body", "extra_headers", "max_tokens_param",
         "ssl_ca_cert", "ssl_verify",
     }
     for camel, snake in _CAMEL_ALIASES.items():
@@ -4835,6 +4835,16 @@ def _normalize_custom_provider_entry(
     discover_models = entry.get("discover_models")
     if isinstance(discover_models, bool):
         normalized["discover_models"] = discover_models
+
+    token_param = entry.get("max_tokens_param")
+    if token_param in ("max_tokens", "max_completion_tokens"):
+        normalized["max_tokens_param"] = token_param
+    elif token_param not in (None, "", "auto"):
+        _warn_once_per_provider(
+            provider_key, "invalid:max_tokens_param",
+            "Ignoring invalid max_tokens_param for %s; using automatic selection",
+            provider_key or "custom",
+        )
 
     extra_body = entry.get("extra_body")
     if isinstance(extra_body, dict):
@@ -4961,6 +4971,35 @@ def get_compatible_custom_providers(
         _append_if_new(entry)
 
     return compatible
+
+
+def configured_max_tokens_param(base_url: str, model: str = "", provider: str = "") -> Optional[str]:
+    """Resolve a Chat Completions token key for the actual request endpoint.
+
+    Runtime providers can collapse to 'custom'. Disambiguate shared URLs by
+    provider key or model, and fall back to automatic selection on ambiguity.
+    """
+    target = str(base_url or "").strip().rstrip("/")
+    if not target:
+        return None
+    matches = [
+        entry for entry in get_compatible_custom_providers()
+        if entry["base_url"].rstrip("/") == target
+        and entry.get("api_mode", "chat_completions") == "chat_completions"
+    ]
+    if not matches:
+        return None
+    name = str(provider or "").lower().removeprefix("custom:")
+    if name not in ("", "auto", "custom", "main"):
+        matches = [entry for entry in matches if name in (
+            entry.get("provider_key", "").lower(), entry["name"].lower(),
+        )]
+    if len(matches) > 1 and model:
+        specific = [entry for entry in matches if entry.get("model") == model
+                    or model in entry.get("models", {})]
+        matches = specific or matches
+    values = {entry.get("max_tokens_param") for entry in matches}
+    return values.pop() if len(values) == 1 else None
 
 
 def _coerce_ssl_verify(value: Any) -> Optional[bool]:

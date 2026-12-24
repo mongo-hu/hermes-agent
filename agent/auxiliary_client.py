@@ -103,7 +103,7 @@ OpenAI = _OpenAIProxy()  # module-level name, resolves lazily on call/isinstance
 from agent.credential_pool import load_pool
 from agent.model_metadata import MINIMUM_CONTEXT_LENGTH, get_model_context_length
 from agent.process_bootstrap import build_keepalive_http_client
-from hermes_cli.config import get_hermes_home
+from hermes_cli.config import configured_max_tokens_param, get_hermes_home
 from hermes_constants import OPENROUTER_BASE_URL
 from utils import base_url_host_matches, base_url_hostname, env_float, model_forces_max_completion_tokens, normalize_proxy_env_vars
 
@@ -5470,6 +5470,9 @@ def auxiliary_max_tokens_param(value: int, *, model: Optional[str] = None) -> di
     """
     custom_base = _current_custom_base_url()
     or_key = os.getenv("OPENROUTER_API_KEY")
+    override = configured_max_tokens_param(custom_base, model or "")
+    if override and not or_key and _read_nous_auth() is None:
+        return {override: value}
     # Use max_completion_tokens for direct OpenAI-compatible providers that reject
     # max_tokens on newer GPT-4o/o-series/GPT-5-style models.
     _custom_host = base_url_hostname(custom_base) or ""
@@ -6247,10 +6250,12 @@ def _build_call_kwargs(
             _provider_norm in {"nvidia", "nvidia-nim", "nim", "build-nvidia", "nemotron"}
             or base_url_host_matches(_effective_base, "integrate.api.nvidia.com")
         )
-        if (
-            _is_anthropic_compat_endpoint(provider, _effective_base)
-            or _is_nvidia_nim
-        ):
+        if _is_anthropic_compat_endpoint(provider, _effective_base):
+            kwargs["max_tokens"] = max_tokens
+        elif override := configured_max_tokens_param(_effective_base, model, provider):
+            # Explicit caps apply to sync, async and streaming requests alike.
+            kwargs[override] = max_tokens
+        elif _is_nvidia_nim:
             kwargs["max_tokens"] = max_tokens
 
     if tools:
