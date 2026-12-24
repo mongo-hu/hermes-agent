@@ -94,6 +94,21 @@ def test_issue_map_two_pass_merge_departing_leaders_and_zero_added_fields():
     assert dot1 <= 1e-6 and dot2 <= 1e-6
 
 
+def test_issue_map_dense_clusters_keep_original_candidate_order():
+    # Frozen placements from the exhaustive candidate search, including
+    # non-consecutive members whose leader is emitted only once.
+    points = [{"number": i + 1, "kind": "range", "anchor": [312 + i * 67 % 407, 266 + i * 43 % 261]}
+              for i in range(24)]
+    points[2]["anchor"] = [315, 267]
+    [(entries, markers, audit)] = partition_issue_map_block(list(reversed(points)))
+    assert entries == points
+    assert [m["label"] for m in markers if m.get("leader", True)] == [
+        [253.0, 227.5], [430.6, 263.4], [379.9, 400.8], [695.6, 406.8],
+        [765.5, 474.2], [739.8, 565.3], [241.0, 311.4],
+    ]
+    assert audit["group_count"] == 7 and audit["max_leader_source_px"] == 118.32
+
+
 def test_issue_map_balanced_partition_and_non_last_reduction_metadata():
     # 52 well-spaced points -> greedy [30, 22] (2 pages) -> balanced [26, 26], extra=0.
     pts_52 = [

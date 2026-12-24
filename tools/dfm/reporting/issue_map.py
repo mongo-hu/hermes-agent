@@ -353,7 +353,25 @@ def layout_issue_map_markers(
 
         opts = []
         seen = set()
+        # A candidate center moves at most 0.071 px when rounded. The leader
+        # ends inside the badge (plus 0.001 px rounding), and the angle
+        # penalty is non-negative. A strict bound preserves ties by angle.
+        pad = (hw if is_c else math.hypot(hw, hh)) + 0.1
+        centroid_pad = math.hypot(hw + anchor_box_pad, hh + anchor_box_pad)
+        member_pad = math.hypot(hw + 8, hh + 8)
         for dist in distances:
+            if len(opts) >= 220:
+                opts.sort(key=lambda item: item[2])
+                if dist - pad > opts[219][2]:
+                    break
+            # Triangle inequality rules out points outside this ring.
+            # Singletons are already covered by the wider centroid check.
+            radius = dist + 0.1
+            centers = [p for p in all_centroids if math.dist((ax, ay), p) <= radius + centroid_pad]
+            members = [p for i, p in all_member_pts
+                       if len(specs[i]["items"]) > 1 and math.dist((ax, ay), p) <= radius + member_pad]
+            nearby = [p for i, p in enumerate(all_centroids)
+                      if i != gi and math.dist((ax, ay), p) <= radius + ISSUE_MAP_ANCHOR_CLEARANCE_PX]
             for ang in angles:
                 cx = round(ax + dist * math.cos(ang), 1)
                 cy = round(ay + dist * math.sin(ang), 1)
@@ -366,12 +384,12 @@ def layout_issue_map_markers(
                     continue
                 if any(
                     abs(cx - oax) < hw + anchor_box_pad and abs(cy - oay) < hh + anchor_box_pad
-                    for oax, oay in all_centroids
+                    for oax, oay in centers
                 ):
                     continue
                 if any(
                     abs(cx - mpt[0]) < hw + 8.0 and abs(cy - mpt[1]) < hh + 8.0
-                    for _, mpt in all_member_pts
+                    for mpt in members
                 ):
                     continue
                 end = _box_entry((ax, ay), (cx, cy), hw, hh, is_c)
@@ -380,8 +398,7 @@ def layout_issue_map_markers(
                     continue
                 if any(
                     leader_hits_other_anchor(other, (ax, ay), end, ISSUE_MAP_ANCHOR_CLEARANCE_PX)
-                    for oi, other in enumerate(all_centroids)
-                    if oi != gi
+                    for other in nearby
                 ):
                     continue
                 seen.add(key)
@@ -421,18 +438,37 @@ def layout_issue_map_markers(
     for order in (order_mrv, order_big, order_ang):
         placed.clear()
         attempts = 0
+        # One cache per active placement, indexed by the later group and
+        # its candidate. Dropping a placement invalidates only its own row.
+        active: list[dict[int, bytearray]] = [{} for _ in order]
 
         def backtrack(pos: int) -> bool:
             nonlocal attempts
             if pos == len(order):
                 return True
             gi = order[pos]
-            for center, end, _ in candidates[gi]:
+            pairs = []
+            for depth in range(pos):
+                oi = order[depth]
+                oc, oe = placed[oi]
+                known = active[depth].get(gi)
+                if known is None:
+                    known = active[depth][gi] = bytearray(len(candidates[gi]))
+                pairs.append((known, oi, oc, oe))
+            for ci, (center, end, _) in enumerate(candidates[gi]):
                 attempts += 1
                 if attempts > 80000:
                     return False
-                if any(conflicts(gi, center, end, oi, oc, oe) for oi, (oc, oe) in placed.items()):
+                blocked = False
+                for known, oi, oc, oe in pairs:
+                    if not known[ci]:
+                        known[ci] = 2 if conflicts(gi, center, end, oi, oc, oe) else 1
+                    if known[ci] == 2:
+                        blocked = True
+                        break
+                if blocked:
                     continue
+                active[pos].clear()
                 placed[gi] = (center, end)
                 if backtrack(pos + 1):
                     return True
