@@ -43,6 +43,8 @@ def desktop(monkeypatch):
     monkeypatch.setattr(server, "_hermes_home", home)
     monkeypatch.setattr(server, "_get_db", lambda: db)
     monkeypatch.setattr(server, "_sessions", {})
+    # A title task can outlive its session and reach the next test's HTTP capture.
+    monkeypatch.setattr("agent.title_generator.maybe_auto_title", lambda *a, **k: None)
     monkeypatch.setattr(server, "_SlashWorker", MagicMock())
     monkeypatch.setattr(
         server, "_claim_active_session_slot", lambda *a, **k: (None, None)
