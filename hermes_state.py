@@ -4081,11 +4081,21 @@ class SessionDB:
 
             return best if best is not None else session_id
 
+    def last_message_id(self, session_id: str) -> int:
+        """Stable replay boundary, including messages that may be un-rewound."""
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT MAX(id) FROM messages WHERE session_id = ?", (session_id,)
+            ).fetchone()
+        return int(row[0] or 0)
+
     def get_messages_as_conversation(
         self,
         session_id: str,
         include_ancestors: bool = False,
         include_inactive: bool = False,
+        *,
+        after_id: int = 0,
     ) -> List[Dict[str, Any]]:
         """
         Load messages in the OpenAI conversation format (role + content dicts).
@@ -4115,8 +4125,8 @@ class SessionDB:
                 # after its tool response, breaking tool-call/response adjacency
                 # and triggering an HTTP 400 on replay. This matches get_messages
                 # — see c03acca50 for the original fix.
-                f"{active_clause} ORDER BY id",
-                tuple(session_ids),
+                f"{active_clause} AND id > ? ORDER BY id",
+                (*session_ids, after_id),
             ).fetchall()
 
         messages = []

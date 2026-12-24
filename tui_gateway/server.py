@@ -27,7 +27,7 @@ from hermes_cli.env_loader import load_hermes_dotenv
 from utils import is_truthy_value
 from tools.environments.local import hermes_subprocess_env
 from agent.replay_cleanup import sanitize_replay_history
-from tui_gateway import git_probe
+from tui_gateway import dfm_profile, git_probe
 from tui_gateway.transport import (
     StdioTransport,
     Transport,
@@ -1337,6 +1337,12 @@ def _start_agent_build(sid: str, session: dict) -> None:
         return
     lock = session.setdefault("agent_build_lock", threading.Lock())
     with lock:
+        if ready.is_set() and session.get("dfm_profile") and session.get("agent_error"):
+            # A broken profile at pre-warm must not poison the tab forever.
+            # Retry on demand, including after the user corrects .env/config.
+            ready.clear()
+            session["agent_error"] = None
+            session["agent_build_started"] = False
         if ready.is_set() or session.get("agent_build_started"):
             return
         session["agent_build_started"] = True
@@ -1379,7 +1385,9 @@ def _start_agent_build(sid: str, session: dict) -> None:
                     kw["session_id"] = resume_sid
                 kw["platform_override"] = _session_source(current)
                 resume_overrides = current.get("resume_runtime_overrides")
-                if isinstance(resume_overrides, dict) and resume_overrides:
+                if current.get("dfm_profile") and not current.get("model_override"):
+                    kw["dfm_runtime"] = dfm_profile.resolve(_load_cfg())
+                elif isinstance(resume_overrides, dict) and resume_overrides:
                     # Cold deferred resume: restore the full persisted runtime
                     # identity (model/provider/base_url/api_mode/reasoning/tier)
                     # exactly as the eager resume path's _stored_session_runtime_
@@ -1723,7 +1731,10 @@ def _ensure_session_db_row(session: dict) -> None:
     # so resume restores effort + fast too, not just the model name.
     override = session.get("model_override")
     override = override if isinstance(override, dict) else {}
-    row_model = str(override.get("model") or "").strip() or _resolve_model()
+    dfm_target = _dfm_target("desktop", profile_home) if session.get("dfm_profile") else None
+    row_model = str(override.get("model") or "").strip() or (
+        dfm_target[0] if dfm_target else _resolve_model()
+    )
     model_config: dict = {}
     for src_key, cfg_key in (
         ("model", "model"),
@@ -2182,6 +2193,18 @@ def _resolve_session_source(explicit: str | None) -> str:
 
 def _resolve_agent_platform(source: str | None) -> str:
     return _resolve_session_source(source)
+
+
+def _dfm_target(source, profile_home=None, row=None):
+    """Read the requested profile even on the fast, pre-build RPC path."""
+    if source != "desktop":
+        return None
+    token = set_hermes_home_override(str(profile_home)) if profile_home else None
+    try:
+        return dfm_profile.target(_load_cfg(), source, row)
+    finally:
+        if token is not None:
+            reset_hermes_home_override(token)
 
 
 def _config_model_target() -> tuple[str, str]:
@@ -3064,6 +3087,36 @@ def _apply_model_switch(
     }
 
 
+def _sync_dfm_agent(sid: str, session: dict) -> None:
+    """Re-resolve even for a warm tab. Never send via the old client on failure."""
+    old = session["agent"]
+    key = session["session_key"]
+    runtime = dfm_profile.resolve(_load_cfg())
+    agent = old
+    if not dfm_profile.matches(old, runtime, _load_reasoning_config(), _load_service_tier()):
+        agent = _make_agent(
+            sid, key, session_id=key, session_db=old._session_db,
+            platform_override="desktop", dfm_runtime=runtime,
+        )
+        agent.background_review_callback = getattr(old, "background_review_callback", None)
+        agent.memory_notifications = _load_memory_notifications()
+    if getattr(agent, "_dfm_prepared_key", None) != key:
+        dfm_profile.prepare_replay(session, agent, _runtime_model_config(agent))
+        agent._dfm_prepared_key = key
+    if agent is not old:
+        session["agent"] = agent
+        # A full old.close() would end the shared DB row and kill background
+        # DFM work that belongs to this same session.
+        old._end_session_on_close = False
+        if getattr(old, "client", None) is not None:
+            try:
+                old._close_openai_client(old.client, reason="dfm_profile_change", shared=True)
+            except Exception:
+                logger.debug("Could not release previous DFM client", exc_info=True)
+        _restart_slash_worker(sid, session)
+        _emit("session.info", sid, _session_info(agent, session))
+
+
 def _sync_agent_model_with_config(sid: str, session: dict) -> None:
     """Adopt a config.yaml model change at turn start, like gateways do per
     message. Sessions pinned with /model keep their choice; a failed switch
@@ -3071,6 +3124,9 @@ def _sync_agent_model_with_config(sid: str, session: dict) -> None:
     """
     agent = session.get("agent")
     if agent is None or session.get("model_override"):
+        return
+    if session.get("dfm_profile"):
+        _sync_dfm_agent(sid, session)
         return
     target = _config_model_target()
     if not target[0]:
@@ -3421,7 +3477,7 @@ def _session_info(agent, session: dict | None = None) -> dict:
         yolo = False
     info: dict = {
         "model": getattr(agent, "model", ""),
-        "provider": getattr(agent, "provider", ""),
+        "provider": getattr(agent, "_dfm_provider", None) or getattr(agent, "provider", ""),
         "reasoning_effort": reasoning_effort,
         "service_tier": service_tier,
         "fast": service_tier == "priority",
@@ -4468,6 +4524,8 @@ def _preview_restart_callbacks(parent: str, task_id: str) -> dict:
 
 def _reset_session_agent(sid: str, session: dict) -> dict:
     tokens = _set_session_context(session["session_key"])
+    home = session.get("profile_home")
+    home_token = set_hermes_home_override(home) if home else None
     try:
         # Preserve this session's chosen model AND reasoning across /new so a
         # reset doesn't silently revert to global config (or to a model
@@ -4479,6 +4537,11 @@ def _reset_session_agent(sid: str, session: dict) -> dict:
             old_reasoning = session.get("create_reasoning_override")
         if isinstance(old_reasoning, dict):
             reset_kw["reasoning_config_override"] = old_reasoning
+        if session.get("dfm_profile") and not session.get("model_override"):
+            reset_kw = {
+                "dfm_runtime": dfm_profile.resolve(_load_cfg()),
+                "session_db": getattr(session.get("agent"), "_session_db", None),
+            }
         new_agent = _make_agent(
             sid,
             session["session_key"],
@@ -4487,6 +4550,8 @@ def _reset_session_agent(sid: str, session: dict) -> dict:
             **reset_kw,
         )
     finally:
+        if home_token is not None:
+            reset_hermes_home_override(home_token)
         _clear_session_context(tokens)
     session["agent"] = new_agent
     session["config_model_seen"] = _config_model_target()
@@ -4634,6 +4699,7 @@ def _make_agent(
     reasoning_config_override: dict | None = None,
     service_tier_override: str | None = None,
     platform_override: str | None = None,
+    dfm_runtime: dict | None = None,
 ):
     from run_agent import AIAgent
 
@@ -4689,7 +4755,11 @@ def _make_agent(
     # Prefer a per-session model override (set by a prior in-session /model
     # switch) over global config/env resolution. Resume-time stored sessions may
     # also pass scalar model/provider/runtime knobs from the persisted DB row.
-    if isinstance(model_override, dict) and model_override.get("model"):
+    if dfm_runtime is not None:
+        runtime = dfm_runtime
+        model = runtime["model"]
+        system_prompt = dfm_profile.with_identity(system_prompt, runtime)
+    elif isinstance(model_override, dict) and model_override.get("model"):
         model = str(model_override.get("model") or "")
         requested_provider = model_override.get("provider") or provider_override or None
         override_base_url = model_override.get("base_url")
@@ -4740,7 +4810,7 @@ def _make_agent(
             "target_model": model or None,
         })
     _pr = _load_provider_routing()
-    return AIAgent(
+    agent = AIAgent(
         model=model,
         max_iterations=_cfg_max_turns(cfg, 90),
         provider=runtime.get("provider"),
@@ -4784,9 +4854,12 @@ def _make_agent(
         pass_session_id=is_truthy_value(os.environ.get("HERMES_TUI_PASS_SESSION_ID")),
         skip_context_files=is_truthy_value(os.environ.get("HERMES_IGNORE_RULES")),
         skip_memory=is_truthy_value(os.environ.get("HERMES_IGNORE_RULES")),
-        fallback_model=_load_fallback_model(),
+        fallback_model=None if dfm_runtime is not None else _load_fallback_model(),
         **_agent_cbs(sid),
     )
+    if dfm_runtime is not None:
+        agent._dfm_provider = runtime["profile_provider"]
+    return agent
 
 
 def _init_session(
@@ -5364,6 +5437,9 @@ def _(rid, params: dict) -> dict:
     # Only pin "fast" when explicitly requested; leaving it None lets the build
     # fall back to the profile default service tier rather than forcing normal.
     create_service_tier_override = "priority" if params.get("fast") else None
+    dfm_target = _dfm_target(source, profile_home) if not create_model else None
+    if dfm_target is not None:
+        create_reasoning_override = create_service_tier_override = None
 
     ready = threading.Event()
     now = time.time()
@@ -5393,6 +5469,7 @@ def _(rid, params: dict) -> dict:
             "inflight_turn": None,
             "last_active": now,
             "model_override": session_model_override,
+            "dfm_profile": dfm_target is not None,
             "create_reasoning_override": create_reasoning_override,
             "create_service_tier_override": create_service_tier_override,
             "parent_session_id": parent_session_id,
@@ -5438,12 +5515,12 @@ def _(rid, params: dict) -> dict:
                 "model": (
                     session_model_override.get("model")
                     if session_model_override
-                    else _resolve_model()
+                    else dfm_target[0] if dfm_target else _resolve_model()
                 ),
                 **(
                     {"provider": session_model_override["provider"]}
                     if session_model_override and session_model_override.get("provider")
-                    else {}
+                    else {"provider": dfm_target[1]} if dfm_target else {}
                 ),
                 "tools": {},
                 "skills": {},
@@ -5762,6 +5839,17 @@ def _(rid, params: dict) -> dict:
     profile_resume_cwd = str(found.get("cwd") or "").strip() or _profile_configured_cwd(
         profile_home
     )
+    source = _resolve_session_source(str(params.get("source") or "").strip() or None)
+    dfm_target = None if is_truthy_value(params.get("lazy", False)) else _dfm_target(
+        source, profile_home, found
+    )
+    # Only the local transcript includes turns before the last endpoint change.
+    replay_after = dfm_profile.replay_boundary(found) if dfm_target else 0
+
+    def _read_history():
+        if replay_after:
+            return db.get_messages_as_conversation(target, after_id=replay_after)
+        return db.get_messages_as_conversation(target)
 
     def _reuse_live_payload(sid: str, session: dict) -> dict:
         payload = _live_session_payload(
@@ -5772,6 +5860,12 @@ def _(rid, params: dict) -> dict:
             transport=current_transport() or _stdio_transport,
         )
         payload["resumed"] = target
+        if dfm_target and session.get("dfm_profile") and not (
+            session.get("running") or session.get("model_override")
+        ):
+            # Refresh the preview without rebuilding under the resume lock.
+            # The turn thread validates the complete route before dispatch.
+            payload["info"].update(model=dfm_target[0], provider=dfm_target[1])
         # A lazy watch session never owns a run loop, so its payload's running
         # flag is always False — overlay the child-run registry so a reconnecting
         # watch window keeps its busy indicator while the child is still mid-run.
@@ -5795,7 +5889,6 @@ def _(rid, params: dict) -> dict:
     # (resume_session_id keeps the upgrade on the stored conversation).
     if is_truthy_value(params.get("lazy", False)):
         sid = uuid.uuid4().hex[:8]
-        source = _resolve_session_source(str(params.get("source") or "").strip() or None)
         lease, limit_message = _claim_active_session_slot(
             target, live_session_id=sid, surface=source
         )
@@ -5859,7 +5952,6 @@ def _(rid, params: dict) -> dict:
     # session's persisted runtime identity, and is a real (upgradable) session.
     if not is_truthy_value(params.get("eager_build", False)):
         sid = uuid.uuid4().hex[:8]
-        source = _resolve_session_source(str(params.get("source") or "").strip() or None)
         lease, limit_message = _claim_active_session_slot(
             target, live_session_id=sid, surface=source
         )
@@ -5870,7 +5962,7 @@ def _(rid, params: dict) -> dict:
         _enable_gateway_prompts()
         try:
             db.reopen_session(target)
-            raw_history = db.get_messages_as_conversation(target)
+            raw_history = _read_history()
             display_history = db.get_messages_as_conversation(target, include_ancestors=True)
         except Exception as e:
             if lease is not None:
@@ -5884,7 +5976,7 @@ def _(rid, params: dict) -> dict:
         # Restore the model/provider/reasoning/tier this chat last used so the
         # deferred build (and the info below) match the eager path — without them
         # the build drops the provider ("No LLM provider configured").
-        overrides = _stored_session_runtime_overrides(found) or {}
+        overrides = {} if dfm_target else _stored_session_runtime_overrides(found) or {}
         model_override = overrides.get("model_override") or {}
         cwd = profile_resume_cwd or _default_session_cwd()
         record = _deferred_session_record(
@@ -5900,6 +5992,8 @@ def _(rid, params: dict) -> dict:
             model_override=overrides.get("model_override"),
             resume_runtime_overrides=overrides or None,
         )
+        record["dfm_profile"] = dfm_target is not None
+        record["dfm_replay_after"] = replay_after
         if (live := _claim_or_reuse_live(sid, target, record, lease)) is not None:
             return _ok(rid, _reuse_live_payload(*live))
 
@@ -5916,8 +6010,8 @@ def _(rid, params: dict) -> dict:
                 "messages": messages,
                 "info": _lazy_resume_info(
                     cwd,
-                    model=model_override.get("model") or "",
-                    provider=overrides.get("provider_override") or "",
+                    model=dfm_target[0] if dfm_target else model_override.get("model") or "",
+                    provider=dfm_target[1] if dfm_target else overrides.get("provider_override") or "",
                 ),
                 "inflight": None,
                 "running": False,
@@ -5932,7 +6026,6 @@ def _(rid, params: dict) -> dict:
     # _session_resume_lock across it would stall session.close on the main
     # dispatch thread (it's not a _LONG_HANDLER), blocking fast-path RPCs.
     sid = uuid.uuid4().hex[:8]
-    source = _resolve_session_source(str(params.get("source") or "").strip() or None)
     lease, limit_message = _claim_active_session_slot(
         target, live_session_id=sid, surface=source
     )
@@ -5944,7 +6037,7 @@ def _(rid, params: dict) -> dict:
     )
     try:
         db.reopen_session(target)
-        raw_history = db.get_messages_as_conversation(target)
+        raw_history = _read_history()
         display_history = db.get_messages_as_conversation(
             target, include_ancestors=True
         )
@@ -5967,7 +6060,10 @@ def _(rid, params: dict) -> dict:
             # resolve to the profile too. Runtime identity is restored from the
             # stored session row so switching chats does not inherit whatever
             # global model another chat last selected.
-            stored_runtime_overrides = _stored_session_runtime_overrides(found)
+            stored_runtime_overrides = (
+                {"dfm_runtime": dfm_profile.resolve(_load_cfg())}
+                if dfm_target else _stored_session_runtime_overrides(found)
+            )
             agent = _make_agent(
                 sid,
                 target,
@@ -6030,6 +6126,8 @@ def _(rid, params: dict) -> dict:
                 if init_home_token is not None:
                     reset_hermes_home_override(init_home_token)
             if sid in _sessions:
+                _sessions[sid]["dfm_profile"] = dfm_target is not None
+                _sessions[sid]["dfm_replay_after"] = replay_after
                 if stored_runtime_overrides.get("model_override") is not None:
                     _sessions[sid]["model_override"] = stored_runtime_overrides[
                         "model_override"
@@ -8680,6 +8778,13 @@ def _(rid, params: dict) -> dict:
                 ordinal = int(truncate_user_ordinal)
             except (TypeError, ValueError):
                 return _err(rid, 4004, "truncate_before_user_ordinal must be an integer")
+            boundary = session.get("dfm_replay_after", 0)
+            if boundary:
+                ordinal -= sum(
+                    m.get("role") == "user" for m in session.get("display_history_prefix", [])
+                )
+                if ordinal < 0:
+                    return _err(rid, 4018, "不能重发其他模型服务的历史消息，请直接输入新消息。")
             history = session.get("history", [])
             user_indices = [i for i, m in enumerate(history) if m.get("role") == "user"]
             # Reject out-of-range ordinals on BOTH ends. A negative value would
@@ -8690,9 +8795,21 @@ def _(rid, params: dict) -> dict:
             if ordinal < 0 or ordinal >= len(user_indices):
                 return _err(rid, 4018, "target user message is no longer in session history")
             truncated = history[: user_indices[ordinal]]
+            if boundary:
+                # Keep local-only rows with their original ids. Replacing the
+                # full transcript would either erase or re-expose those rows.
+                key = session["session_key"]
+                with _session_db(session) as db:
+                    if db is None:
+                        return _db_unavailable_error(rid, code=5008)
+                    recent = db.list_recent_user_messages(key, limit=len(user_indices) + 1)
+                    ids = [m["id"] for m in reversed(recent) if m["id"] > boundary]
+                    if len(ids) != len(user_indices):
+                        return _err(rid, 4018, "会话记录已变更，请重新打开会话。")
+                    db.rewind_to_message(key, ids[ordinal])
             session["history"] = truncated
             session["history_version"] = int(session.get("history_version", 0)) + 1
-            if (db := _get_db()) is not None:
+            if not boundary and (db := _get_db()) is not None:
                 try:
                     db.replace_messages(session["session_key"], truncated)
                 except Exception as exc:
@@ -9268,6 +9385,7 @@ def _run_prompt_submit(rid, sid: str, session: dict, text: Any) -> None:
     _emit("message.start", sid)
 
     def run():
+        nonlocal agent, history, history_version
         approval_token = None
         session_tokens = []
         home_token = None  # per-turn HERMES_HOME override for a resumed remote profile
@@ -9294,6 +9412,13 @@ def _run_prompt_submit(rid, sid: str, session: dict, text: Any) -> None:
             # re-running is a harmless no-op.)
             _wire_callbacks(sid)
             _sync_agent_model_with_config(sid, session)
+            if session.get("dfm_profile"):
+                # A config edit can replace the client and move old turns into
+                # the display-only prefix. Do not send the pre-sync snapshot.
+                agent = session["agent"]
+                with session["history_lock"]:
+                    history = list(session["history"])
+                    history_version = int(session.get("history_version", 0))
             cwd = _session_cwd(session)
             _register_session_cwd(session)
             cols = session.get("cols", 80)
@@ -12669,6 +12794,9 @@ def _(rid, params: dict) -> dict:
         # If N exceeds the number of user turns, back up to the oldest.
         target_idx = min(n - 1, len(recents) - 1)
         target_id = recents[target_idx]["id"]
+        boundary = session.get("dfm_replay_after", 0)
+        if boundary and target_id <= boundary:
+            return _err(rid, 4018, "不能撤销其他模型服务的历史消息。")
         try:
             result = db.rewind_to_message(session_key, target_id)
         except ValueError as e:
@@ -12678,7 +12806,9 @@ def _(rid, params: dict) -> dict:
         # Reload the active-only transcript into the in-memory session
         # history so subsequent turns see the truncated view.
         try:
-            active = db.get_messages_as_conversation(session_key)
+            active = db.get_messages_as_conversation(
+                session_key, **({"after_id": boundary} if boundary else {})
+            )
         except Exception:
             active = []
         with session["history_lock"]:
