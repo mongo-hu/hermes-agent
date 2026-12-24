@@ -323,7 +323,7 @@ class GeometryPublication:
         size, digest = write_result_document(path, "geometric_results", {
             "schema_version": 1, "contract_version": SESSION_CONTRACT,
             "run_id": self.run_id, "input_sha256": self.input_sha256,
-            "results": [row.to_dict() for row in self.rows],
+            "results": [row._document_row() for row in self.rows],
             "model_scans": self.model_scans, "automatic_results": self.automatic_results,
             "postprocessing": self.postprocessing,
         })

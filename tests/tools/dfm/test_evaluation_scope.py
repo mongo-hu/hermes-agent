@@ -7,7 +7,9 @@ import pytest
 
 from tests.tools.dfm.test_comparison_operand_groups import compile_publication, measured, publication
 from tests.tools.dfm.test_catalog_alignment import plan
+from tools.dfm.analyzers.occt import GeometryPublication
 from tools.dfm.contracts import PlanRecord
+from tools.dfm.errors import DFMError
 from tools.dfm.evaluation import EvaluationEngine
 from tools.dfm.evaluation import cases, engine
 
@@ -104,3 +106,81 @@ def test_partial_evaluation_keeps_group_selection_and_invalidates_changes(monkey
     assert calls
     check(rows, replace(pinned, plan_fragments=[replace(f, status="unavailable") for f in pinned.plan_fragments]))
     assert calls
+
+
+def test_feature_lookup_keeps_context_provenance_and_unscoped_series():
+    _, compiled = compile_publication(publication())
+    pinned = plan(compiled)
+    binding = pinned.rule_bindings[0]
+    operand = binding.measurement_operands()[0]
+    source = next(r for r in measured() if r.geometric_id == operand.geometric_id)
+    feature = source.feature_id
+    first = pinned.plan_fragments[0]
+    second = replace(first, fragment_id="second", items=[replace(first.items[0], feature_id="other")])
+    context = {"draw_direction": [0, 0, 2]}
+    cross = replace(first, fragment_id="cross", items=[replace(first.items[0], context=context)])
+    pinned = replace(pinned, plan_fragments=[first, second, cross])
+    rows = [
+        replace(source, result_id="own"),
+        replace(source, result_id="other", feature_id="other", provenance={"plan_fragment_ref": "second"}),
+        replace(source, result_id="different", context=context, provenance={"plan_fragment_ref": "cross"}),
+        replace(source, result_id="stale", provenance={"plan_fragment_ref": "removed"}),
+    ]
+
+    def matching(features, target=None):
+        request = replace(operand, feature_refs=features, context=target or {})
+        return [r.result_id for r in cases.geometric_operand_matches(rows, pinned, binding, request)]
+
+    with cases.evaluation_scope():
+        assert matching([feature]) == ["own"]
+        assert matching(["other"]) == ["other"]
+        assert matching([]) == ["other", "own"]
+        assert matching([feature, "other"]) == []
+        assert matching([feature], {"draw_direction": [0, 0, 1]}) == ["different"]
+
+
+def test_frozen_publication_matches_cold_evaluation_and_rejects_modified_table(tmp_path, monkeypatch):
+    _, compiled = compile_publication(publication(deferred=True))
+    pinned = plan(compiled)
+    rows = tuple(measured(classified=True))
+    run_id = "run_eval"
+    (tmp_path / "runs" / run_id / "artifacts").mkdir(parents=True)
+    snapshot = GeometryPublication(run_id, rows[0].input_sha256, rows, {}, {}, {})
+    artifact = snapshot.write(tmp_path)
+    evaluator = EvaluationEngine()
+    reads = []
+    original = engine.read_result_document
+
+    def track(*args, **kwargs):
+        reads.append(args[0])
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(engine, "read_result_document", track)
+    published = (artifact, snapshot)
+    fast = evaluator.materialize(tmp_path, run_id, pinned, [artifact],
+                                 partial=engine.PartialEvaluations(), _publication=published)
+    assert not reads
+    # An identical descriptor from another read is not the live window.
+    resumed = evaluator.materialize(tmp_path, run_id, pinned, [replace(artifact)],
+                                    partial=engine.PartialEvaluations(), _publication=published)
+    sealed = evaluator.materialize(tmp_path, run_id, pinned, [artifact], _publication=published)
+    assert fast.sha256 == resumed.sha256 == sealed.sha256
+    assert len(reads) == 2
+    table = tmp_path / artifact.relative_path
+    raw = table.read_bytes()
+    table.write_bytes(raw[:-1] + b" ")
+    with pytest.raises(DFMError) as failure:
+        evaluator.materialize(tmp_path, run_id, pinned, [artifact],
+                              partial=engine.PartialEvaluations(), _publication=published)
+    assert failure.value.code == "measurements_invalid"
+
+
+def test_public_records_remain_detached_after_document_projection():
+    _, compiled = compile_publication(publication())
+    rows = measured()
+    evaluations, _ = EvaluationEngine().evaluate(rows, plan(compiled))
+    for record in [*rows, *evaluations]:
+        assert record._document_row() == record.to_dict()
+    rows[0].to_dict()["quality"].clear()
+    evaluations[0].to_dict()["measurement_ids"].clear()
+    assert rows[0].quality and evaluations[0].measurement_ids

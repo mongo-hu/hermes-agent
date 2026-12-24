@@ -82,7 +82,12 @@ def difference(before: Any, after: Any, name: str = "") -> dict:
                 },
                 "remove": [key for key in old if key not in new],
             }
-            if list(old) != list(new):
+            # apply() preserves existing insertion order. Canonical JSON sorts
+            # new keys, so an append needs no order vector unless that changes
+            # the intended order. This also works for a one-row projection.
+            if list(old) != list(new) and (
+                [key for key in old if key in new] + sorted(new.keys() - old.keys()) != list(new)
+            ):
                 delta["order"] = list(new)
             return delta
     return {"op": "set", "value": after}

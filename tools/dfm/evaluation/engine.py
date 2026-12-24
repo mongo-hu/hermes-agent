@@ -10,7 +10,7 @@ import math
 import operator
 from pathlib import Path
 import statistics
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from ..contracts import (
     ArtifactRecord,
@@ -29,7 +29,10 @@ from ..contracts import (
 from ..errors import DFMError
 from ..measurement_evaluability import requires_manual_review
 from .cases import evaluation_binding_refs, evaluation_cases, evaluation_scope, geometric_operand_matches, rule_case_key
-from ..runtime.result_documents import read_result_document, write_result_document
+from ..runtime.result_documents import read_result_document, verify_result_document, write_result_document
+
+if TYPE_CHECKING:
+    from ..analyzers.occt import GeometryPublication
 
 
 EVALUATION_SCHEMA_VERSION = 2
@@ -138,6 +141,7 @@ class EvaluationEngine:
         artifacts: list[ArtifactRecord],
         *,
         partial: PartialEvaluations | None = None,
+        _publication: tuple[ArtifactRecord, GeometryPublication] | None = None,
     ) -> ArtifactRecord:
         measurement_artifact = next(
             (
@@ -154,22 +158,31 @@ class EvaluationEngine:
             )
         try:
             path = project_dir / measurement_artifact.relative_path
-            payload = (
-                read_result_document(
+            published, snapshot = _publication or (None, None)
+            if (partial is not None and published is measurement_artifact
+                    and measurement_artifact.kind == "geometric_results"
+                    and snapshot is not None and snapshot.run_id == run_id == measurement_artifact.run_id):
+                # Only this just-written window owns these rows. Verify the
+                # bytes, but avoid decoding and rebuilding the same records.
+                # Recovery and final sealing always use the persisted input.
+                verify_result_document(path, published.kind, size_bytes=published.size_bytes, sha256=published.sha256)
+                measurements = list(snapshot.rows)
+                input_sha256 = snapshot.input_sha256
+            elif measurement_artifact.kind == "geometric_results":
+                payload = read_result_document(
                     path,
                     measurement_artifact.kind,
                     sha256=measurement_artifact.sha256,
                     size_bytes=measurement_artifact.size_bytes,
                 )
-                if measurement_artifact.kind == "geometric_results"
-                else json.loads(path.read_text(encoding="utf-8"))
-            )
-            if measurement_artifact.kind == "geometric_results":
+                input_sha256 = str(payload.get("input_sha256") or "")
                 measurements = [
                     GeometricResultRecord.from_dict(item)
                     for item in payload.get("results", [])
                 ]
             else:
+                payload = json.loads(path.read_text(encoding="utf-8"))
+                input_sha256 = str(payload.get("input_sha256") or "")
                 measurements = [
                     MeasurementRecord.from_dict(item)
                     for item in payload.get("measurements", [])
@@ -193,12 +206,15 @@ class EvaluationEngine:
                 "schema_version": EVALUATION_SCHEMA_VERSION,
                 "engine_version": self.version,
                 "run_id": run_id,
-                "input_sha256": str(payload.get("input_sha256") or ""),
+                "input_sha256": input_sha256,
                 "process": plan.process,
                 "scope_id": plan.scope_id,
                 "scope_version": plan.scope_version,
                 "measurement_artifact": measurement_artifact.relative_path,
-                "evaluations": [item.to_dict() for item in evaluations],
+                "evaluations": [
+                    item._document_row() if isinstance(item, GeometricEvaluationRecord) else item.to_dict()
+                    for item in evaluations
+                ],
                 "provenance": provenance,
             },
         )

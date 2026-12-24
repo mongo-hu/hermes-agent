@@ -91,8 +91,8 @@ def _geometric_operand_matches(
     if cache is not None and key in cache:
         # Callers may filter a returned list; cached series remain immutable.
         return list(cache[key])
-    # Index each frozen input once. Every rule still applies the full scope and
-    # provenance predicates below; the indexes only narrow candidate series.
+    # A run can contain thousands of instances of the same G and context.
+    # Normalize once per row. Keep an unscoped series for aggregate operands.
     fragment_key = ('fragment_index', id(plan.plan_fragments))
     if cache is not None and fragment_key in cache:
         fragment_index = cache[fragment_key]
@@ -101,12 +101,11 @@ def _geometric_operand_matches(
         for fragment in evaluation_fragments(
             plan, {"ready", "running", "completed", "needs_attention", "unavailable"}
         ):
-            keys = {
-                (geometric_id, request_key("", "", item.context)[2])
-                for item in fragment.items for geometric_id in item.geometric_ids
-            }
-            for item_key in keys:
-                fragment_index.setdefault(item_key, []).append(fragment)
+            for item in fragment.items:
+                canonical = request_key("", "", item.context)[2]
+                for geometric_id in item.geometric_ids:
+                    fragment_index.setdefault((geometric_id, canonical, item.feature_id), []).append(fragment)
+                    fragment_index.setdefault((geometric_id, canonical, None), []).append(fragment)
         if cache is not None:
             cache[fragment_key] = fragment_index
     measurement_key = ('measurement_index', id(measurements))
@@ -116,22 +115,21 @@ def _geometric_operand_matches(
         measurement_index = {}
         for result in measurements:
             if isinstance(result, GeometricResultRecord):
-                item_key = (result.geometric_id, request_key("", "", result.context)[2])
-                measurement_index.setdefault(item_key, []).append(result)
+                canonical = request_key("", "", result.context)[2]
+                measurement_index.setdefault((result.geometric_id, canonical, result.feature_id), []).append(result)
+                measurement_index.setdefault((result.geometric_id, canonical, None), []).append(result)
         if cache is not None:
             cache[measurement_key] = measurement_index
+    # A fragment may cover any requested feature. A measurement must cover
+    # all of them. Retain this distinction for multi-feature operands.
+    features = operand.feature_refs or (None,)
     matching_fragments = [
         fragment
-        for fragment in fragment_index.get((operand.geometric_id, context), ())
+        for feature in features
+        for fragment in fragment_index.get((operand.geometric_id, context, feature), ())
         if (
             not fragment.rule_binding_refs
             or binding.binding_id in fragment.rule_binding_refs
-        )
-        and any(
-            (not operand.feature_refs or item.feature_id in operand.feature_refs)
-            and operand.geometric_id in item.geometric_ids
-            and request_key("", "", item.context)[2] == context
-            for item in fragment.items
         )
     ]
     if matching_fragments and all(fragment.status == "unavailable" for fragment in matching_fragments):
@@ -139,14 +137,12 @@ def _geometric_operand_matches(
             cache[key] = ()
         return []
     fragments = {fragment.fragment_id for fragment in matching_fragments if fragment.status != "unavailable"}
+    required = set(operand.feature_refs)
     matched = sorted(
         (
             result
-            for result in measurement_index.get((operand.geometric_id, context), ())
-            if isinstance(result, GeometricResultRecord)
-            and result.geometric_id == operand.geometric_id
-            and request_key("", "", result.context)[2] == context
-            and set(operand.feature_refs).issubset(result.feature_refs)
+            for result in measurement_index.get((operand.geometric_id, context, features[0]), ())
+            if required.issubset(result.feature_refs)
             and (
                 not fragments or result.provenance.get("plan_fragment_ref") in fragments
             )

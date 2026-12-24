@@ -156,7 +156,15 @@ def test_actual_service_chain_accepts_v2_and_commits_before_deadline(managed_cas
     response = service._report_context(project, run_id)
     assert response["ready"] and response["remaining_seconds"] <= 3
     scheduled = manager._futures[manager._report_job_key(run_id)]
-    assert service._report_context(project, run_id)["ready"]
+    with monkeypatch.context() as check:
+        def unexpected(*args, **kwargs):
+            pytest.fail("Repeated AI page loaded the full plan or decoded the document again")
+        check.setattr(manager, "status", unexpected)
+        check.setattr("tools.dfm.runtime.jobs.interpretation_context", unexpected)
+        page = service._report_context(project, run_id)
+        assert page["ready"]
+        page["interpretation_context"].clear()
+        assert service._report_context(project, run_id)["interpretation_context"] == response["interpretation_context"]
     assert manager._futures[manager._report_job_key(run_id)] is scheduled
     accepted = service._render_html(project, run_id, content(response["interpretation_context"]))
     assert accepted["accepted"]

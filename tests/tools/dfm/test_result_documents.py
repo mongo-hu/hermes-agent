@@ -131,6 +131,23 @@ def test_forced_sealing_rejects_tampering_even_when_signature_looks_unchanged(
         documents.read_result_document(path, "geometric_results", sha256=digest)
 
 
+def test_live_window_rejects_changes_during_hash_and_discards_cached_projection(tmp_path, monkeypatch):
+    path = tmp_path / "geometric_results.json"
+    size, digest = documents.write_result_document(path, "geometric_results", table(2))
+    original = hashlib.file_digest
+
+    def change_after_read(stream, algorithm):
+        result = original(stream, algorithm)
+        with path.open("ab") as writer:
+            writer.write(b" ")
+        return result
+
+    monkeypatch.setattr(hashlib, "file_digest", change_after_read)
+    with pytest.raises(ValueError):
+        documents.verify_result_document(path, "geometric_results", size_bytes=size, sha256=digest)
+    assert not documents._CACHE
+
+
 def test_lru_and_size_budget_keep_full_uncached_documents_usable(tmp_path, monkeypatch):
     monkeypatch.setattr(documents, "_MAX_ENTRIES", 2)
     for index in range(3):

@@ -7,6 +7,7 @@ publication: the existing fresh artifact hash gates still apply at sealing.
 from __future__ import annotations
 
 from collections import OrderedDict
+from contextlib import contextmanager
 from copy import deepcopy
 from dataclasses import dataclass
 import hashlib
@@ -90,15 +91,38 @@ def _remember(key: tuple[str, str], entry: _Entry) -> bool:
         return True
 
 
-def _read_entry(path: Path, kind: str, signature: tuple) -> _Entry:
+@contextmanager
+def _stable_result_stream(path: Path, signature: tuple):
     with path.open("rb") as stream:
         # Windows Path.stat/fstat may use different creation/change-time rules.
         if _signature(os.fstat(stream.fileno()))[:4] != signature[:4]:
             raise ValueError("Result document changed before reading")
-        raw = stream.read()
+        yield stream
         if _signature(os.fstat(stream.fileno()))[:4] != signature[:4]:
             raise ValueError("Result document changed while reading")
-    if _signature(path.stat()) != signature or len(raw) != signature[2]:
+    if _signature(path.stat()) != signature:
+        raise ValueError("Result document was replaced while reading")
+
+
+def verify_result_document(path: Path, kind: str, *, size_bytes: int, sha256: str) -> None:
+    """Check a live publication without deserializing its in-memory records again."""
+    path = path.resolve(strict=True)
+    key = _key(path, kind)
+    try:
+        signature = _signature(path.stat())
+        with _stable_result_stream(path, signature) as stream:
+            digest = hashlib.file_digest(stream, "sha256").hexdigest()
+        if signature[2] != size_bytes or digest != sha256:
+            raise ValueError("Result document descriptor does not match its content")
+    except (OSError, ValueError):
+        _forget(key)
+        raise
+
+
+def _read_entry(path: Path, kind: str, signature: tuple) -> _Entry:
+    with _stable_result_stream(path, signature) as stream:
+        raw = stream.read()
+    if len(raw) != signature[2]:
         raise ValueError("Result document was replaced while reading")
     return _Entry(
         signature, len(raw), hashlib.sha256(raw).hexdigest(), _decode(raw, kind)
