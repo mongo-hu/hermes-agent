@@ -207,6 +207,27 @@ def evidence_case(tmp_path):
     return tmp_path, output, payload, projection, docs, patch, seal
 
 
+@pytest.mark.parametrize("first", [0, 1])
+def test_map_and_local_card_break_equidistant_anchor_ties_by_sealed_order(evidence_case, first):
+    from tools.dfm.reporting.fact_evidence import _compute_local_anchor_uv, _draw, prepare_scene
+
+    _, output, _, _, docs, patch, _ = evidence_case
+    scene = docs["scene.hermes"][1]
+    scene["primitives"][0].update(
+        vertices=[[-3, 0, 0], [0, -1, 0], [0, 1, 0], [3, 0, 0]],
+        triangles=[[0, 1, 2], [1, 3, 2]],
+    )
+    prepared = prepare_scene(scene)
+    view = {"basis_u": [1, 0, 0], "basis_v": [0, 1, 0], "basis_d": [0, 0, 1]}
+    ref = patch["triangle_refs"][0]
+    patch["triangle_refs"] = [dict(ref, triangle_id=i) for i in (first, 1 - first, 1 - first)]
+    u, v = _compute_local_anchor_uv(prepared, view, [patch], 1, [], {})
+    camera, [marker] = _draw(prepared, view, [patch], output / "local.png", 1)
+    assert u == pytest.approx(-1 if first == 0 else 1)
+    assert v == pytest.approx(0)
+    assert marker["anchor"] == pytest.approx([800 + u * camera["scale"], 533.5])
+
+
 def test_exact_cells_are_red_and_geometry_aliases_resolve_without_leaking_ids(evidence_case):
     root, output, payload, projection, docs, patch, seal = evidence_case
     before = deepcopy(projection.document)

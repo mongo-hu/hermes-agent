@@ -571,7 +571,8 @@ def _extract_contour_edges(prepared, keys, bd):
     def _vkey(pt):
         return (round(pt[0], 4), round(pt[1], 4), round(pt[2], 4))
 
-    for k in keys:
+    # Quantized edges can collapse distinct points. Resolve ties in a stable order.
+    for k in sorted(keys):
         tri = tri_map[k]
         pts = tri.points
         vks = (_vkey(pts[0]), _vkey(pts[1]), _vkey(pts[2]))
@@ -1424,7 +1425,8 @@ def _draw(prepared, view, patches, path, number=None, *, whole_model=False, fram
             _cache_set(proj_key, projected)
     colors = {}
     tri_issues = defaultdict(set)
-    issue_triangles = defaultdict(set)
+    # Equal-distance anchors must pick the first sealed triangle in both render paths.
+    issue_triangles = defaultdict(dict)
     issue_modes = defaultdict(set)
     for patch in patches:
         inum = patch.get("public_issue_number", number)
@@ -1434,7 +1436,7 @@ def _draw(prepared, view, patches, path, number=None, *, whole_model=False, fram
             key = _key(ref)
             if key not in colors or color == "exact":
                 colors[key] = color
-            issue_triangles[inum].add(key)
+            issue_triangles[inum][key] = None
             tri_issues[key].add(inum)
     frame_keys = set(frame_triangles or ()) if not whole_model else set()
     # Boundary edges & precomputed view arrays are constant per (prepared, view_key); compute once!
@@ -1834,7 +1836,7 @@ def _compute_local_anchor_uv(prepared, view, patches, number, frame_triangles, s
     row_by_key = view_arrays["row_by_key"]
     scene_span = view_arrays["scene_span"]
 
-    keys = {_key(ref) for patch in patches for ref in patch.get("triangle_refs", [])}
+    keys = dict.fromkeys(_key(ref) for patch in patches for ref in patch.get("triangle_refs", []))
     if not keys:
         return None
     frame_keys = set(frame_triangles or ())
