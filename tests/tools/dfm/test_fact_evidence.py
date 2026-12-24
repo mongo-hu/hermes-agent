@@ -460,6 +460,33 @@ def test_composite_and_measurement_faces_are_only_yellow_ranges(evidence_case, m
     assert not any(r > 200 and g < 80 and b < 80 for r,g,b,a in image.getdata() if a)
 
 
+def test_range_preserves_first_geometry_reference_order(evidence_case, monkeypatch):
+    from tools.dfm.reporting import fact_evidence
+
+    root, output, payload, projection, docs, _, seal = evidence_case
+    docs["evidence.private"][1]["failed_patches"] = []
+    faces = docs["map.hermes"][1]["faces"]
+    original = faces[0]["geometry_ref"]
+    other = {**original, "entity_id": "other.private"}
+    first, second = faces[0]["triangle_refs"]
+    faces[0]["triangle_refs"] = [first]
+    faces.append({"geometry_ref": other, "triangle_refs": [second]})
+    refs = payload["geometric_results"]["results"][0]["evidence"]["geometry_refs"]
+    refs[:] = [other, original, dict(reversed(list(other.items())))]
+    observed = []
+    draw = fact_evidence._draw
+
+    def capture(prepared, view, patches, *args, **kwargs):
+        for patch in patches:
+            if patch["coverage_mode"] == "contributing_regions":
+                observed.append([ref["triangle_id"] for ref in patch["triangle_refs"]])
+        return draw(prepared, view, patches, *args, **kwargs)
+
+    monkeypatch.setattr(fact_evidence, "_draw", capture)
+    populate_fact_evidence(root, seal(), projection, output)
+    assert observed and all(order == [1, 0] for order in observed)
+
+
 def test_isolated_point_without_participating_face_does_not_expand_to_face(evidence_case):
     root, output, payload, projection, docs, patch, seal = evidence_case
     patch["triangle_refs"] = []

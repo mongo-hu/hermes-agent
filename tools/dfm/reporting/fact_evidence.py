@@ -2238,7 +2238,9 @@ def populate_fact_evidence(project_dir: Path, payload: dict, projection, output_
         if not patches and evaluation_id not in witness_evaluations:
             refs = [ref for mid in evaluations[evaluation_id]["measurement_ids"]
                     for ref in (measurements[mid].get("evidence") or {}).get("geometry_refs", [])]
-            ref_keys = {json.dumps(r, sort_keys=True) for r in refs}
+            # The SVG path and its focus point must follow the sealed input order,
+            # independently of the process hash seed. Keep the first reference.
+            ref_keys = dict.fromkeys(json.dumps(r, sort_keys=True) for r in refs)
             for scene_ref, faces_map in topology_faces_by_scene.items():
                 prepared = scenes[scene_ref]
                 triangles = [
