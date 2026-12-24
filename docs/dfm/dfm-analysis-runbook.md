@@ -118,11 +118,13 @@ Viewer 的 issues[].triangle_refs 可缺失：只有面级 geometry_refs 时应�
 
 上述问题全文编辑流程适用于原报告格式。新建独立注塑分析默认使用 `dfm-html-runtime/v2`，根据封存的 `dfm_report_input` 自动生成事实报告。无需在 `config.yaml` 中手动开启 `dfm.report.enabled`。若已有 `false`，重载后台后仍使用原格式。需要恢复默认时删除该键或改为布尔值 `true` 后重载。开关不改变已有 Plan 的格式。遇到 `report_catalog_missing` 时，请核对规则源和固定版本，同步含风险分类的已批准规则包后再新建分析。可选解读复用现有 Agent 的 `report_context`/`render_html` 交换，不新增模型客户端或工具。v2 不接受旧版问题全文内容。数据边界见[固定规则与报告输入](dfm-rule-catalog-database-design.md#82-一次分析固定什么)。
 
+桌面测量条显示步骤、进度与用时。Worker 提供当前对数、候选总数或面号时，长步骤会同时显示明细。查询较慢时保留上次确认的进度，执行任务结束并释放名额后才显示已取消。每个运行时默认只测一个件。进入报告阶段后可开始下一个分析，报告按队列逐份处理，等待 AI 时也不占测量名额。
+
 新版事实构建从本次启动起使用 `dfm.runtime.timeout_seconds`（默认900秒）。在私有子进程中完成公开内容投影、独立证据图片、实际字体子集、统一页计划和 PDF；渲染期间不持有清单写锁。输入与候选的大小、摘要、Run/Plan 归属不符时明确失败，不能当作普通缺图或 AI 失败降级。内部诊断留在候选目录，不进入交付 HTML。
 
-`dfm.report.ai_enabled` 默认 `true`，仅影响可选 AI 解读；设为 `false` 后有效事实候选登记即可收尾，报告显示“AI解读未启用”。启用时先准备事实文档与“生成失败”“未在时限内完成”两种带准确说明的 HTML/PDF 候选；各候选按自己的说明文字测量并封存页计划，不复用含旧说明片段的页计划。登记完毕才启动唯一 `dfm.report.ai_budget_seconds` 总预算（默认180秒），覆盖读取上下文、Agent 生成、渲染与最终清单提交。该预算不会因翻页、提交或浏览器启动而重置。没有 Agent 响应到期属于真实超时，不能写成未启用；明确失败则立即使用事实候选。
+`dfm.report.ai_enabled` 默认 `true`，仅影响可选 AI 解读；设为 `false` 后有效事实候选登记即可收尾，报告显示“AI解读未启用”。启用时先登记可打开的事实版。AI 失败或超时时，优先复用已有的对应回退候选，缺少时按封存事实与相应说明重新排版。登记完毕才启动唯一 `dfm.report.ai_budget_seconds` 总预算（默认180秒），覆盖读取上下文、Agent 生成、渲染与最终清单提交。该预算不会因翻页、提交或浏览器启动而重置。没有 Agent 响应到期属于真实超时，不能写成未启用；明确失败则进入事实回退流程。
 
-v2 `report_context` 返回 `dfm.report-editor/v2` 的有界 `context_records`，每页不超过6500字符。按 `next_call` 读至 `context_complete`；游标绑定固定事实，`remaining_seconds` 是当前剩余预算。上下文含全量类别、覆盖与缺口，以及按规则/适用上下文/判据/单位分组的摘要；每类别仅取固定顺序前3个代表问题并明确样本属性，不按跨量纲“最严重值”排名。`render_html` 提交 `dfm-html-llm/v2`：类别使用公开 `category_number`，类别与总体 `summary` 各为最多3段 `{text, evidence_issue_numbers}`。只接受纯文本解读；事实、条件、阈值、分类、人工备注和行动项不由 AI 改写。无效段落丢弃，所有段落无效时交付事实版；无法生成时可提交 `status=failed` 立即收尾。生成文字固定标识“AI生成，未经工程确认”。
+提交解读后按 `next_call` 等待报告完成，已提交的上下文不会再次开放。v2 `report_context` 返回 `dfm.report-editor/v2` 的有界 `context_records`，每页不超过6500字符。按 `next_call` 读至 `context_complete`；游标绑定固定事实，`remaining_seconds` 是当前剩余预算。上下文含全量类别、覆盖与缺口，以及按规则/适用上下文/判据/单位分组的摘要；每类别仅取固定顺序前3个代表问题并明确样本属性，不按跨量纲“最严重值”排名。`render_html` 提交 `dfm-html-llm/v2`：类别使用公开 `category_number`，类别与总体 `summary` 各为最多3段 `{text, evidence_issue_numbers}`。只接受纯文本解读；事实、条件、阈值、分类、人工备注和行动项不由 AI 改写。无效段落丢弃，所有段落无效时交付事实版；无法生成时可提交 `status=failed` 立即收尾。生成文字固定标识“AI生成，未经工程确认”。
 
 AI 渲染使用独立候选路径及可终止子进程；超时仲裁不排在 AI 渲染后面，也不等待它退出才交付已就绪事实。最终清单事务再次检查 Run 状态、输入身份、取消与截止时间；在截止前渲染完但提交过期仍采用超时事实版。最终 `report_html`/`report_pdf` 登记成功才完成 Run，迟到结果不能覆盖成功或取消终态。离线编辑、另存及 PDF 导出不延长 Run 生命周期。
 

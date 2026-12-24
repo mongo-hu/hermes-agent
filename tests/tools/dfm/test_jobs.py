@@ -8,6 +8,7 @@ from threading import Event
 import pytest
 
 from hermes_constants import reset_hermes_home_override, set_hermes_home_override
+from tests.tools.dfm.test_report_input import managed_case, report_case
 from tools.dfm.analyzers.base import AnalyzerContext
 from tools.dfm.analyzers.registry import AnalyzerRegistry
 from tools.dfm.config import DFMConfig
@@ -279,7 +280,7 @@ def test_html_capable_run_succeeds_only_after_html_is_attached(job_env):
 
 
 def test_report_rendering_is_queued_and_reports_progress(job_env):
-    workspace, project_id, registry, _, managers = job_env
+    workspace, project_id, registry, analyzer, managers = job_env
     manager = JobManager(workspace, registry, DFMConfig(), reconcile=False)
     managers.append(manager)
     run_id = "run_async_report"
@@ -349,8 +350,20 @@ def test_report_rendering_is_queued_and_reports_progress(job_env):
     assert rendering.status is RunStatus.REPORTING
     assert rendering.stage == "report_layout"
     assert rendering.progress_percent == 99
-
-    release.set()
+    assert manager.active_run_ids() == [(project_id, run_id)]
+    assert manager.active_measurement_ids() == []
+    other = workspace.create_project("other").project_id
+    try:
+        measurement = manager.start(other, "test")
+        assert analyzer.started.wait(2)
+        assert manager.active_measurement_ids() == [(other, measurement.run_id)]
+        blocked = manager.start(workspace.create_project("third").project_id, "test")
+        assert blocked.status is RunStatus.BLOCKED
+        assert blocked.error["code"] == "concurrency_limit"
+    finally:
+        analyzer.release.set()
+        release.set()
+    _wait_status(manager, other, measurement.run_id, RunStatus.SUCCEEDED)
     completed = _wait_status(manager, project_id, run_id, RunStatus.SUCCEEDED)
     assert completed.stage == "complete"
     assert completed.progress_percent == 100
@@ -359,6 +372,33 @@ def test_report_rendering_is_queued_and_reports_progress(job_env):
     while updates[-1].status is not RunStatus.SUCCEEDED and time.monotonic() < deadline:
         time.sleep(0.01)
     assert updates[-1].status is RunStatus.SUCCEEDED
+
+
+def test_cancel_queued_fact_report_notifies_once_and_releases_tracking(managed_case):
+    manager, _, manifest, run, sources = managed_case
+    project, run_id = manifest.project_id, run.run_id
+    manager._complete_success(project, run_id, sources)
+    key = manager._report_job_key(run_id)
+    updates = []
+    release = Event()
+    # Occupy the only report thread so the queued job cannot run its finally.
+    busy = manager._report_executor.submit(release.wait, 10)
+    try:
+        manager.start_report(project, run_id, on_update=updates.append)
+        queued = manager._futures[key]
+        assert manager.active_run_ids() == [(project, run_id)]
+        assert manager.active_measurement_ids() == []
+        cancelled = manager.cancel(project, run_id)
+        assert queued.cancelled()
+        assert cancelled.status is RunStatus.CANCELLED
+        assert manager.status(project, run_id).status is RunStatus.CANCELLED
+        assert updates == [cancelled]
+        assert all(key not in table for table in (
+            manager._tokens, manager._listeners, manager._futures, manager._owners
+        ))
+    finally:
+        release.set()
+        busy.result(timeout=2)
 
 
 def test_report_rendering_failure_is_persisted_notified_and_retryable(job_env):

@@ -216,19 +216,61 @@ export interface DfmReportProgress {
   stage: string
   percent?: number
   detail?: string
+  createdAt?: number
+  updatedAt?: number
 }
 
 const REPORT_STAGE_LABELS: Record<string, string> = {
+  queued: '等待启动分析',
+  starting: '准备测量',
+  objective_load: '读取模型',
+  objective_compute: '计算几何量',
+  objective_materialize: '汇总几何结果',
+  objective_ready: '几何结果已就绪',
+  waiting_review: '等待特征审核',
+  waiting_input: '等待补充参数',
+  needs_attention: '请检查分析条件',
+  sealing: '校验测量结果',
+  rule_evaluation: '判定规则',
+  evidence_render: '生成测量证据',
   'geometrics.compute.queued': '等待几何测量',
   'geometrics.compute': '计算技术指标',
+  'geometrics.model_scan': '扫描模型',
+  'geometrics.compute.group': '计算指标组',
+  'geometrics.compute.group_done': '本组指标已计算',
   'geometrics.batch.completed': '本批几何计算完成',
   'geometrics.evidence_validation': '校验几何证据',
   'geometrics.batch.publish': '更新判定结果',
   'thin_steel.sections': '薄钢截面测量',
+  'thin_steel.projection': '薄钢投影分析',
+  'thin_steel.finalize': '汇总薄钢测量',
+  'hole_core.width_sections': '孔槽宽度截面测量',
+  'hole_core.local_depth': '孔槽局部深度测量',
+  'hole_core.finalize': '汇总孔芯测量',
+  'hole_core.measure_done': '孔芯测量完成',
   'hole_core.measure': '孔芯测量',
+  measure_hole_edge_spacing: '孔边距与间距测量',
+  measure_hole_reference_wall: '孔参考壁厚测量',
+  measure_hole_draft: '孔拔模角测量',
+  measure_main_wall_reference_for_hole: '孔位主体壁参考测量',
+  measure_main_wall_transition: '主体壁过渡测量',
+  measure_main_wall_transition_faces: '主体壁过渡面测量',
+  measure_main_wall_draft: '主体壁拔模角测量',
+  measure_main_wall_fillet: '主体壁圆角测量',
+  measure_main_wall_corner_angle: '主体壁转角测量',
   main_wall_field: '主体壁厚度场计算',
+  measure_rib_height: '加强筋高度测量',
+  measure_rib_fillet: '加强筋圆角测量',
+  measure_rib_draft: '加强筋拔模角测量',
+  measure_rib_corner_angle: '加强筋转角测量',
+  measure_rib_wall: '加强筋壁厚测量',
   measure_rib_wall_faces: '加强筋壁面测量',
+  measure_wall_thickness: '壁厚测量',
+  measure_undercut: '倒扣区域测量',
   measure_wall_thickness_faces: '壁厚测量',
+  measure_draft_faces: '拔模面测量',
+  measure_draft: '拔模角测量',
+  prepare_model_draft_faces: '准备拔模面',
   report_materialize: '固化报告输入',
   report_queued: '排队生成报告',
   report_projecting: '整理工程事实',
@@ -237,11 +279,17 @@ const REPORT_STAGE_LABELS: Record<string, string> = {
   report_fact_ready: '事实版已就绪',
   report_editing: '生成 AI 解读中',
   report_finalizing: '封装最终报告与 PDF',
+  report_layout: '编排报告页面',
+  report_packaging: '封装报告',
   complete: '报告已完成'
 }
 
 export function formatDfmReportStage(stage?: string): string {
   if (!stage) return '正在生成报告'
+  if (stage.endsWith('_complete')) {
+    const step = REPORT_STAGE_LABELS[stage.slice(0, -'_complete'.length)]
+    if (step) return step + '完成'
+  }
   return REPORT_STAGE_LABELS[stage] || stage
 }
 
@@ -257,8 +305,13 @@ export function dfmReportProgressFromToolEvent(payload?: GatewayEventPayload): D
   const runId = stringField(payload.run_id, result.run_id, run.run_id, args.run_id)
   const percent = numberField(payload.percent, run.progress_percent, result.progress_percent)
   const detail = stringField(payload.progress_detail, run.progress_detail, result.progress_detail)
+  const createdAt = Date.parse(stringField(payload.run_created_at, run.created_at))
+  const updatedAt = Date.parse(stringField(payload.run_updated_at, run.updated_at))
   if (!projectId || !runId || !status) return null
-  return { projectId, runId, status, stage, ...(percent !== undefined ? { percent } : {}), ...(detail ? { detail } : {}) }
+  return {
+    projectId, runId, status, stage, ...(percent !== undefined ? { percent } : {}), ...(detail ? { detail } : {}),
+    ...(Number.isFinite(createdAt) ? { createdAt } : {}), ...(Number.isFinite(updatedAt) ? { updatedAt } : {})
+  }
 }
 
 /** Allow opening a registered report_fact_html during reporting while AI interpretation runs. */

@@ -3,6 +3,8 @@ import { type RefObject, useCallback, useEffect, useImperativeHandle, useMemo, u
 
 import { Button } from '@/components/ui/button'
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from '@/components/ui/dialog'
+import type { GatewayEventPayload } from '@/lib/chat-messages'
+import { dfmReportProgressFromToolEvent } from '@/lib/dfm-viewer-events'
 import { $dfmReportProgress, setDfmReportProgress } from '@/store/dfm-viewer'
 import { $gateway } from '@/store/gateway'
 import { $activeSessionId, $busy, $gatewayState, $messages, $selectedStoredSessionId } from '@/store/session'
@@ -11,6 +13,7 @@ interface Measurement {
   project_id: string
   run_id: string | null
   status: 'inactive' | 'measuring' | 'cancelling' | 'cancelled' | 'unconfirmed' | 'blocked'
+  progress?: Pick<GatewayEventPayload, 'status' | 'stage' | 'percent' | 'progress_detail' | 'run_created_at' | 'run_updated_at'>
   blocker?: { project_id: string; run_id: string; name: string; measuring: boolean; session_key?: string }
 }
 
@@ -54,6 +57,7 @@ function Controls({ projectId, sessionId, storedId, gateway, openSession, stopRe
   const report = useStore($dfmReportProgress)
   const progress = report?.projectId === projectId ? report : null
   const launchId = progress?.status === 'queued' || progress?.status === 'running' ? progress.runId : null
+  const reporting = progress?.status === 'reporting'
   const measuring = current?.status === 'measuring' && current.run_id ? current : undefined
   const busy = useStore($busy)
 
@@ -91,6 +95,7 @@ function Controls({ projectId, sessionId, storedId, gateway, openSession, stopRe
 
       slow = window.setTimeout(() => { if (valid()) {setChecking(true)} }, 5000)
       try {
+        const before = $dfmReportProgress.get()
         inFlight.current = gateway.request<Measurement>('dfm.measurement.status', params, 30000)
         const next = await inFlight.current
         if (!valid()) {return}
@@ -122,6 +127,17 @@ function Controls({ projectId, sessionId, storedId, gateway, openSession, stopRe
           return
         }
         if (next.status === 'measuring' || next.status === 'cancelling') {followUntil.current = 0}
+        // Restore missed events, but never overwrite a live update that arrived
+        // while this read was pending or switch a newer launch to an older run.
+        if (next.progress && next.run_id && before === $dfmReportProgress.get() &&
+            (!before || (before.projectId === projectId && before.runId === next.run_id))) {
+          const summary = dfmReportProgressFromToolEvent({
+            ...next.progress, name: 'dfm_analysis', project_id: projectId, run_id: next.run_id
+          })
+          if (summary && (summary.status !== before?.status || summary.updatedAt !== before?.updatedAt)) {
+            setDfmReportProgress(sessionId, summary)
+          }
+        }
         // A disconnect may have dropped the completion event for this run.
         if (next.status === 'cancelled' && launchId && next.run_id === launchId) {
           setDfmReportProgress(sessionId, { projectId, runId: launchId, status: 'cancelled', stage: 'cancelled' })
@@ -138,7 +154,7 @@ function Controls({ projectId, sessionId, storedId, gateway, openSession, stopRe
         if (next.status === 'cancelling' || next.status === 'measuring' ||
             (next.status === 'cancelled' && busy) ||
             (next.status === 'blocked' && (busy || next.blocker || following)) ||
-            (next.status === 'inactive' && (busy || launchId || following))) {
+            (next.status === 'inactive' && (busy || launchId || reporting || following))) {
           timer = window.setTimeout(check, next.status === 'cancelling' ? 500 : 2000)
         }
       } catch {
@@ -156,7 +172,7 @@ function Controls({ projectId, sessionId, storedId, gateway, openSession, stopRe
       window.clearTimeout(timer)
       window.clearTimeout(slow)
     }
-  }, [params, stillHere, gateway, sessionId, projectId, busy, launchId, progress?.runId, refresh, followUntil])
+  }, [params, stillHere, gateway, sessionId, projectId, busy, launchId, reporting, progress?.runId, refresh, followUntil])
 
   useImperativeHandle(stopRef, () => () => {
     if (!stillHere() || current?.status === 'cancelling') {return false}
@@ -207,18 +223,19 @@ function Controls({ projectId, sessionId, storedId, gateway, openSession, stopRe
     )
   }
 
-  if (!dialog && !checking && (!current || current.status === 'inactive')) {return null}
+  if (!dialog && (reporting || (!checking && (!current || current.status === 'inactive')))) {return null}
 
   return (
     <div className="ml-auto flex items-center gap-2 text-xs" role="status">
       {current?.status === 'cancelled' && !checking && '已取消，本次未生成报告。'}
       {current?.status === 'cancelling' && '正在取消，请等待测量结束…'}
-      {(checking || current?.status === 'unconfirmed') && (
-        <>正在核对测量状态…<button className="text-primary" onClick={() => setRefresh(n => n + 1)} type="button">重新查询</button></>
+      {(checking || current?.status === 'unconfirmed') && !reporting && (
+        <><span>{measuring && '上次确认测量中，'}正在核对测量状态…</span>
+          <button className="text-primary" onClick={() => setRefresh(n => n + 1)} type="button">重新查询</button></>
       )}
-      {measuring && (
+      {measuring && !reporting && (
         <>
-          {!checking && <>几何测量中{progress?.runId === measuring.run_id && progress.percent !== undefined ? ` ${progress.percent}%` : ''}</>}
+          {!checking && !progress && '几何测量中'}
           <Button onClick={() => setDialog({ run: measuring, fromStop: false })} type="button" variant="outline">
             取消本次分析
           </Button>

@@ -103,6 +103,9 @@ class JobManager:
             max_workers=config.max_concurrent_runs,
             thread_name_prefix="dfm",
         )
+        # Report jobs retain ownership and cancellation tracking, but never occupy
+        # a measurement slot. Serialize the memory-heavy Chromium exports.
+        self._report_executor = executor or ThreadPoolExecutor(max_workers=1, thread_name_prefix="dfm-report")
         self._futures: dict[str, Future] = {}
         self._owners: dict[str, tuple[str, str]] = {}
         self._tokens: dict[str, CancellationToken] = {}
@@ -214,7 +217,7 @@ class JobManager:
             )
 
         with self._lock:
-            active = sum(not future.done() for future in self._futures.values())
+            active = len(self.active_measurement_ids())
             run_id = f"run_{uuid4().hex[:16]}"
             now = _utc_now()
             status = RunStatus.QUEUED if active < self.config.max_concurrent_runs else RunStatus.BLOCKED
@@ -325,9 +328,15 @@ class JobManager:
                 self._owners.pop(key, None)
 
     def active_run_ids(self) -> list[tuple[str, str]]:
-        """Project and run identities consuming this manager's admission slots."""
+        """All live executions, including queued and rendering reports."""
         with self._lock:
             return [self._owners[key] for key, future in self._futures.items() if not future.done()]
+
+    def active_measurement_ids(self) -> list[tuple[str, str]]:
+        """Include cancelling executions until their future has actually exited."""
+        with self._lock:
+            return [self._owners[key] for key, future in self._futures.items()
+                    if not key.endswith(_REPORT_JOB_SUFFIX) and not future.done()]
 
     def measurement_status(self, project_id: str, run_id: str) -> str:
         return self._measurement_status(project_id, run_id, cancel=False)
@@ -349,11 +358,16 @@ class JobManager:
             if run_id in self._tokens or self._report_job_key(run_id) in self._futures:
                 return "inactive"
             try:
-                run = self._store(project_id).load_run(run_id, include_plan=False)
+                def state(current):
+                    run = self._find_run(current, run_id)
+                    return run.status, run.owner_pid, run.runtime_id
+
+                owner = self._store(project_id)._read_projection(state, blocking=cancel)
             except DFMError:
                 return "inactive"
-            if (run.status is RunStatus.CANCELLED and run.owner_pid == os.getpid()
-                    and run.runtime_id == self.runtime_id):
+            if owner is None:
+                return "unconfirmed"
+            if owner == (RunStatus.CANCELLED, os.getpid(), self.runtime_id):
                 return "cancelled"
             return "inactive"
         finally:
@@ -556,7 +570,7 @@ class JobManager:
             if listener is not None:
                 self._listeners[job_key] = listener
             try:
-                future = self._executor.submit(
+                future = self._report_executor.submit(
                     self._execute_report,
                     project_id,
                     run_id,
@@ -832,6 +846,8 @@ class JobManager:
             window = self._report_ai_windows.get(key)
             if window is None or window["closed"] or time.monotonic() >= window["deadline"]:
                 return None
+            if window.get("submission") is not None:
+                return None
             source = window["document"]
             cached = window.get("context")
         project_dir = self.workspace.project_dir(project_id)
@@ -847,7 +863,7 @@ class JobManager:
                 window["wake"].set()
             raise error from exc
         with self._lock:
-            if window["closed"] or time.monotonic() >= window["deadline"]:
+            if window["closed"] or window.get("submission") is not None or time.monotonic() >= window["deadline"]:
                 return None
             window["context"] = context
             return {"context": deepcopy(context), "remaining_seconds": max(0, window["deadline"] - time.monotonic())}
@@ -1260,7 +1276,7 @@ class JobManager:
                             ),
                         )
                     ])
-                self._advance_stage(project_id, run_id, STAGE_REPORT_MATERIALIZE, 94)
+                self._advance_stage(project_id, run_id, STAGE_REPORT_MATERIALIZE, 88 if plan.report_metadata is not None else 94)
                 report_artifacts = materialize_result_reports(
                     context.project_dir,
                     run_id,
@@ -1785,7 +1801,7 @@ class JobManager:
                             if requires_agent_report
                             else STAGE_COMPLETE
                         ),
-                        progress_percent=98 if requires_agent_report else 100,
+                        progress_percent=90 if is_v2 else 98 if requires_agent_report else 100,
                         artifacts=list(combined.values()),
                     )
                 )
@@ -2033,7 +2049,9 @@ class JobManager:
             if self._is_fact_report(run):
                 # Explicit user cancellation is durable even if shutdown then
                 # cancels the same token or the owning process is elsewhere.
-                for key in (run_id, self._report_job_key(run_id)):
+                report_key = self._report_job_key(run_id)
+                report_future = self._futures.get(report_key)
+                for key in (run_id, report_key):
                     token = self._tokens.get(key)
                     if token:
                         token.cancel()
@@ -2044,7 +2062,11 @@ class JobManager:
                     replace(item, status=RunStatus.CANCELLED, updated_at=_utc_now(),
                             heartbeat_at=_utc_now(), stage="cancelled")
                     if item.status in {RunStatus.QUEUED, RunStatus.RUNNING, RunStatus.REPORTING} else item)
-                self._notify(self._report_job_key(run_id) if run.status is RunStatus.REPORTING else run_id, cancelled)
+                self._notify(report_key if run.status is RunStatus.REPORTING else run_id, cancelled)
+                if report_future and report_future.cancelled():
+                    # No _execute_report finally block will run for a queued job.
+                    self._tokens.pop(report_key, None)
+                    self._listeners.pop(report_key, None)
                 return cancelled
             if run.status is RunStatus.REPORTING:
                 job_key = self._report_job_key(run_id)
@@ -2280,6 +2302,8 @@ class JobManager:
             for token in self._tokens.values():
                 token.cancel()
         self._executor.shutdown(wait=False, cancel_futures=True)
+        if self._report_executor is not self._executor:
+            self._report_executor.shutdown(wait=False, cancel_futures=True)
         # A service can be recreated inside the same Python process. Release
         # only this stopped runtime's reporting claims; a living PID alone
         # must not prevent the replacement runtime from recovering them.

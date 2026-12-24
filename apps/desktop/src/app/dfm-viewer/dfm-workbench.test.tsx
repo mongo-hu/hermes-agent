@@ -34,6 +34,7 @@ beforeEach(() => {
 })
 
 afterEach(() => {
+  vi.useRealTimers()
   vi.unstubAllGlobals()
   cleanup()
   $dfmReportProgressMap.set({})
@@ -152,15 +153,36 @@ describe('DFM workbench', () => {
   it('shows measurement progress only for the matching model and run', () => {
     $dfmReportProgressMap.set({ 'stored-1': {
       status: 'running', projectId: 'dfm-1', runId: 'run-1', stage: 'thin_steel.sections',
-      percent: 51, detail: '候选面对 5/10'
+      percent: 51, detail: 'feature-test · G_TEST · 候选面对 5/10'
     } })
     const target: DfmViewerTarget = { projectId: 'dfm-1', runId: 'run-1', manifestPath: 'viewer.json', status: 'discovery' }
     const { rerender } = render(<DfmWorkbench analysisView={null} target={target} />)
-    expect(screen.getByText('候选面对 5/10')).toBeTruthy()
+    expect(screen.getByText('候选面对 5/10').title).toContain('G_TEST')
     expect(screen.getByRole('progressbar').getAttribute('value')).toBe('51')
     expect(screen.queryByText(/报告生成中/)).toBeNull()
     rerender(<DfmWorkbench analysisView={null} target={{ ...target, runId: 'run-2' }} />)
     expect(screen.queryByRole('progressbar')).toBeNull()
+  })
+
+  it('keeps an independent run clock and shows each stage while a report is being rendered', () => {
+    vi.useFakeTimers()
+    const now = Date.now()
+    const progress = {
+      status: 'running', projectId: 'dfm-1', runId: 'run-1', stage: 'measure_hole_edge_spacing',
+      createdAt: now - 45000, updatedAt: now, percent: 53
+    }
+    $dfmReportProgressMap.set({ 'stored-1': progress })
+    render(<DfmWorkbench analysisView={null} target={{ projectId: 'dfm-1', manifestPath: 'viewer.json', status: 'discovery' }} />)
+    expect(screen.getByText('孔边距与间距测量')).toBeTruthy()
+    expect(screen.getByText('本次运行 0分45秒')).toBeTruthy()
+    act(() => { vi.advanceTimersByTime(20000) })
+    expect(screen.getByText('本次运行 1分05秒')).toBeTruthy()
+    act(() => $dfmReportProgressMap.set({ 'stored-1': { ...progress, status: 'reporting', stage: 'report_evidence', percent: 93 } }))
+    expect(screen.getByText(/渲染定位证据图/)).toBeTruthy()
+    expect(screen.getByRole('progressbar').getAttribute('value')).toBe('93')
+    expect(screen.getByText('本次运行 1分05秒')).toBeTruthy()
+    act(() => $dfmReportProgressMap.set({}))
+    expect(screen.queryByText(/本次运行/)).toBeNull()
   })
 
   it('renders the analysis process and model review simultaneously', () => {

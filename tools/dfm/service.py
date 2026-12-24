@@ -4305,7 +4305,12 @@ class DFMService:
                 project_id, run_id, llm_content, on_update=on_update
             )
             current = self.jobs.status(project_id, run_id)
-            return {"ok": True, "project_id": project_id, "accepted": accepted,
+            continuation = {}
+            if current.status is RunStatus.REPORTING:
+                continuation["next_call"] = {"tool": "dfm_analysis", "arguments": {
+                    "action": "report_context", "project_id": project_id, "run_id": run_id, "wait_seconds": 180,
+                }}
+            return {"ok": True, "project_id": project_id, "accepted": accepted, **continuation,
                     "complete": current.status is not RunStatus.REPORTING,
                     "next_action": "result" if current.status is RunStatus.SUCCEEDED else "status",
                     "run": self._report_run_dict(current)}
@@ -4515,6 +4520,8 @@ class DFMService:
                     latest_artifact=(latest.relative_path if latest else None),
                     latest_artifact_kind=(latest.kind if latest else None),
                     run_id=updated.run_id,
+                    run_created_at=updated.created_at,
+                    run_updated_at=updated.updated_at,
                     project_id=project_id,
                     viewer_manifest=(
                         str(

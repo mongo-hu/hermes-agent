@@ -31,6 +31,10 @@ export function setDfmReportProgress(sessionId: string, progress: DfmReportProgr
   const id = canonicalSessionId(sessionId)
   if (!id) return
   const current = { ...$dfmReportProgressMap.get() }
+  const previous = current[id] ?? current[sessionId]
+  const sameRun = !!progress && previous?.projectId === progress.projectId && previous.runId === progress.runId
+  if (sameRun && previous.updatedAt !== undefined && progress.updatedAt !== undefined &&
+      previous.updatedAt > progress.updatedAt) return
   if (!progress || ['succeeded', 'failed', 'cancelled'].includes(progress.status)) {
     for (const key of [id, sessionId]) {
       const active = current[key]
@@ -39,7 +43,7 @@ export function setDfmReportProgress(sessionId: string, progress: DfmReportProgr
       }
     }
   } else {
-    current[id] = progress
+    current[id] = { ...progress, createdAt: progress.createdAt ?? (sameRun ? previous.createdAt : undefined) ?? Date.now() }
     if (sessionId !== id) delete current[sessionId]
   }
   $dfmReportProgressMap.set(current)

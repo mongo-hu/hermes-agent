@@ -55,6 +55,29 @@ def test_local_worker_completion_does_not_complete_the_whole_analysis(tmp_path):
     assert requests[0]["review_approvals"] == approvals
 
 
+def test_only_observed_completed_requests_advance_batch_progress(tmp_path):
+    from types import SimpleNamespace
+    from tools.dfm.analyzers.base import AnalyzerContext, CancellationToken
+    from tools.dfm.analyzers.occt import OcctAnalyzer
+
+    events = []
+    def wait_job(*args, on_progress, **kwargs):
+        for feature, metrics in [("A", ["G1", "G2"]), ("A", ["G1", "G2"]), ("B", ["G1", "G2"])]:
+            on_progress({"progress": {"stage": "geometrics.compute.group_done", "percent": 100,
+                                      "details": {"feature_id": feature, "feature_count": 1,
+                                                  "geometric_ids": metrics}}})
+        on_progress({"progress": {"stage": "thin_steel.sections", "percent": 10}})
+        on_progress({"progress": {"stage": "completed", "percent": 100}})
+        return {"results": []}
+
+    pool = SimpleNamespace(call=lambda *args: {"job_id": "job"}, wait_job=wait_job)
+    analyzer = OcctAnalyzer(None, session_pool=pool)
+    context = AnalyzerContext("project", tmp_path, "step", [], event_sink=events.append)
+    items = [{"feature_id": f, "geometric_ids": ["G1", "G2"]} for f in ("A", "B")]
+    analyzer._compute_batch(context, CancellationToken(), "s1", items, include_scan=True, progress_range=(10, 20))
+    assert [event.percent for event in events] == [10, 15, 15, 19, 19, 20]
+
+
 def test_batches_do_not_mix_different_approval_versions_of_the_same_snapshot():
     one = replace(fragment("a", "G_A"), review_approvals={"forming_scope_ids": ["MAIN"]})
     two = replace(fragment("b", "G_B"), review_approvals={"forming_scope_ids": ["MAIN", "SIDE"]})
