@@ -8,7 +8,7 @@ import { preserveLocalAssistantErrors, toChatMessages } from '@/lib/chat-message
 import { dfmHtmlReportFromSessionMessages, dfmViewerTargetFromSessionMessages } from '@/lib/dfm-viewer-events'
 import { normalizeOrLocalPreviewTarget } from '@/lib/local-preview'
 import { getSessionDfmReportRecord, registerDfmReport } from '@/store/preview'
-import { optimisticSessionPreviewForProduct } from '@/lib/product-mode'
+import { DFM_PRODUCT_MODE, optimisticSessionPreviewForProduct } from '@/lib/product-mode'
 import { setSessionYolo } from '@/lib/yolo-session'
 import { $clarifyRequests, restorePendingClarify } from '@/store/clarify'
 import { clearQueuedPrompts } from '@/store/composer-queue'
@@ -170,15 +170,12 @@ export function useSessionActions({
         const newChatProfile = $newChatProfile.get() ?? normalizeProfileKey($activeGatewayProfile.get())
         await ensureGatewayProfile(newChatProfile)
         const cwd = $currentCwd.get().trim() || workspaceCwdForNewSession()
-        // The composer's model/effort/fast is sticky UI state ($currentModel,
-        // $currentProvider, $currentReasoningEffort, $currentFastMode). Ship it
-        // with every session.create so the new chat opens on whatever the picker
-        // shows — applied as per-session overrides, never written to the profile
-        // default (that lives in Settings → Model).
-        const uiModel = $currentModel.get().trim()
-        const uiProvider = $currentProvider.get().trim()
-        const uiEffort = $currentReasoningEffort.get().trim()
-        const uiFast = $currentFastMode.get()
+        // DFM has no model picker. Let the backend resolve the entire profile
+        // together; cached composer values may belong to a previous endpoint.
+        const uiModel = DFM_PRODUCT_MODE ? '' : $currentModel.get().trim()
+        const uiProvider = DFM_PRODUCT_MODE ? '' : $currentProvider.get().trim()
+        const uiEffort = DFM_PRODUCT_MODE ? '' : $currentReasoningEffort.get().trim()
+        const uiFast = !DFM_PRODUCT_MODE && $currentFastMode.get()
 
         const created = await requestGateway<SessionCreateResponse>('session.create', {
           cols: 96,

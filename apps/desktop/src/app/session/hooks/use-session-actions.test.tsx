@@ -12,6 +12,10 @@ import { $activeGatewayProfile, $newChatProfile } from '@/store/profile'
 import {
   $activeSessionId,
   $currentCwd,
+  $currentFastMode,
+  $currentModel,
+  $currentProvider,
+  $currentReasoningEffort,
   $messages,
   $resumeFailedSessionId,
   setActiveSessionId,
@@ -155,6 +159,19 @@ describe('createBackendSessionForSend profile routing', () => {
     const params = await createWith(() => {})
 
     expect(params).toMatchObject({ source: 'desktop' })
+  })
+
+  it('uses the DFM profile defaults even after a previous model was cached', async () => {
+    vi.spyOn($currentModel, 'get').mockReturnValue('MiniMax-M2.7-highspeed')
+    vi.spyOn($currentProvider, 'get').mockReturnValue('minimax-cn')
+    vi.spyOn($currentReasoningEffort, 'get').mockReturnValue('medium')
+    vi.spyOn($currentFastMode, 'get').mockReturnValue(true)
+    const params = await createWith(() => {})
+
+    expect(params).toMatchObject({ source: 'desktop', profile: 'default' })
+    for (const field of ['model', 'provider', 'reasoning_effort', 'fast']) {
+      expect(params).not.toHaveProperty(field)
+    }
   })
 
   it('passes the current workspace cwd into session.create', async () => {
