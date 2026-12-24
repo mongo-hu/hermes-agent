@@ -49,6 +49,7 @@
         "status": {"enum": ["RUNNING", "COMPLETED", "FAILED", "PARTIAL", "BLOCKED", "CACHED", "CANCELLED"]},
         "feature_kinds": {"type": "array", "items": {"type": "string"}},
         "groups": {"type": "array", "items": {"type": "array", "items": {"type": "string"}}},
+        "preparation_steps": {"type": "array", "uniqueItems": true, "items": {"type": "string"}},
         "counts": {"type": "object", "additionalProperties": {"type": "integer", "minimum": 0}},
         "kind_results": {
           "type": "object",

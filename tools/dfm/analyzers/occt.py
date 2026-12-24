@@ -28,6 +28,7 @@ from ..errors import DFMError
 from ..review_approvals import plan_snapshot_approvals
 from ..geometry.artifact_metadata import inspect_geometry_file
 from ..geometry.result_identity import ResultCoverage, measurement_instance_id
+from ..geometry.wall_field import validate_packed_wall_field
 from ..geometry.automatic_results import validate_automatic_results
 from ..runtime.process import (
     GeometrySession,
@@ -57,11 +58,10 @@ _V2_SCALAR_REQUIRED = {
     "interpolation",
     "calculation_context",
     "feature_refs",
-    "samples",
-    "cells",
     "quality",
 }
-_V2_SCALAR_ALLOWED = _V2_SCALAR_REQUIRED | {"render_samples"}
+_EXPANDED_SCALAR = {"samples", "cells"}
+_PACKED_SCALAR = {"packed_triangles", "render_samples"}
 _LEGACY_ROUTING_FIELDS = {
     "worker_geometric_id",
     "operation_id",
@@ -198,6 +198,7 @@ def _validate_scalar_field(
     snapshot_id: str,
     input_sha256: str,
     submitted_keys: set[tuple[str, str, str]],
+    packed_allowed: bool = False,
 ) -> None:
     if isinstance(payload, bytes):
         # Scan the exact UTF-8 document we decode. Escaped names can hide a
@@ -221,8 +222,11 @@ def _validate_scalar_field(
             "A Worker scalar field is not a JSON object.",
             {"artifact_id": artifact_id},
         )
-    missing = _V2_SCALAR_REQUIRED - set(payload)
-    unknown = set(payload) - _V2_SCALAR_ALLOWED
+    # Even after negotiation a field without a render mesh may be expanded.
+    packed = packed_allowed and "packed_triangles" in payload
+    required = _V2_SCALAR_REQUIRED | (_PACKED_SCALAR if packed else _EXPANDED_SCALAR)
+    missing = required - set(payload)
+    unknown = set(payload) - required - {"render_samples"}
     context = payload.get("context")
     geometric_ids = payload.get("geometric_ids")
     if (
@@ -248,6 +252,8 @@ def _validate_scalar_field(
                 "unknown_fields": sorted(unknown),
             },
         )
+    if packed:
+        validate_packed_wall_field(payload)
     context_json = json.dumps(context, sort_keys=True, separators=(",", ":"))
     identity = {
         (str(payload["feature_id"]), str(geometric_id), context_json)
@@ -486,6 +492,7 @@ class OcctAnalyzer:
         self, context: AnalyzerContext, cancellation: CancellationToken,
         live_snapshot_id: str, items: list[dict], *, include_scan: bool,
         finalize_phase: bool = True,
+        packed_wall: bool = False,
         review_approvals: dict | None = None,
         progress_range: tuple[int, int] | None = None,
     ) -> tuple[str, dict[str, Any]]:
@@ -528,6 +535,7 @@ class OcctAnalyzer:
             submitted = submit(
                 {"snapshot_id": live_snapshot_id, "items": items, "model_scan": include_scan,
                  "finalize_phase": finalize_phase,
+                 **({"wall_field_format": "packed-v1"} if packed_wall else {}),
                  **({"review_approvals": review_approvals} if review_approvals else {})},
             )
             external_job_id = str(submitted["job_id"])
@@ -578,6 +586,7 @@ class OcctAnalyzer:
             self.session_pool.acquire(context.project_id).session.capability
         )
         live_capability_version = geometry_capability_identity(live_capability)
+        packed_wall = live_capability.get("wall_field_format") == "packed-v1"
         runnable_fragments = context.plan.active_plan_fragments(statuses={"ready"})
         if not live_capability.get("review_approvals"):
             # Whole-model scans send the frozen approvals for the entire snapshot.
@@ -699,6 +708,7 @@ class OcctAnalyzer:
             try:
                 external_job_id, completed = self._compute_batch(
                     context, cancellation, live_snapshot_id, items, include_scan=model_scan is None,
+                    packed_wall=packed_wall,
                     finalize_phase=finalize_phase,
                     review_approvals=approvals,
                     progress_range=progress_range,
@@ -711,6 +721,7 @@ class OcctAnalyzer:
                 cancellation.raise_if_cancelled()
                 external_job_id, completed = self._compute_batch(
                     context, cancellation, live_snapshot_id, items, include_scan=False,
+                    packed_wall=packed_wall,
                     finalize_phase=finalize_phase,
                     review_approvals=whole_approvals,
                     progress_range=progress_range,
@@ -854,6 +865,7 @@ class OcctAnalyzer:
                     snapshot_id=live_snapshot_id,
                     input_sha256=input_record.sha256,
                     submitted_keys=submitted_keys,
+                    packed_allowed=packed_wall,
                 )
                 scalar_artifacts[artifact_id] = ArtifactRecord(
                     artifact_id=artifact_id,

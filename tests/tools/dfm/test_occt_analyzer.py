@@ -210,7 +210,8 @@ def test_analysis_rejects_a_plan_pinned_to_another_worker_build(tmp_path):
     )
 
 
-def test_snapshot_update_merges_sibling_branches_instead_of_overwriting():
+@pytest.mark.parametrize("chained", [False, True])
+def test_snapshot_update_merges_sibling_branches_instead_of_overwriting(chained):
     class FakeSession:
         alive = True
         pid = 1
@@ -235,11 +236,13 @@ def test_snapshot_update_merges_sibling_branches_instead_of_overwriting():
         }
 
     pool.call = call
+    intermediate = {"base_snapshot_id": "snapshot-base", "snapshot_id": "discovered"} if chained else None
     result = pool.update_snapshot(
         "dfm-1",
         "a" * 64,
         {"snapshot_id": "snapshot-base", "artifacts": {}},
-        {"base_snapshot_id": "snapshot-base", "snapshot_id": "snapshot-right"},
+        {"base_snapshot_id": "discovered" if chained else "snapshot-base", "snapshot_id": "snapshot-right"},
+        intermediate=intermediate,
     )
 
     assert result["snapshot_id"] == "snapshot-merged"
@@ -255,6 +258,23 @@ def test_snapshot_update_merges_sibling_branches_instead_of_overwriting():
     assert owned.snapshots_by_input_sha256["a" * 64]["snapshot_id"] == (
         "snapshot-merged"
     )
+
+
+@pytest.mark.parametrize("parent, child", [("wrong-root", "found"), ("root", "wrong-child")])
+def test_broken_discovery_chain_keeps_original_snapshot(parent, child):
+    pool = object.__new__(GeometrySessionPool)
+    pool._lock = threading.RLock()
+    owned = ProjectGeometrySession("project", object())
+    original = {"snapshot_id": "root"}
+    owned.snapshots_by_input_sha256["sha"] = original
+    pool.acquire = lambda _: owned
+    with pytest.raises(DFMError) as error:
+        pool.update_snapshot(
+            "project", "sha", original, {"base_snapshot_id": child, "snapshot_id": "formed"},
+            intermediate={"base_snapshot_id": parent, "snapshot_id": "found"},
+        )
+    assert error.value.code == "geometry_protocol_invalid"
+    assert owned.snapshots_by_input_sha256["sha"] is original
 
 
 def test_snapshot_merge_conflict_preserves_the_current_branch():

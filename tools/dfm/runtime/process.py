@@ -966,6 +966,9 @@ class GeometrySessionPool:
         if state is None or not result_snapshot_id:
             return
         logical_params = json.loads(json.dumps(dict(params)))
+        if method == "features.discover":
+            # A live precomputation is optional and has no snapshot semantics.
+            logical_params.pop("prepare", None)
         for key in ("snapshot_id", "base_snapshot_id"):
             if isinstance(logical_params.get(key), str):
                 logical_params[key] = self._logical_snapshot_id(
@@ -1474,6 +1477,7 @@ class GeometrySessionPool:
         derived: Mapping[str, Any],
         *,
         adopt: bool = True,
+        intermediate: Mapping[str, Any] | None = None,
     ) -> dict[str, Any]:
         """Advance one project's current immutable snapshot after a v2 mutation."""
 
@@ -1488,9 +1492,18 @@ class GeometrySessionPool:
                     "geometry_protocol_invalid",
                     "A snapshot-producing Worker method omitted its snapshot identity.",
                 )
+            # Discovery and forming are a single publication. Never expose the
+            # intermediate head or mistake the unchanged root for a sibling.
+            merge_base_id = branch_base_id
+            if intermediate is not None:
+                if (not opened_snapshot_id or intermediate.get("base_snapshot_id") != opened_snapshot_id
+                        or intermediate.get("snapshot_id") != branch_base_id):
+                    raise DFMError("geometry_protocol_invalid", "Broken discovery and forming snapshot chain.")
+                merge_base_id = opened_snapshot_id
             cached = owned.snapshots_by_input_sha256.get(input_sha256)
             cached_snapshot_id = str((cached or {}).get("snapshot_id") or "")
             if cached_snapshot_id and cached_snapshot_id not in {
+                merge_base_id,
                 branch_base_id,
                 snapshot_id,
             }:
@@ -1498,7 +1511,7 @@ class GeometrySessionPool:
                     project_id,
                     "snapshots.merge",
                     {
-                        "base_snapshot_id": branch_base_id,
+                        "base_snapshot_id": merge_base_id,
                         "snapshot_ids": [cached_snapshot_id, snapshot_id],
                     },
                 )

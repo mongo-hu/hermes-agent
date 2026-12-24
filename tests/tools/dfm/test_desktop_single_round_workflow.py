@@ -65,7 +65,7 @@ def test_desktop_confirms_one_phase_edits_forming_plans_and_previews_report(
     bindings = [
         GeometricRuleBinding(
             "fixture.desktop.wall",
-            "G_WALL_THK_LOCAL",
+            "G_WALL_CORNER_ANGLE",
             "fixture.desktop.wall.rule",
             "<=",
             "identity",
@@ -74,7 +74,7 @@ def test_desktop_confirms_one_phase_edits_forming_plans_and_previews_report(
         ),
         GeometricRuleBinding(
             "fixture.desktop.draft",
-            "G_WALL_OUT_DRAFT",
+            "G_SCOPE_DRAFT_MIN",
             "fixture.desktop.draft.rule",
             ">=",
             "identity",
@@ -89,8 +89,8 @@ def test_desktop_confirms_one_phase_edits_forming_plans_and_previews_report(
         "fixture",
         {
             row.rule_id: EffectiveRule(
-                0.1 if index == 0 else 1.0,
-                "mm" if index == 0 else "degree",
+                45.0 if index == 0 else 1.0,
+                "degree",
                 "fixture:not_production",
             )
             for index, row in enumerate(bindings)
@@ -173,11 +173,12 @@ def test_desktop_confirms_one_phase_edits_forming_plans_and_previews_report(
         requests = []
         scope_revisions = []
         recognition_requests = []
-        call = service.geometry_sessions.call
+        # Both direct calls and cancellable batches go through this transport.
+        call = service.geometry_sessions._call
         slow_range_save = Event()
         range_save_started = Event()
 
-        def observe(pid, method, params):
+        def observe(owned, method, params, **options):
             if method == "forming_scopes.revise":
                 scope_revisions.append(json.loads(json.dumps(params)))
             if method in {"features.discover", "forming_scopes.analyze"}:
@@ -190,9 +191,9 @@ def test_desktop_confirms_one_phase_edits_forming_plans_and_previews_report(
                 time.sleep(16)
             if method == "geometrics.compute":
                 requests.append(json.loads(json.dumps(params)))
-            return call(pid, method, params)
+            return call(owned, method, params, **options)
 
-        monkeypatch.setattr(service.geometry_sessions, "call", observe)
+        monkeypatch.setattr(service.geometry_sessions, "_call", observe)
         with (
             review_http_server(service, monkeypatch) as backend,
             electron_runtime(tmp_path, backend=backend) as (main, browser),
@@ -418,12 +419,13 @@ def test_desktop_confirms_one_phase_edits_forming_plans_and_previews_report(
                 pending_plan = bucket("局部成型方案").locator('[data-review-object="SIDE_TEST"]')
                 if not pending_plan.get_by_role("button", name="确认方案", exact=True).is_visible():
                     pending_plan.get_by_role("button", name=re.compile(r"^SIDE_TEST ")).click()
-                # A complete saved candidate can be accepted without editing.
+                # Approval of an unchanged candidate is recorded in Hermes.
+                # Its geometry is already committed and must not be revised again.
                 expect(direction_editor).to_have_count(0)
                 before_accept_revisions = len(scope_revisions)
                 pending_plan.get_by_role("button", name="确认方案", exact=True).click()
                 expect(confirmed_shortcut).to_be_visible(timeout=edit_timeout)
-                assert len(scope_revisions) == before_accept_revisions + 1
+                assert len(scope_revisions) == before_accept_revisions
                 finished = wait_run(
                     service, project_id, run_id, {"report_editing", "complete"}
                 )
@@ -455,7 +457,9 @@ def test_desktop_confirms_one_phase_edits_forming_plans_and_previews_report(
                 request_count = len(requests)
                 panel.get_by_role("button", name="刷新", exact=True).click()
                 bucket("属性标注")
-                appearance = bucket("面属性 · 外观")
+                appearance = bucket("面属性 · 外观").locator(
+                    '[data-review-object="APPEARANCE_TEST"]'
+                )
                 appearance.get_by_role("button", name="编辑属性", exact=True).click()
                 page.get_by_role("combobox", name="面属性值", exact=True).select_option(
                     "non_appearance"

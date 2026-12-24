@@ -96,6 +96,7 @@ class OCCTCppFeatureRecognitionProvider:
             "status": "available",
             "contract_version": capability["contract_version"],
             "dependency_fingerprint": capability.get("dependency_fingerprint"),
+            "recognition_preparation": capability.get("recognition_preparation"),
             "review_approvals": capability.get("review_approvals", False),
             "engine_version": capability.get("engine_version"),
             "schema_bundle_version": capability.get("schema_bundle_version"),
@@ -140,6 +141,11 @@ class OCCTCppFeatureRecognitionProvider:
                 "geometry_protocol_invalid",
                 "Feature discovery omitted its feature array.",
             )
+        by_source: dict[str, list[dict[str, Any]]] = {}
+        for relation in relationships or ():
+            source = relation.get("from_ref")
+            if isinstance(source, str):
+                by_source.setdefault(source, []).append(relation)
         features: list[FeatureRecord] = []
         for raw in raw_features:
             if not isinstance(raw, Mapping):
@@ -181,11 +187,7 @@ class OCCTCppFeatureRecognitionProvider:
                         "worker_snapshot_id": snapshot_id,
                     },
                     relationships=(
-                        [
-                            dict(item)
-                            for item in relationships
-                            if item.get("from_ref") == feature_id
-                        ]
+                        [dict(item) for item in by_source.get(feature_id, ())]
                         if relationships is not None
                         else list(raw.get("relationships") or [])
                     ),
@@ -233,10 +235,6 @@ class OCCTCppFeatureRecognitionProvider:
             forming_scopes=collections["forming_scopes"],
         )
 
-    @staticmethod
-    def _discovery_batches(feature_kinds: list[str]) -> list[list[str]]:
-        return [list(feature_kinds)] if feature_kinds else []
-
     def recognize(
         self,
         input_record: InputRecord,
@@ -272,7 +270,7 @@ class OCCTCppFeatureRecognitionProvider:
                 or not math.isfinite(value)
                 for value in draw_direction
             )
-            or sum(value * value for value in draw_direction) <= 1e-24
+            or not 1e-12 < math.hypot(*draw_direction) < math.inf
         ):
             raise DFMError(
                 "direction_required",
@@ -303,29 +301,39 @@ class OCCTCppFeatureRecognitionProvider:
                 lease_seconds=self.lease_seconds,
             )
         with _discovery_step(project_id, "structure_discovery"):
-            submissions = [
-                self.session_pool.call(project_id, "features.discover", {
-                    "snapshot_id": opened["snapshot_id"], "feature_kinds": batch, "context": {},
-                }) for batch in self._discovery_batches(capability["feature_kinds"])
-            ]
-            branches = [self.session_pool.wait_job(project_id, submitted["job_id"]) for submitted in submissions]
+            if not capability["feature_kinds"]:
+                raise DFMError("geometry_capability_missing", "The Worker has no feature recognizers.")
+            params = {
+                "snapshot_id": opened["snapshot_id"], "feature_kinds": capability["feature_kinds"], "context": {},
+            }
+            # The direction is a warm-up hint only. Hermes uses its own review
+            # artifacts and does not need the web-local face geometry export.
+            if capability.get("recognition_preparation") == "recognition-preparation/1":
+                params["prepare"] = {"appearance_direction": list(draw_direction)}
+            job = self.session_pool.call(project_id, "features.discover", params)
+            found = self.session_pool.wait_job(project_id, job["job_id"])
+            found_id = found.get("snapshot_id")
+            if (not isinstance(found_id, str) or not found_id
+                    or found.get("base_snapshot_id") != opened["snapshot_id"]):
+                raise DFMError("geometry_protocol_invalid", "Unexpected parent of the discovery snapshot.")
+            intermediate = {"snapshot_id": found_id, "base_snapshot_id": found["base_snapshot_id"]}
+            discovery_stats = found.get("diagnostics") or {}
+            # Forming returns the complete graph. Do not retain a second copy.
+            del found
         with _discovery_step(project_id, "forming_discovery"):
             submitted_scope = self.session_pool.call(project_id, "forming_scopes.analyze", {
-                "snapshot_id": opened["snapshot_id"], "forming_scope_id": "MAIN", "mode": "main",
+                "snapshot_id": found_id, "forming_scope_id": "MAIN", "mode": "main",
                 "draw_direction": list(draw_direction), "coordinate_system": "model", "direction_source": "user_confirmed",
             })
-            branches.append(self.session_pool.wait_job(project_id, submitted_scope["job_id"]))
-        with _discovery_step(project_id, "snapshot_merge"):
-            result = branches[0] if len(branches) == 1 else self.session_pool.call(
-                project_id,
-                "snapshots.merge",
-                {
-                    "base_snapshot_id": opened["snapshot_id"],
-                    "snapshot_ids": [item["snapshot_id"] for item in branches],
-                },
-            )
+            result = self.session_pool.wait_job(project_id, submitted_scope["job_id"])
+            forming_stats = result.get("diagnostics") or {}
+        parallelism = {"discovery": discovery_stats.get("parallelism"), "forming": forming_stats.get("parallelism")}
+        preparation = discovery_stats.get("preparation", {})
+        _LOG.info("DFM recognition project=%s preparation=%s parallelism=%s", project_id, preparation, parallelism)
         with _discovery_step(project_id, "adopt_snapshot"):
-            result = self.session_pool.update_snapshot(project_id, input_record.sha256, opened, result)
+            result = self.session_pool.update_snapshot(
+                project_id, input_record.sha256, opened, result, intermediate=intermediate,
+            )
         with _discovery_step(project_id, "project_features"):
             projection = self.project_snapshot(input_record, result)
 
@@ -342,6 +350,8 @@ class OCCTCppFeatureRecognitionProvider:
             features=projection.features,
             diagnostics={
                 "contract_version": SESSION_CONTRACT,
+                "preparation": preparation,
+                "parallelism": parallelism,
                 "base_snapshot_id": result.get("base_snapshot_id"),
                 "worker_snapshot_id": result["snapshot_id"],
                 "coverage": list(result.get("coverage") or []),

@@ -28,7 +28,8 @@
             "role-evidence-coordinator/8",
             "role-evidence-coordinator/9",
             "role-evidence-coordinator/10",
-            "role-evidence-coordinator/11"
+            "role-evidence-coordinator/11",
+            "role-evidence-coordinator/12"
           ]
         },
         "raw_candidate_id": {
@@ -37,6 +38,7 @@
         "state": {
           "enum": [
             "retained",
+            "trimmed",
             "split",
             "unresolved"
           ]
@@ -191,7 +193,8 @@
             "role-evidence-coordinator/8",
             "role-evidence-coordinator/9",
             "role-evidence-coordinator/10",
-            "role-evidence-coordinator/11"
+            "role-evidence-coordinator/11",
+            "role-evidence-coordinator/12"
           ]
         },
         "status": {
@@ -558,6 +561,9 @@
             "VALIDATED_SHARED_CARRIER_SIDE",
             "VALIDATED_SHARED_WALL_CARRIER",
             "VALIDATED_SHARED_BOSS_BOTTOM_CARRIER",
+            "VALIDATED_HOLE_BOUNDARY",
+            "COMPOSITE_SUBFEATURE",
+            "MODIFIER_OVERLAY",
             "COMPATIBLE_BOUNDARY_ROLES"
           ]
         }

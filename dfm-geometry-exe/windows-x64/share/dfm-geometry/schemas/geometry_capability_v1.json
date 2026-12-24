@@ -63,7 +63,7 @@
     "partial",
     "failed"
   ],
-  "dependency_fingerprint": "8cba299fcef65442a688f353ffafd3fcf4c2b80711789dea633c34392fab0991",
+  "dependency_fingerprint": "d2b3666e59a58f5160909ccf07efcbfe76309217fee247afb7c6034552974b46",
   "engine_version": "occt-dfm-geometry-3.4.2",
   "feature_kinds": [
     "blend",
@@ -844,58 +844,6 @@
       ],
       "feature_kind": "hollow_boss",
       "geometric_id": "G_HOLLOW_BOSS_WALL_THK_MAX",
-      "requires_complete_inventory": [],
-      "requires_relationships": [],
-      "result_schema": {
-        "type": "number"
-      },
-      "scope_modes": [
-        "feature"
-      ],
-      "support_status": "supported",
-      "verification_status": "experimental"
-    },
-    {
-      "canonical_unit": "mm",
-      "context_schema": {
-        "additionalProperties": false,
-        "type": "object"
-      },
-      "dimension": "length",
-      "direction_modes": [
-        "none"
-      ],
-      "evidence_kinds": [
-        "geometry_refs"
-      ],
-      "feature_kind": "pad",
-      "geometric_id": "G_PAD_STEP_HEIGHT",
-      "requires_complete_inventory": [],
-      "requires_relationships": [],
-      "result_schema": {
-        "type": "number"
-      },
-      "scope_modes": [
-        "feature"
-      ],
-      "support_status": "supported",
-      "verification_status": "experimental"
-    },
-    {
-      "canonical_unit": "ratio",
-      "context_schema": {
-        "additionalProperties": false,
-        "type": "object"
-      },
-      "dimension": "ratio",
-      "direction_modes": [
-        "none"
-      ],
-      "evidence_kinds": [
-        "geometry_refs"
-      ],
-      "feature_kind": "pad",
-      "geometric_id": "G_PAD_THICKNESS_RATIO",
       "requires_complete_inventory": [],
       "requires_relationships": [],
       "result_schema": {
@@ -2564,8 +2512,10 @@
     "annotations.revise",
     "snapshots.merge"
   ],
+  "recognition_preparation": "recognition-preparation/1",
   "recognition_timeline": "recognition-timeline/1",
   "review_approvals": true,
   "schema_bundle_version": "2.14.0",
-  "transport": "stdio-jsonrpc"
+  "transport": "stdio-jsonrpc",
+  "wall_field_format": "packed-v1"
 }

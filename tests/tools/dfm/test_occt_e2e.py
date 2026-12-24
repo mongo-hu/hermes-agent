@@ -26,6 +26,7 @@ from tools.dfm.contracts import (
     PlanRecord,
 )
 from tools.dfm.evaluation import EvaluationEngine
+from tools.dfm.errors import DFMError
 from tools.dfm.findings import materialize_evaluated_findings
 from tools.dfm.config import DFMConfig
 from tools.dfm.feature_recognition.occt_cpp import OCCTCppFeatureRecognitionProvider
@@ -668,11 +669,14 @@ def test_one_persistent_model_serves_discovery_and_direct_g_computation(tmp_path
     )
     calls = []
     methods = []
+    discovery_requests = []
     # Both pool.call and cancellable measurement_batch submit through the session.
     native_call = GeometrySession.call
 
     def observe(session, method, params, **kwargs):
         methods.append(method)
+        if method == "features.discover":
+            discovery_requests.append(dict(params))
         if method == "geometrics.compute":
             calls.append(params)
         return native_call(session, method, params, **kwargs)
@@ -688,7 +692,14 @@ def test_one_persistent_model_serves_discovery_and_direct_g_computation(tmp_path
             project_dir=project_dir,
         )
         assert discovery.worker_snapshot_id.startswith("snapshot_")
-        if "round_hole" in pool.acquire("project-v2").session.capability["feature_kinds"]:
+        worker_capability = pool.acquire("project-v2").session.capability
+        assert len(discovery_requests) == 1
+        assert discovery_requests[0]["context"] == {}
+        if worker_capability.get("recognition_preparation") == "recognition-preparation/1":
+            assert discovery_requests[0]["prepare"] == {"appearance_direction": [0, 0, 1]}
+        else:
+            assert "prepare" not in discovery_requests[0]
+        if "round_hole" in worker_capability["feature_kinds"]:
             assert any(feature.kind == "round_hole" for feature in discovery.features)
         assert not hasattr(discovery, "regions")
         assert all("region_refs" not in item.to_dict() for item in discovery.features)
@@ -870,6 +881,10 @@ def test_one_persistent_model_serves_discovery_and_direct_g_computation(tmp_path
         assert payload["contract_version"] == "dfm.geometry/v2"
         assert len(calls) == 1
         assert calls[0]["finalize_phase"] is True
+        if worker_capability.get("wall_field_format") == "packed-v1":
+            assert calls[0]["wall_field_format"] == "packed-v1"
+        else:
+            assert "wall_field_format" not in calls[0]
         assert confirmed_scope["snapshot_id"] in payload["postprocessing"]
         assert payload["postprocessing"][confirmed_scope["snapshot_id"]]["status"] in {"deferred", "completed", "partial"}
         assert confirmed_scope["snapshot_id"] in payload["automatic_results"]
@@ -984,14 +999,19 @@ def test_one_persistent_model_serves_discovery_and_direct_g_computation(tmp_path
         assert geometry_capability_identity(recovery_payload) == (
             geometry_capability_identity(worker_capability)
         )
-        assert [item["method"] for item in recovery_payload["steps"]] == [
+        steps = recovery_payload["steps"]
+        assert [item["method"] for item in steps] == [
             "features.discover",
             "forming_scopes.analyze",
-            "snapshots.merge",
             "forming_scopes.analyze",
             "forming_scopes.revise",
             "forming_scopes.revise",  # The confirmed local plan is replayed too.
         ]
+        assert "prepare" not in steps[0]["params"]
+        assert steps[0]["params"]["context"] == {}
+        assert steps[1]["params"]["snapshot_id"] == steps[0]["result_snapshot_id"]
+        assert steps[1]["result_snapshot_id"] == discovery.worker_snapshot_id
+        assert steps[2]["params"]["snapshot_id"] == discovery.worker_snapshot_id
         assert all(
             len(item["result_state_sha256"]) == 64
             and set(item["result_state_sha256"]) <= set("0123456789abcdef")
@@ -1088,6 +1108,46 @@ def _fixture_worker_executable(tmp_path: Path) -> str:
         )
         wrapper.chmod(0o755)
     return str(wrapper)
+
+
+def test_failed_forming_does_not_publish_discovery_head(tmp_path, monkeypatch):
+    executable = _fixture_worker_executable(tmp_path)
+    source = Path(__file__).resolve().parents[2] / "fixtures/dfm/step/injection_plate_with_hole.step"
+    path = tmp_path / "model.step"
+    shutil.copy2(source, path)
+    sha = hashlib.sha256(path.read_bytes()).hexdigest()
+    record = InputRecord(
+        input_id="step", kind="step", source_name=path.name, relative_path=path.name,
+        size_bytes=path.stat().st_size, sha256=sha, created_at="2026-01-01T00:00:00Z",
+    )
+    pool = GeometrySessionPool(
+        executable, request_timeout_seconds=30, job_timeout_seconds=30, poll_interval_seconds=0.01,
+        idle_timeout_seconds=300, max_sessions=1, memory_budget_mb=4096,
+    )
+    call = pool.call
+
+    def fail_forming(project_id, method, params):
+        if method == "features.discover":
+            assert "prepare" not in params  # Fixture has no optional precomputation.
+        if method == "forming_scopes.analyze":
+            original = pool.acquire(project_id).snapshots_by_input_sha256[sha]
+            assert params["snapshot_id"] != original["snapshot_id"]
+            raise DFMError("geometry_job_failed", "forming interrupted")
+        return call(project_id, method, params)
+
+    monkeypatch.setattr(pool, "call", fail_forming)
+    try:
+        with pytest.raises(DFMError, match="forming interrupted"):
+            OCCTCppFeatureRecognitionProvider(executable, session_pool=pool).recognize(
+                record, process="injection", facts={"pull_dir": [0, 0, 1]}, project_dir=tmp_path,
+            )
+        log = tmp_path / "artifacts" / "geometry_sessions" / sha[:16] / "session-recovery.json"
+        state = json.loads(log.read_text(encoding="utf-8"))
+        assert state["current_snapshot_id"] == state["opened_snapshot_id"]
+        current = pool.acquire(tmp_path.name).snapshots_by_input_sha256[sha]
+        assert current["snapshot_id"] == state["opened_snapshot_id"]
+    finally:
+        pool.close()
 
 
 def test_ready_scopes_run_once_while_another_local_direction_waits(tmp_path):

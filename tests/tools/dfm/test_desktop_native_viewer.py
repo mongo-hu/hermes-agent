@@ -40,12 +40,13 @@ def test_real_desktop_opens_native_preview_discovery_and_early_issue(
     assert (desktop / "dist/electron-main.mjs").is_file(), "build Desktop first"
     assert (desktop / "dist/index.html").is_file(), "build Desktop first"
 
-    # A non-production rule isolates framework acceptance from remote catalogue data.
+    # Exercise a published scalar measurement. The plate's vertical walls
+    # fail this test-only draft requirement and must produce a visible overlay.
     binding = GeometricRuleBinding(
         "fixture.desktop.wall",
-        "G_WALL_THK_LOCAL",
+        "G_SCOPE_DRAFT_MIN",
         "fixture.desktop.wall.rule",
-        "<=",
+        ">=",
         "identity",
         check_id="C_FIXTURE_WALL",
         operand_alias="actual",
@@ -55,7 +56,7 @@ def test_real_desktop_opens_native_preview_discovery_and_early_issue(
         "fixture.desktop",
         "injection.geometry-core",
         "fixture",
-        {binding.rule_id: EffectiveRule(0.1, "mm", "fixture:not_production")},
+        {binding.rule_id: EffectiveRule(1.0, "degree", "fixture:not_production")},
         [],
         {"step"},
         rule_bindings=[binding],
@@ -146,6 +147,7 @@ def test_real_desktop_opens_native_preview_discovery_and_early_issue(
         wrapper = tmp_path / "electron-acceptance.cjs"
         wrapper.write_text(
             "const { app, BrowserWindow } = require('electron');\n"
+            "app.setAsDefaultProtocolClient = () => true;\n"
             f"app.setAppPath({json.dumps(str(desktop))});\n"
             "BrowserWindow.prototype.show = function () {};\n"
             "BrowserWindow.prototype.showInactive = function () {};\n"

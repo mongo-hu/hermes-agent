@@ -21,6 +21,7 @@
     "limits"
   ],
   "properties": {
+    "wall_field_format": {"const": "packed-v1"},
     "review_approvals": {"type": "boolean"},
     "contract_version": {
       "const": "dfm.geometry/v2"
@@ -44,6 +45,7 @@
       "minLength": 1
     },
     "recognition_timeline": {"const": "recognition-timeline/1"},
+    "recognition_preparation": {"const": "recognition-preparation/1"},
     "optional_job_methods": {
       "type": "array",
       "uniqueItems": true,

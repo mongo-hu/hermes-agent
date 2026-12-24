@@ -29,6 +29,7 @@ from ..contracts import ArtifactRecord
 import operator
 from ..errors import DFMError
 from ..evidence.planner import prepare_scene, project_scene
+from ..geometry.wall_field import expand_wall_field
 from .report_input import _verified_bytes
 
 
@@ -2053,6 +2054,9 @@ def populate_fact_evidence(project_dir: Path, payload: dict, projection, output_
                     # Composite patches are grouped by scene. Other linked
                     # fields still pass identity checks, but do not color this mesh.
                     continue
+                # The viewer and any further patches share this verified, in-memory view.
+                field = expand_wall_field(field)
+                documents[ref] = field
                 scoped_fields[ref] = field
                 field_triangles.update(_key(cell["triangle_ref"]) for cell in field.get("cells", []))
             if not {_key(ref) for ref in patch.get("triangle_refs", [])}.issubset(field_triangles):

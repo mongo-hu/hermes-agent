@@ -1,14 +1,21 @@
 # Hermes：Geometric 契约接入与模型会话管理
 
-> 当前随仓 Worker **3.4.2** / `dfm.geometry/v2` / bundle **2.14.0** 使用纯 OCCT 后端。本构建提供 62 项几何指标，支持圆孔和槽的孔芯测量、一般孔指标，以及通过 `review_approvals` 传递已采纳的方案和外观标注。共享指标 `G_HOLE_BOTTOM_THK` 在圆孔上默认测量孔芯底厚，在异形孔上默认测量材料底厚。显式指定 `measurement_mode=material_bottom` 时按材料底厚处理，不参与薄钢分组。环境升级见[部署指南](dfm-deployment-environment.md#34-已有-windows-环境升级)。
+> 当前随仓 Worker **3.4.2** / `dfm.geometry/v2` / bundle **2.14.0** 使用纯 OCCT 后端。本构建声明 11 个特征类别（含派生类别 `isolated`）和 60 项几何指标，支持圆孔和槽的孔芯测量、一般孔指标，以及通过 `review_approvals` 传递已采纳的方案和外观标注。共享指标 `G_HOLE_BOTTOM_THK` 在圆孔上默认测量孔芯底厚，在异形孔上默认测量材料底厚。显式指定 `measurement_mode=material_bottom` 时按材料底厚处理，不参与薄钢分组。环境升级见[部署指南](dfm-deployment-environment.md#34-已有-windows-环境升级)。
 
 旧规则使用 `G_HOLLOW_BOSS_HOLE_BOTTOM_FILLET_R` 时，Hermes 优先使用同名能力。若 Worker 仅提供 `G_HOLLOW_BOSS_FILLET_BOTTOM_R`，且明确支持 `fillet_location=hole_bottom`，Hermes 会带上该参数请求孔底内圆角。缺少此选项时报告能力不足，避免误用外根部圆角。
 
-更新：2026-12-03。目标方案为“一轮识别、统一快照、面归属索引、按组确认后计算”。总体流程见[DFM 主流程](dfm-main-workflow-explained.md)，本篇负责 Hermes 的调用、缓存、确认和计划实现。
+2026-12-22 更新。当前流程为“一轮识别、统一快照、面归属索引、按组确认后计算”。总体流程见[DFM 主流程](dfm-main-workflow-explained.md)，本篇负责 Hermes 的调用、缓存、确认和计划实现。
 
 引擎 1.12.0 / bundle 2.3.0 的旧联调记录保留在第 10 节，1.13.x 的单轮改造记录保留在第 11 节，第 14、15 节记录后续能力和编排演变。历史通过记录只适用于对应构建；当前包、外部安装和开发构建分别核验，不能仅由相同引擎版本号推定能力相同。正式规则消费范围见[发布与消费核对](dfm-rule-catalog-database-design.md#9-实现核对与迁移边界)。
 
 [开发导航](README.md)
+
+### 识别与壁厚场接入（2026-12-22）
+
+- 单轮发现和主成型按快照依赖顺序提交。Worker 在各阶段内部调节并行度，Hermes 在识别诊断中保留 `preparation` 与分阶段的 `parallelism`。调用与恢复边界见第 4.1、4.4 节。
+- `pad` 仍在公开特征类别中。归并到主体壁的凸台随主壁计算，随包 Worker 已移除独立的 `G_PAD_STEP_HEIGHT` 和 `G_PAD_THICKNESS_RATIO`。历史规则引用这两个 ID 时应核对能力，不能用其他测量值替代。
+- `analyzers/occt.py` 仅在实时能力声明 `wall_field_format=packed-v1` 时向 `geometrics.compute` 请求紧凑壁厚场。缺少该能力或没有可用显示网格时，仍支持 `samples` 与 `cells` 展开格式。
+- `geometry/wall_field.py` 校验 `packed_triangles` 与 `render_samples` 的编码、数量、映射和证据。定位或报告需要逐三角片数据时才在内存展开，原制品和摘要保持不变。三角片显示值与代表采样点的物理厚度分别读取。
 
 ### 大模型批次消费与进度（2026-12-16）
 
@@ -153,7 +160,7 @@ Desktop 沿用原审核及报告入口。调试网页此前添加的孔壁／孔
 | 可执行契约和联调样例 | Worker 仓库 `schemas/` 及契约测试样例统一维护并随版本发布 | 固定所接入的契约制品版本，运行消费端契约测试 |
 | 客户端、计划、规则、Viewer 和报告接入 | 当前 Hermes 文档 | 由 Hermes 实现和验证 |
 
-主契约为 `dfm.geometry/v2`。Worker 仓库发布的 `schemas/session-v2.schema.json` 是会话可执行契约的唯一来源，Hermes 当前接受 `2.11.0/2.13.0` Schema bundle，具体能力以实际握手声明核对；双方确认公共接口变更后更新同一套定义和样例，不在 Hermes 手工维护另一套近似协议。
+主契约为 `dfm.geometry/v2`。Worker 仓库发布的 `schemas/session-v2.schema.json` 是会话可执行契约的唯一来源，Hermes 当前要求 `2.14.0` Schema bundle，具体能力以实际握手声明核对；双方确认公共接口变更后更新同一套定义和样例，不在 Hermes 手工维护另一套近似协议。
 
 契约版本用于校验通信格式；引擎构建及依赖指纹用于追溯与缓存。不能只检查 EXE 版本号，也不能以两篇说明文档的内容哈希相同作为兼容证明。
 
@@ -216,7 +223,9 @@ RPC 即“远程过程调用”：Hermes 把方法名和参数交给另一个进
 
 模型可用且用户主出模方向已确认后，Hermes 启动一轮业务识别。全模型的主体壁、筋、Boss、孔、圆角、倒角等结构，外观与定／动模等属性，以及主方向倒扣面、滑块／斜顶成型范围和退出方向候选，都在本轮整理到同一可审核快照。
 
-内部仍按依赖执行多次 RPC、任务与合并；一轮不等于一个 RPC，也不保证所有算法可并发。识别期间显示进度及只读候选预览。请求的任务到达终态后发布可审核快照；未实现或不确定项保留 coverage 和原因，不伪造实例或方向。
+`feature_recognition/occt_cpp.py` 在 `snapshots.open` 返回的快照上一次请求所有公开特征。`features.discover` 成功后校验父快照，再把发现快照 ID 传给 `forming_scopes.analyze`，以 `MAIN` 和用户确认的主方向完成分析。`runtime/process.py` 核对两段父子关系，最终快照才进入项目审核。未实现或不确定项保留 `coverage` 与原因。
+
+当握手声明 `recognition_preparation=recognition-preparation/1` 时，实时发现请求通过 `prepare.appearance_direction` 提前计算本次主方向的投影。`context` 保持为空，避免改变卡扣识别输入。Hermes 复用原有审核制品，不申请 web-local 的 `review_geometry`。恢复记录移除 `prepare`，正式成型方向仍保留。缺少该能力或预热被跳过时，正式成型照常执行。
 
 不再设置“先确认倒扣范围，再识别该范围内结构”的固定步骤。倒扣范围内结构与其它结构一起识别，范围关联在本轮计算。单轮结束后可以按实际失败、人工修订或依赖变化定向重评，不是第二个必经业务轮次。
 
@@ -260,7 +269,7 @@ Feature、属性、范围和参考配对的修订先由 Worker 校验；正向�
 
 ### 4.4 快照合并与任务版本
 
-单轮内部任务可从共同 base 派生候选状态，再用 snapshots.merge 校验依赖并合并。最终可审核快照须拥有同版 features、annotations、forming_scopes、relationships、coverage 和面索引；不能把某分支的面索引套到另一分支的对象上。
+正常情况下，主成型结果已经包含发现阶段的结构，无需调用 `snapshots.merge`。若提交时项目已有另一独立分支，仍以共同基准快照合并，校验依赖和冲突。最终快照的 `features`、`annotations`、`forming_scopes`、`relationships`、`coverage` 和私有面索引必须同版。
 
 并发修订冲突时保留返回材料并重评相关分支，不采用最后写入覆盖。已派发计划和结果固定原快照；后续修改追加替代片段并撤下过期结论。CAD 几何变化则新建模型与拓扑索引。
 

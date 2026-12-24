@@ -1,7 +1,7 @@
 ---
 title: "DFM 部署环境定义"
 status: implementation-reference
-updated: 2026-12-22
+updated: 2026-12-24
 type: deployment-guide
 ---
 
@@ -13,22 +13,24 @@ type: deployment-guide
 
 ## 1. 版本基线
 
-Windows 随仓运行包对应 OCCT Worker 提交 `aaaae50`，包含利用定模、动模属性确定薄钢测量方向的改动。多次开发构建都显示 `3.4.2`，请用 `dependency_fingerprint` 核对实际运行的版本。
+Windows 随仓运行包来自 OCCT Worker 提交 `773b763`，保留了 `aaaae50` 中按定模、动模属性确定薄钢测量方向的算法。多次开发构建都显示 `3.4.2`，请用 `dependency_fingerprint` 核对实际运行的版本。
 
-| 核对项 | 2026-12-22 随仓版本 |
+| 核对项 | 2026-12-24 随仓版本 |
 | --- | --- |
 | 引擎与通信协议 | `occt-dfm-geometry-3.4.2` · `dfm.geometry/v2` · `stdio-jsonrpc` |
 | Agent 的握手要求 | `backend=occt`，`schema_bundle_version=2.14.0` |
-| 能力清单 | 62 个几何指标，`review_approvals=true` |
-| 构建指纹 | `8cba299fcef65442a688f353ffafd3fcf4c2b80711789dea633c34392fab0991` |
-| EXE 的 SHA-256 | `6f609f289cda34cb346f8cccc0a05fcf7cae60caf9a533466200652c97de770a` |
+| 能力清单 | 11 个特征类别、60 项几何指标，`review_approvals=true` |
+| 构建指纹 | `d2b3666e59a58f5160909ccf07efcbfe76309217fee247afb7c6034552974b46` |
+| EXE 的 SHA-256 | `e80c3317eb36a3fa6a684eaabb567320c4666236d04c8a570a2c56e63cc03050` |
+
+本次按安装清单同步 51 个文件。将 `bin/` 下的程序与依赖放入 `dfm-geometry-exe/windows-x64/` 根目录，保留 `share/` 目录结构。用 `capabilities.get` 核对随包的 `share/dfm-geometry/schemas/geometry_capability_v1.json`。本构建支持 `recognition_preparation=recognition-preparation/1` 和 `wall_field_format=packed-v1`。独立凸台指标的处理见[会话契约](dfm-geometric-session-contract.md)。
 
 ### Windows 本地启动前检查
 
-在 Hermes 仓库根目录激活后台使用的 Python 环境，先运行 `python .\hermes dfm doctor`。查找 `External OCCT C++ executable`，把实际路径填入下方 `$exe`。示例使用与 Hermes 同级的 Worker 安装目录。
+在 Hermes 仓库根目录激活后台使用的 Python 环境，先运行 `python .\hermes dfm doctor`。查找 `External OCCT C++ executable`，把实际路径填入下方 `$exe`。示例使用随仓运行包。
 
 ```powershell
-$exe = '..\occt-worker\out\install\hermes-subprocess\bin\dfm-geometry.exe'
+$exe = '.\dfm-geometry-exe\windows-x64\dfm-geometry.exe'
 $cap = & $exe capabilities | ConvertFrom-Json
 $cap | Select-Object engine_version, backend, contract_version, schema_bundle_version, dependency_fingerprint
 $cap.geometrics.Count
@@ -218,7 +220,7 @@ Windows 安装版若没有 `hermes` 命令，用原启动器的 Python。标准�
 
 若返回 `review_save_failed`，表示项目仍有未成功保存的审核操作；其 `reason` 可能来自上次失败，不表示本次已再次调用 Worker。审核页面会从当前分组映射出未保存项，提供“重试未保存的组”按钮。确认重试允许包含其他分组，但必须覆盖全部尚未保存的失败对象；前一批已经成功确认的对象无需重复确认。新增分组再次保存失败时更新失败范围，下一次只需重试剩余项。只有失败对象实际确认并持久化后才解除分析／报告限制，刷新或重启不会清除失败记录。几何编辑、删除失败仍须重试原操作。
 
-识别结果合并使用 Worker 已声明的可选任务模式：对 `snapshots.merge` 发送顶层 `as_job: true`，等待过程中查询任务、续租并打印阶段、实际工作计数及耗时；恢复日志只记录成功的最终快照。重放合并时也使用任务模式。Worker 须同时具备真实工作进度记录、关系索引查重和正确错误传播的修复，不能只更新 Hermes。`snapshot_conflict: geometry_operation_timeout: ...` 属于旧版错误包装，实际是超时，不应反复按语义冲突重试。Hermes 的任务等待与 Worker 的“无进展／总时限”是不同预算；提高前者不会修复 Worker 的无进展误判。2026-12-10 起改用下文独立的 `request_timeout_seconds` 与 `job_timeout_seconds`，原 `timeout_seconds` 作为旧配置读取。此改动仅涉及 Python 后台和 Worker 运行包，Desktop 无需为此再次构建。
+正常单轮识别以发现快照为主成型输入，省去固定合并。需要合并独立分支时仍使用 Worker 已声明的可选任务模式，对 `snapshots.merge` 发送顶层 `as_job: true`，等待过程中查询任务、续租并打印阶段、实际工作计数及耗时；恢复日志只记录成功的最终快照。重放合并时也使用任务模式。Worker 须同时具备真实工作进度记录、关系索引查重和正确错误传播的修复，不能只更新 Hermes。`snapshot_conflict: geometry_operation_timeout: ...` 属于旧版错误包装，实际是超时，不应反复按语义冲突重试。Hermes 的任务等待与 Worker 的“无进展／总时限”是不同预算；提高前者不会修复 Worker 的无进展误判。2026-12-10 起改用下文独立的 `request_timeout_seconds` 与 `job_timeout_seconds`，原 `timeout_seconds` 作为旧配置读取。此改动仅涉及 Python 后台和 Worker 运行包，Desktop 无需为此再次构建。
 
 2026-12-08 修复构建已同步到 `dfm-geometry-exe/windows-x64`；引擎仍显示开发版本 `3.4.2`，用构建指纹前缀 `63ec7f0d75eb` 区分之前的 `61992abb3bcd`。启动时应重启 Python 后台以加载任务模式的客户端代码。旧构建快照按现有恢复约束处理：仅有自动识别及主方向的项目可通过审核准备重新生成；保存了人工几何修订的项目不可直接清除恢复记录。`6_steel.stp` 独立验证识别全流程约 357 秒、合并约 23 秒。
 

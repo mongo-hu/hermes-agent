@@ -26,6 +26,7 @@ from ..errors import DFMError
 from ..evaluation import EvaluationEngine
 from ..runtime.result_documents import SMALL_RESULT_KINDS, read_result_document
 from ..geometry.snapshot_hash import render_mesh_content_sha256, topology_content_sha256
+from ..geometry.wall_field import expand_wall_field
 from .gap_witness import gap_witness_patches
 from .planner import (
     PreparedScene,
@@ -259,7 +260,10 @@ class FieldEvidenceEngine:
                             "A failed measurement references a missing scalar field.",
                             {"field_ref": field_ref},
                         )
-                    field = _read_json(project_dir, field_artifact, payload_cache)
+                    # Direction lookup reads metadata only. Expand once when a failed
+                    # evaluation actually needs triangle references and sample values.
+                    field = expand_wall_field(_read_json(project_dir, field_artifact, payload_cache))
+                    payload_cache[field_artifact.artifact_id] = field
                     self._validate_field_identity(
                         project_dir,
                         field,

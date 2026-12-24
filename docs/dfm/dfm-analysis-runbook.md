@@ -1,7 +1,7 @@
 ---
 title: "DFM 运行数据与故障排查"
 status: implementation-reference
-updated: 2026-12-03
+updated: 2026-12-22
 type: runbook
 ---
 
@@ -9,13 +9,17 @@ type: runbook
 
 [开发导航](README.md) · [安装和 doctor](dfm-deployment-environment.md)
 
-> 当前随仓包为 Worker **3.4.2** / `dfm.geometry/v2` / bundle **2.13.0**，已含九类特征、六个薄钢 G 及匹配的 Hermes 消费。排查时核对实际能力、构建指纹与配置路径；更新后重启后台，旧项目重新识别并生成计划，详见[薄钢核对](dfm-thin-steel-rule-alignment.md)。
+> 当前随仓包为 Worker **3.4.2** / `dfm.geometry/v2` / bundle **2.14.0**，构建指纹以 `d2b3666e59a5` 开头。更新后重启持有旧进程的后台。跨构建处理旧快照前先保留人工修改和恢复记录，详见[部署指南](dfm-deployment-environment.md#34-已有-windows-环境升级)。
 
 本文说明现有实现的数据入口和排查方法，不定义新的分析流程。总体流程见[主流程](dfm-main-workflow-explained.md)，常驻会话与增量编排按[会话接入设计](dfm-geometric-session-contract.md)实施。
 
 引擎 1.13.0、旧 bundle 及 Electron 交互验收记录保留在会话文档第 10、11 节，只用于追溯对应构建。当前验收仍须记录 Hermes 源码、Worker 构建、规则发布身份和样本，不能假定用户安装目录已经更新，也不能用旧端到端通过记录证明新薄钢 G 已被消费。
 
 遇到 `geometry_schema_bundle_invalid`，先比较实际配置的 EXE `capabilities` 与 `tools/dfm/runtime/process.py` 的版本要求，再核对配套 Schema。应安装同版完整运行目录，不通过降低版本校验、改写能力输出或 fallback 绕过。
+
+排查识别耗时时，在后台日志中查找 `DFM recognition project=`。`preparation` 记录外观投影预热，`parallelism.discovery` 和 `parallelism.forming` 分别记录两个阶段的并行配额。`peak_workers` 是线程名额，`peak_branches` 是顶层分支名额。小模型或外观已锁定时可能没有预热项。预算不足时 `SKIPPED` 表示留到正式成型再算。
+
+壁厚场报 `geometry_artifact_invalid` 时，先核对所用 Worker 的 `wall_field_format` 声明和文件身份。紧凑场应含 `packed_triangles` 与 `render_samples`，展开场应含 `samples` 与 `cells`。保留原文件及摘要，检查对应面、三角片数量和编码，避免直接改写证据。
 
 阶段结果 JSON 的原子发布会对 Windows 短暂文件占用做有限重试；持续权限错误仍返回失败并保留旧文件。不要通过忽略发布错误将运行标成成功。
 
@@ -209,7 +213,7 @@ doctor 检查环境和能力，不证明某个 STEP 的工程计算已通过。�
 
 ## 缓存容量与结果完整性排查
 
-Worker 的每模型 G 缓存当前最多 256 条，Server 另有 256 条 Job 记录容量，两者含义不同，均不是本次完整测量条数。G 缓存淘汰允许重算；Job 容量满应明确 busy，不能静默丢请求。Hermes 应及时消费任务终态并提交结果，不能将 Worker 的缓存或有限 Job 历史作为唯一恢复记录。
+Worker 的 G 缓存按字节预算淘汰。查看 Worker 响应的 `diagnostics.cache`，按缓存类别核对命中率、淘汰次数和超限跳过次数。Server 的 256 条上限针对活跃及历史 Job，满载时先清理已终结任务。Hermes 应及时消费终态并提交完整结果，缓存淘汰不会截断已提交的测量结果。
 
 发现结果数量少于预期时，依次核对：
 

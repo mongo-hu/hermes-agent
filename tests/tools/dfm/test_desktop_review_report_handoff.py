@@ -18,6 +18,7 @@ import pytest
 from tests.tools.dfm.desktop_acceptance import electron_runtime, review_http_server
 from tests.tools.dfm.test_desktop_view_menus import _same_camera, _settled_camera
 from tests.tools.dfm.test_native_geometry_edits import model  # noqa: F401
+from tests.tools.dfm.test_native_session_transport import install_material_corner_rule
 
 
 pytestmark = pytest.mark.skipif(
@@ -134,8 +135,6 @@ def _pending_review(gateway, project_id):
 def _review_handoff(model, tmp_path, monkeypatch, *, wait_seconds=0, reconnect=True):
     from playwright.sync_api import expect
     from tui_gateway import server as gateway
-    from tools.dfm.contracts import EffectiveRule, GeometricRuleBinding
-    from tools.dfm.processes.base import ProcessPlan
 
     service, project_id, wall, _ = model
     _prepare_profile(tmp_path, monkeypatch)
@@ -144,12 +143,8 @@ def _review_handoff(model, tmp_path, monkeypatch, *, wait_seconds=0, reconnect=T
         forming_scopes=[], retire_scope_ids=["SIDE_TEST"],
         expected_revision=review["revision"], expected_snapshot_id=review["snapshot_id"])
     review = service.analysis("review_context", project_id=project_id)
-    binding = GeometricRuleBinding("fixture.handoff.wall", "G_WALL_THK_LOCAL", "fixture.handoff.rule",
-                                   ">=", "identity", check_id="C_FIXTURE_WALL", operand_alias="actual")
-    rules = ProcessPlan("injection", "fixture.handoff", "injection.geometry-core", "fixture",
-        {binding.rule_id: EffectiveRule(0.1, "mm", "fixture:not_production")}, [], {"step"},
-        rule_bindings=[binding], binding_selectors={binding.binding_id: {"actual": {"feature_kind": "main_wall"}}})
-    monkeypatch.setattr("tools.dfm.service.compile_occt_injection_plan", lambda *_args, **_kwargs: rules)
+    # The question and the plan must use the same material-dependent rule.
+    install_material_corner_rule(service)
     last = next(row for row in review["review_groups"] if row["kind"] == "ordinary_structure"
                 and wall["feature_id"] in row["target_refs"])
     service.analysis("confirm_discovery", project_id=project_id,

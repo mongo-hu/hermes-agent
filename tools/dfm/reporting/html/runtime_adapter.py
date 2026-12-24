@@ -15,6 +15,7 @@ from ...contracts import (
     validate_result_manifest_mesh_binding,
 )
 from ...errors import DFMError
+from ...geometry.wall_field import expand_wall_field
 from ...report_catalog import require_report_support
 from ...runtime.result_documents import SMALL_RESULT_KINDS, read_result_document
 
@@ -124,6 +125,8 @@ def _html_field_catalog(
         if len(sources) == 1:
             path = _artifact_path(project_dir, sources[0][0])
         else:
+            # A single source remains a reference to its original, sealed artifact.
+            fields = [expand_wall_field(payload) for _, payload in sources]
             merged = {
                 "schema_version": 2,
                 **(
@@ -132,8 +135,8 @@ def _html_field_catalog(
                     else {"metric_id": metric_id, "quantity_id": quantity_id}
                 ),
                 "unit": unit,
-                "samples": [sample for _, payload in sources for sample in payload.get("samples", [])],
-                "cells": [cell for _, payload in sources for cell in payload.get("cells", [])],
+                "samples": [sample for field in fields for sample in field.get("samples", [])],
+                "cells": [cell for field in fields for cell in field.get("cells", [])],
                 "source_artifact_ids": [artifact.artifact_id for artifact, _ in sources],
             }
             path = output_dir / f"report_scalar_field_{index:03d}.json"

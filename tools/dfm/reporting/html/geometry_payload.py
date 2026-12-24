@@ -6,6 +6,8 @@ every triangle and scalar display value without repeating long sample IDs.
 from collections import defaultdict
 import math
 
+from ...geometry.wall_field import expand_wall_field
+
 
 def merge_triangle_ranges(groups):
     buckets = defaultdict(list)
@@ -63,6 +65,7 @@ def compact_issue(issue):
 
 def scalar_resource(field):
     """Match the viewer's minimum finite sample value per mesh triangle."""
+    field = expand_wall_field(field)
     samples = {row.get('sample_id'): row.get('value') for row in field.get('samples', [])}
     groups = defaultdict(dict)
     for cell in field.get('cells', []):

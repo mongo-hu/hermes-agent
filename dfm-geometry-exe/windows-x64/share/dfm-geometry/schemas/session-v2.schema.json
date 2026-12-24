@@ -205,9 +205,13 @@
         "recognition_timeline": {
           "$ref": "https://hermes.local/dfm/geometry/capabilities-v2.schema.json#/properties/recognition_timeline"
         },
+        "recognition_preparation": {
+          "$ref": "https://hermes.local/dfm/geometry/capabilities-v2.schema.json#/properties/recognition_preparation"
+        },
         "optional_job_methods": {
           "$ref": "https://hermes.local/dfm/geometry/capabilities-v2.schema.json#/properties/optional_job_methods"
         },
+        "wall_field_format": {"const": "packed-v1"},
         "review_approvals": {"type": "boolean"},
         "transport": {
           "const": "stdio-jsonrpc"
@@ -914,6 +918,7 @@
             }
           }
         },
+        "wall_field_format": {"const": "packed-v1"},
         "model_scan": {
           "type": "boolean",
           "description": "After confirmation, scan whole-model material thickness and confirmed main-direction draft independently of feature recognition."

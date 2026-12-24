@@ -329,6 +329,14 @@
             "$ref": "#/$defs/featureKind"
           }
         },
+        "prepare": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "appearance_direction": { "$ref": "#/$defs/direction" },
+            "review_geometry": { "type": "boolean" }
+          }
+        },
         "context": {
           "type": "object",
           "additionalProperties": false,
@@ -852,6 +860,9 @@
         "snapshot_id": {
           "$ref": "#/$defs/snapshotId"
         },
+        "wall_field_format": {"const": "packed-v1"},
+        "model_scan": {"type": "boolean"},
+        "finalize_phase": {"type": "boolean"},
         "items": {
           "type": "array",
           "minItems": 1,
@@ -907,6 +918,7 @@
         "snapshot_id": {
           "$ref": "#/$defs/snapshotId"
         },
+        "wall_field_format": {"const": "packed-v1"},
         "fields": {
           "type": "array",
           "minItems": 1,
