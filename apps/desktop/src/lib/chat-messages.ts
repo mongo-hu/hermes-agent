@@ -79,6 +79,8 @@ export type GatewayEventPayload = {
   title?: string
   project_id?: string
   run_id?: string
+  run_created_at?: string
+  run_updated_at?: string
   viewer_manifest?: string
   report_html?: string
   report_fact_html?: string

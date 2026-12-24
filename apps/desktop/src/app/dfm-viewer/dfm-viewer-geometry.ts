@@ -12,6 +12,31 @@ export interface RenderPrimitive {
   vertices: number[][]
 }
 
+export interface SceneDocument {
+  schema_version: 2
+  render_mesh_snapshot: { render_mesh_snapshot_id?: string; triangle_count: number }
+  primitives: RenderPrimitive[]
+}
+
+export interface TopologyDocument {
+  schema_version: 2
+  topology_snapshot?: { topology_snapshot_id?: string }
+  faces: TopologyFace[]
+  edges?: TopologyEdge[]
+}
+
+export interface PreparedScene {
+  render_mesh_snapshot: SceneDocument['render_mesh_snapshot']
+  topologySnapshotId?: string
+  faces: TopologyFace[]
+  edges: TopologyEdge[]
+  mesh: MergedFaceMeshData
+  outline: Float32Array
+  // Original primitive indices are independent of face-group draw order.
+  triangles: Uint32Array
+  ranges: Map<string, { start: number; count: number }>
+}
+
 export interface RenderTriangleReference {
   primitive_id: string
   render_mesh_snapshot_id?: string
@@ -86,11 +111,11 @@ export function resolveGeometryRefFaceIndices(refs: GeometryReference[] | undefi
 
 /** Convert exact failed-patch references to an overlay on the same render snapshot. */
 export function resolveTriangleRefPositions(
-  primitives: RenderPrimitive[],
+  source: RenderPrimitive[] | PreparedScene,
   refs: RenderTriangleReference[] | undefined,
   snapshotId?: string
 ): Float32Array {
-  const primitiveById = new Map(primitives.map(primitive => [primitive.primitive_id, primitive]))
+  const primitiveById = Array.isArray(source) ? new Map(source.map(primitive => [primitive.primitive_id, primitive])) : null
   const seen = new Set<string>()
   const positions: number[] = []
 
@@ -105,7 +130,19 @@ export function resolveTriangleRefPositions(
       continue
     }
 
-    const primitive = primitiveById.get(ref.primitive_id)
+    if (!Array.isArray(source)) {
+      const range = source.ranges.get(ref.primitive_id)
+      if (!range || !Number.isInteger(ref.triangle_id) || ref.triangle_id < 0 || ref.triangle_id >= range.count) {continue}
+      seen.add(key)
+      const start = range.start + ref.triangle_id * 3
+      for (let i = start; i < start + 3; i++) {
+        const offset = source.triangles[i] * 3
+        positions.push(source.mesh.positions[offset], source.mesh.positions[offset + 1], source.mesh.positions[offset + 2])
+      }
+      continue
+    }
+
+    const primitive = primitiveById!.get(ref.primitive_id)
     const triangle = primitive?.triangles[ref.triangle_id]
 
     if (!triangle || triangle.length !== 3) {

@@ -10,14 +10,14 @@ import time
 from collections import OrderedDict
 from contextlib import contextmanager
 from copy import deepcopy
-from dataclasses import dataclass, fields, is_dataclass, replace
+from dataclasses import dataclass, field, fields, is_dataclass, replace
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Callable, Iterator, Literal, TypeVar, overload
 from uuid import uuid4
 
 from ..contracts import (
-    MANIFEST_SCHEMA_VERSION, FeatureRecord, GeometricFindingRecord, InputRecord,
+    MANIFEST_SCHEMA_VERSION, ArtifactRecord, FeatureRecord, GeometricFindingRecord, InputRecord,
     PlanRecord, ProjectManifest, RunRecord, RunStatus,
 )
 from ..errors import DFMError, ManifestCommitError
@@ -36,13 +36,32 @@ _LOG = logging.getLogger(__name__)
 
 
 @dataclass(frozen=True)
+class ProgressLinks:
+    """Immutable tool-event metadata. Never serialize this in a Run or journal."""
+    count: int
+    latest: ArtifactRecord | None
+    viewer: ArtifactRecord | None
+    html: ArtifactRecord | None
+    fact_html: ArtifactRecord | None
+
+    @classmethod
+    def from_run(cls, run: RunRecord) -> ProgressLinks:
+        rows = run.artifacts
+        links = {a.kind: a for a in rows if a.kind in {"dfm_viewer", "report_html", "report_fact_html"}}
+        return cls(len(rows), rows[-1] if rows else None, links.get("dfm_viewer"),
+                   links.get("report_html"), links.get("report_fact_html"))
+
+
+@dataclass(frozen=True)
 class _CommittedState:
     manifest: ProjectManifest
     journal_end: int
     checkpoint_revision: int
+    # Accessed under the project lock, invalidated with the committed revision.
+    progress_links: dict[str, ProgressLinks] = field(default_factory=dict, compare=False)
 
     def __deepcopy__(self, memo):
-        return replace(self, manifest=_copy_record(self.manifest, memo))
+        return replace(self, manifest=_copy_record(self.manifest, memo), progress_links={})
 
 
 _SCALARS = frozenset((str, int, float, bool, type(None)))
@@ -321,6 +340,16 @@ class ManifestStore:
             selected = run if include_plan else replace(run, plan_snapshot=None)
         return deepcopy(selected)
 
+    def tool_progress(self, run_id: str) -> tuple[RunRecord, ProgressLinks]:
+        """Read counts and latest links from the same revision as the progress scalars."""
+        with self._lock:
+            state = self._projection_state_unlocked()
+            run = self._select_run(state.manifest, run_id)
+            if run_id not in state.progress_links:
+                state.progress_links[run_id] = ProgressLinks.from_run(run)
+            summary = deepcopy(replace(run, plan_snapshot=None, artifacts=[], completed_fragment_refs=[]))
+            return summary, state.progress_links[run_id]
+
     def progress_run(self, run_id: str, *, notify: bool = False) -> RunRecord:
         """Polling needs only scalars. Listener events also carry the last viewer."""
         with self._lock:
@@ -532,6 +561,7 @@ class ManifestStore:
     def update_run(
         self, run_id: str, transform: Callable[[RunRecord], RunRecord],
         expected_revision: int | None = None,
+        *, progress_only: bool = False,
     ) -> RunRecord:
         """Commit one detached Run without copying CAD or snapshot collections.
 
@@ -558,19 +588,32 @@ class ManifestStore:
                 if len(matches) != 1:
                     raise DFMError("manifest_invalid", "Run identities must be unique.")
                 run = matches[0]
-                selected = transform(deepcopy(run))
+                # For stage-only updates both journal projections omit the same
+                # immutable data. A listener receives detached artifact/reference
+                # lists just as it does on the lightweight measurement path.
+                before_run = (replace(run, plan_snapshot=None, artifacts=[], completed_fragment_refs=[])
+                              if progress_only else run)
+                selected = transform(deepcopy(before_run))
                 if not isinstance(selected, RunRecord) or selected.run_id != run_id:
                     raise DFMError("manifest_invalid", "A Run update cannot change its identity.")
-                owned = deepcopy(selected)
+                after_run = deepcopy(selected)
+                owned = after_run
+                if progress_only:
+                    if selected.plan_snapshot is not None or selected.artifacts or selected.completed_fragment_refs:
+                        raise ValueError("A progress update cannot change execution inputs or outputs")
+                    owned = replace(after_run, plan_snapshot=run.plan_snapshot, artifacts=run.artifacts,
+                                    completed_fragment_refs=run.completed_fragment_refs)
+                    selected = replace(selected, artifacts=list(run.artifacts),
+                                       completed_fragment_refs=list(run.completed_fragment_refs))
                 updated = replace(current,
                     runs=[owned if item.run_id == run_id else item for item in current.runs],
                     revision=current.revision + 1, updated_at=datetime.now(timezone.utc).isoformat())
                 # A one-record delta has no order/remove operation, so replay
                 # against the full collection preserves all other Runs/data.
                 before = {"project_id": current.project_id, "revision": current.revision,
-                    "updated_at": current.updated_at, "runs": [run.to_dict()]}
+                    "updated_at": current.updated_at, "runs": [before_run.to_dict()]}
                 after = {"project_id": current.project_id, "revision": updated.revision,
-                    "updated_at": updated.updated_at, "runs": [owned.to_dict()]}
+                    "updated_at": updated.updated_at, "runs": [after_run.to_dict()]}
                 self._commit_unlocked(state, updated, journal.encode(before, after), owned=True)
                 return selected
 
@@ -593,16 +636,19 @@ class ManifestStore:
                 return False
             changes = {}
             if delta is not None:
-                previous = next((a for a in run.artifacts if a.relative_path == delta.relative_path), None)
+                previous = next((a for a in run.artifacts if a.relative_path == delta.relative_path
+                                 or a.artifact_id == delta.artifact_id), None)
                 if previous is not None:
-                    if previous.sha256 != delta.sha256 or previous.size_bytes != delta.size_bytes:
+                    if (previous.relative_path != delta.relative_path or previous.sha256 != delta.sha256
+                            or previous.size_bytes != delta.size_bytes):
                         raise DFMError("artifact_identity_conflict", "A measurement delta changed after registration.")
                     return True
                 # Do not change the progress base during a later RPC.
                 selected = replace(run, artifacts=[*run.artifacts, deepcopy(delta)],
                                    heartbeat_at=now, external_job_id=job_id or run.external_job_id)
             else:
-                owned = _copy_record(list(artifacts), {})
+                # ArtifactRecord is frozen and contains only scalar fields.
+                owned = list(artifacts)
                 paths = {row.relative_path for row in owned}
                 pending = [row for row in run.artifacts if row.kind == "geometric_batch"
                            and row.relative_path not in paths]
@@ -623,15 +669,23 @@ class ManifestStore:
 
             def projection(document, item):
                 part = document.to_dict(fields={"revision", "project_id", "updated_at", *changes})
+                # A registered transport batch only appends one new identity.
+                # The v1 records operation applies to the full checkpoint list.
+                # Project neither the prior files nor unchanged fragment refs.
+                if delta is not None:
+                    item = replace(item, artifacts=[] if item is run else [delta], completed_fragment_refs=[])
                 part["runs"] = [replace(item, plan_snapshot=None).to_dict()]
                 return part
 
             event = journal.encode(projection(current, run), projection(updated, selected))
-            self._commit_unlocked(state, updated, event, owned=True)
+            committed = self._commit_unlocked(state, updated, event, owned=True)
+            previous_links = state.progress_links.get(run_id)
+            if delta is not None and delta.kind == "geometric_batch" and previous_links is not None:
+                committed.progress_links[run_id] = replace(previous_links, count=len(selected.artifacts), latest=delta)
             return True
 
     def _commit_unlocked(self, state: _CommittedState, updated: ProjectManifest,
-                         event: bytes, *, owned: bool = False) -> None:
+                         event: bytes, *, owned: bool = False) -> _CommittedState:
         try:
             journal_end = journal.append(self.journal_path, event, state.journal_end)
         except OSError as exc:
@@ -651,6 +705,7 @@ class ManifestStore:
                 committed = self._read_committed_unlocked()
         remember = _remember_owned if owned else _remember
         remember(self.path, self._state_signature(), committed)
+        return committed
 
     def _read_committed_unlocked(self) -> _CommittedState:
         with _LOCKS_GUARD:

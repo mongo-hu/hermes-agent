@@ -67,7 +67,7 @@ from .reporting.display_name import validate_report_display_name, validate_froze
 from .reporting.report_sources import freeze_report_discovery_sources
 from .runtime.plan_wait import plan_wait_details
 from .project.inputs import InputRegistrar
-from .project.manifest import ManifestStore
+from .project.manifest import ManifestStore, ProgressLinks
 from .project.geometry_edits import GeometryEdit, geometry_identity
 from .project.review_barrier import (
     EDIT_ACTIONS, SAVE_FAILURES, save_identity, require_saved_review,
@@ -85,7 +85,7 @@ from .processes.occt_injection import (
 from .reporting.html import render_html_report
 from .reporting.html.template import ContractError, normalize_editorial_content
 from .reference_dependencies import resolve_reference_dependencies
-from .runtime.jobs import JobManager
+from .runtime.jobs import JobManager, ToolProgressListener
 from .runtime.process import GeometrySessionPool, geometry_capability_identity
 from .review import (annotation_review_groups, forming_scope_review_content, forming_scope_review_groups,
                      structure_review_groups)
@@ -4144,6 +4144,12 @@ class DFMService:
         while True:
             run = self.jobs.progress(project_id, run_id)
             if run.status not in {RunStatus.QUEUED, RunStatus.RUNNING}:
+                # Page turns on an already claimed AI window use its frozen document.
+                following = (run.status is RunStatus.REPORTING
+                             and self.jobs.follow_fact_report(project_id, run_id, on_update))
+                if following:
+                    self.jobs.check_report_version(project_id, run_id)
+                    break
                 # Terminal/report actions need the pinned plan and artifacts.
                 run = self.jobs.status(project_id, run_id)
                 if run.status in {RunStatus.QUEUED, RunStatus.RUNNING}:
@@ -4205,9 +4211,11 @@ class DFMService:
                 {"run_id": run_id, "status": run.status.value},
             )
 
-        self.jobs.require_report_support(run)
-        if (run.plan_snapshot or {}).get("report_metadata") is not None:
-            self.jobs.start_report(project_id, run_id, on_update=on_update)
+        if not following:
+            self.jobs.require_report_support(run)
+        if following or (run.plan_snapshot or {}).get("report_metadata") is not None:
+            if not following:
+                self.jobs.start_report(project_id, run_id, on_update=on_update)
             while True:
                 context = self.jobs.report_interpretation_context(project_id, run_id)
                 current = self.jobs.progress(project_id, run_id)
@@ -4297,7 +4305,12 @@ class DFMService:
                 project_id, run_id, llm_content, on_update=on_update
             )
             current = self.jobs.status(project_id, run_id)
-            return {"ok": True, "project_id": project_id, "accepted": accepted,
+            continuation = {}
+            if current.status is RunStatus.REPORTING:
+                continuation["next_call"] = {"tool": "dfm_analysis", "arguments": {
+                    "action": "report_context", "project_id": project_id, "run_id": run_id, "wait_seconds": 180,
+                }}
+            return {"ok": True, "project_id": project_id, "accepted": accepted, **continuation,
                     "complete": current.status is not RunStatus.REPORTING,
                     "next_action": "result" if current.status is RunStatus.SUCCEEDED else "status",
                     "run": self._report_run_dict(current)}
@@ -4459,7 +4472,7 @@ class DFMService:
             return None
         tool_call_id = str(params.get("_tool_call_id") or "")
 
-        def on_update(updated: RunRecord) -> None:
+        def on_update(updated: RunRecord, links: ProgressLinks) -> None:
             if not callable(progress_callback):
                 return
             terminal = updated.status in {
@@ -4468,31 +4481,8 @@ class DFMService:
                 RunStatus.CANCELLED,
                 RunStatus.BLOCKED,
             }
-            latest = updated.artifacts[-1] if updated.artifacts else None
-            viewer = next(
-                (
-                    item
-                    for item in reversed(updated.artifacts)
-                    if item.kind == "dfm_viewer"
-                ),
-                None,
-            )
-            html_report = next(
-                (
-                    item
-                    for item in reversed(updated.artifacts)
-                    if item.kind == "report_html"
-                ),
-                None,
-            )
-            fact_html_report = next(
-                (
-                    item
-                    for item in reversed(updated.artifacts)
-                    if item.kind == "report_fact_html"
-                ),
-                None,
-            )
+            latest, viewer = links.latest, links.viewer
+            html_report, fact_html_report = links.html, links.fact_html
             latest_text = (
                 f", latest {latest.kind}: {latest.relative_path}"
                 if latest is not None
@@ -4500,7 +4490,7 @@ class DFMService:
             )
             preview = (
                 f"DFM {updated.status.value}: {updated.stage or 'working'} "
-                f"({updated.progress_percent}%, {len(updated.artifacts)} artifacts{latest_text})"
+                f"({updated.progress_percent}%, {links.count} artifacts{latest_text})"
             )
             detail = updated.progress_detail if updated.status is RunStatus.RUNNING else None
             if detail:
@@ -4526,10 +4516,12 @@ class DFMService:
                     stage=updated.stage,
                     percent=updated.progress_percent,
                     progress_detail=detail,
-                    artifact_count=len(updated.artifacts),
+                    artifact_count=links.count,
                     latest_artifact=(latest.relative_path if latest else None),
                     latest_artifact_kind=(latest.kind if latest else None),
                     run_id=updated.run_id,
+                    run_created_at=updated.created_at,
+                    run_updated_at=updated.updated_at,
                     project_id=project_id,
                     viewer_manifest=(
                         str(
@@ -4567,7 +4559,7 @@ class DFMService:
             except Exception:
                 return
 
-        return on_update
+        return ToolProgressListener(on_update)
 
     def _prepare_confirmed_fact(self, manifest: ProjectManifest, params: dict[str, Any], cache=None) -> FactRecord:
         """Use the same validation for individual and atomic form answers."""

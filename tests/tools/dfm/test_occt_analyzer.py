@@ -747,6 +747,14 @@ def test_metric_progress_distinguishes_phase_from_whole_batch():
         {"details": {"pair_index": 3, "candidate_pairs": 10}}, 1, 2)
     assert "候选面对" not in occt_module._metric_detail(
         {"details": {"pair_index": 1, "candidate_pairs": 0}}, 1, 2)
+    detail = occt_module._metric_detail({"stage": "thin_steel.sections", "percent": 29, "details": {
+        "pair_index": 1215, "candidate_pairs": 2858, "side_a_face_index": 4074, "side_b_face_index": 4076,
+    }}, 9, 83)
+    assert "候选面对 1215/2858" in detail and "当前面号 4074 / 4076" in detail
+    assert "已处理面 138/4366" in occt_module._metric_detail(
+        {"details": {"processed_faces": 138, "total_faces": 4366}}, 10, 1)
+    detail = occt_module._metric_detail({"percent": 32, "details": {"completed_work": 336409}}, 9, 33)
+    assert "当前步骤 32%" in detail and "累计工作量 336,409" in detail
 
 
 def test_scalar_field_accepts_only_feature_g_context_identity():

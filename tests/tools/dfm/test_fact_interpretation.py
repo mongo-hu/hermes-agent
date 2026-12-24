@@ -156,7 +156,17 @@ def test_actual_service_chain_accepts_v2_and_commits_before_deadline(managed_cas
     response = service._report_context(project, run_id)
     assert response["ready"] and response["remaining_seconds"] <= 3
     scheduled = manager._futures[manager._report_job_key(run_id)]
-    assert service._report_context(project, run_id)["ready"]
+    assert manager.active_measurement_ids() == []
+    assert manager.status(project, run_id).progress_percent == 98
+    with monkeypatch.context() as check:
+        def unexpected(*args, **kwargs):
+            pytest.fail("Repeated AI page loaded the full plan or decoded the document again")
+        check.setattr(manager, "status", unexpected)
+        check.setattr("tools.dfm.runtime.jobs.interpretation_context", unexpected)
+        page = service._report_context(project, run_id)
+        assert page["ready"]
+        page["interpretation_context"].clear()
+        assert service._report_context(project, run_id)["interpretation_context"] == response["interpretation_context"]
     assert manager._futures[manager._report_job_key(run_id)] is scheduled
     accepted = service._render_html(project, run_id, content(response["interpretation_context"]))
     assert accepted["accepted"]
@@ -188,6 +198,40 @@ def test_explicit_model_failure_finishes_facts_without_waiting_budget(managed_ca
     assert not worker.is_alive() and time.monotonic()-start < 1
     output = next(row for row in manager.status(project, run_id).artifacts if row.kind == "report_html")
     assert (store.project_dir / output.relative_path).read_text() == "<html>failed</html>"
+
+
+def test_submitted_ai_context_does_not_reopen_during_render(managed_case, monkeypatch):
+    entered, release = Event(), Event()
+
+    def build(*args, **kwargs):
+        if kwargs.get("interpretation"):
+            entered.set()
+            release.wait(10)
+        return _facts(*args, **kwargs)
+
+    manager, _, project, run_id, worker, _ = _running(managed_case, monkeypatch, budget=10, builder=build)
+    service = _service(manager)
+    key = manager._report_job_key(run_id)
+    scheduled = manager._futures[key]
+    try:
+        proposed = content(service._report_context(project, run_id)["interpretation_context"])
+        accepted = service._render_html(project, run_id, proposed)
+        assert accepted["accepted"] and not accepted["complete"]
+        assert accepted["next_action"] == "status"
+        assert accepted["next_call"] == {"tool": "dfm_analysis", "arguments": {
+            "action": "report_context", "project_id": project, "run_id": run_id, "wait_seconds": 180,
+        }}
+        assert entered.wait(2)
+        pending = service._report_context(project, run_id, wait_seconds=0)
+        assert not pending["ready"] and not pending["complete"]
+        assert pending["next_action"] == "report_context"
+        assert "interpretation_context" not in pending
+        assert not service._render_html(project, run_id, proposed)["accepted"]
+        assert manager._futures[key] is scheduled
+    finally:
+        release.set()
+        worker.join(3)
+    assert manager.status(project, run_id).status is RunStatus.SUCCEEDED
 
 
 def test_stuck_ai_renderer_cannot_block_timeout_or_late_overwrite(managed_case, monkeypatch):

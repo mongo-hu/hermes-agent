@@ -3,7 +3,7 @@ import { type ReactNode, useEffect, useState } from 'react'
 
 import { Codicon } from '@/components/ui/codicon'
 import type { DfmContinuationInput } from '@/lib/dfm-continuation'
-import { formatDfmReportStage } from '@/lib/dfm-viewer-events'
+import { type DfmReportProgress, formatDfmReportStage } from '@/lib/dfm-viewer-events'
 import { $dfmReportProgress, type DfmViewerTarget } from '@/store/dfm-viewer'
 import { notifyError } from '@/store/notifications'
 import { $dfmReportRecord, $previewTarget, setPreviewTarget } from '@/store/preview'
@@ -27,6 +27,38 @@ interface DfmWorkbenchProps {
   target: DfmViewerTarget | null
 }
 
+function RunElapsed({ started }: { started: number }) {
+  const [now, setNow] = useState(Date.now)
+  useEffect(() => {
+    const timer = window.setInterval(() => setNow(Date.now()), 1000)
+    return () => window.clearInterval(timer)
+  }, [])
+  const seconds = Math.max(0, Math.floor((now - started) / 1000))
+  return <span className="tabular-nums">本次运行 {Math.floor(seconds / 60)}分{String(seconds % 60).padStart(2, '0')}秒</span>
+}
+
+function RunProgress({ progress }: { progress: DfmReportProgress }) {
+  const { stage, status, createdAt, updatedAt, detail, percent } = progress
+  const reporting = status === 'reporting'
+  // Keep raw feature identities available on hover without pushing the
+  // changing counts offscreen, especially in a narrow workbench.
+  const visibleDetail = detail?.split(' · ').filter(part => !/^(feature-|G_)/.test(part)).join(' · ') || detail
+  return (
+    <div className="basis-full space-y-1 text-xs text-muted-foreground">
+      <div className="flex flex-wrap items-center gap-x-3 gap-y-1">
+        <span className="font-medium text-foreground" role="status">
+          {reporting ? '报告生成中 · ' : ''}{formatDfmReportStage(stage || (reporting ? 'report_queued' : 'starting'))}
+        </span>
+        {percent !== undefined && <span className="tabular-nums">总进度 {percent}%</span>}
+        {createdAt !== undefined && <RunElapsed started={createdAt} />}
+        {updatedAt !== undefined && <span className="ml-auto tabular-nums">更新于 {new Date(updatedAt).toLocaleTimeString('zh-CN', { hour12: false })}</span>}
+      </div>
+      {visibleDetail && !reporting && <div className="break-all tabular-nums" title={detail}>{visibleDetail}</div>}
+      <progress aria-label="DFM 分析总进度" className="block h-1 w-full accent-primary" max={100} value={percent} />
+    </div>
+  )
+}
+
 export function DfmWorkbench({ analysisView, measurementActions, onContinueAnalysis, target }: DfmWorkbenchProps) {
   const record = useStore($dfmReportRecord)
   const preview = useStore($previewTarget)
@@ -40,7 +72,7 @@ export function DfmWorkbench({ analysisView, measurementActions, onContinueAnaly
   const isFactPreview = Boolean(report?.dfmReport?.isFactPreview)
   const activeProgress =
     reportProgress &&
-    (reportProgress.status === 'reporting' || (reportProgress.status === 'running' && !!reportProgress.detail)) &&
+    ['queued', 'running', 'reporting'].includes(reportProgress.status) &&
     (!target || (target.projectId === reportProgress.projectId && (!target.runId || target.runId === reportProgress.runId)))
       ? reportProgress
       : null
@@ -156,7 +188,7 @@ export function DfmWorkbench({ analysisView, measurementActions, onContinueAnaly
             {target?.failure
               ? '分析未完成'
               : activeProgress
-                ? `${formatDfmReportStage(activeProgress.stage)}${activeProgress.percent !== undefined ? ` ${activeProgress.percent}%` : ''}`
+                ? (activeProgress.status === 'reporting' ? '生成报告' : '分析中')
                 : target
                   ? STATUS_COPY[target.status]
                   : '报告已生成'}
@@ -251,23 +283,10 @@ export function DfmWorkbench({ analysisView, measurementActions, onContinueAnaly
             )}
             {isFactPreview && (
               <span className="basis-full text-xs text-primary" role="status">
-                事实版已就绪，可先查看；AI 解读生成中…
+                事实版已就绪，可先查看。
               </span>
             )}
-            {activeProgress?.status === 'running' && !target?.failure && (
-              <div className="basis-full space-y-1 text-xs text-muted-foreground" role="status">
-                <div className="break-all">{activeProgress.detail}</div>
-                {activeProgress.percent !== undefined && (
-                  <progress aria-label="DFM 分析总进度" className="block h-1 w-full" max={100} value={activeProgress.percent} />
-                )}
-              </div>
-            )}
-            {!isFactPreview && activeProgress?.status === 'reporting' && (
-              <span className="basis-full text-xs text-muted-foreground" role="status">
-                报告生成中：{formatDfmReportStage(activeProgress.stage)}
-                {activeProgress.percent !== undefined ? `（${activeProgress.percent}%）` : ''}
-              </span>
-            )}
+            {activeProgress && !target?.failure && <RunProgress key={activeProgress.runId} progress={activeProgress} />}
           </div>
           <div className="relative min-h-0 overflow-hidden">
             <div className="h-full min-h-0" hidden={showingReport}>

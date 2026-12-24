@@ -73,6 +73,38 @@ def test_poll_skips_plan_and_evidence_even_at_service_entry(instance, monkeypatc
             assert result["ready"] is False
 
 
+def test_tool_heartbeat_keeps_links_and_count_without_rescanning_after_append(instance, monkeypatch):
+    service, store, run = instance
+    project_id = store.project_dir.name
+    sent = []
+    listener = service._tool_progress_listener(project_id, {
+        "_tool_progress_callback": lambda *args, **kwargs: sent.append(kwargs),
+    })
+    service.jobs._listeners[run.run_id] = listener
+    viewer = artifact("viewer", "dfm_viewer")
+    store.commit_measurement("run", now="1", plan_id="plan", artifacts=[viewer])
+    event = job_module.WorkerEvent(1, "progress", stage="thin_steel.sections", percent=35)
+
+    def heartbeat():
+        service.jobs._record_event(project_id, "run", event, validated_plan_id="plan")
+
+    heartbeat()
+    with monkeypatch.context() as patch:
+        def forbidden(*args, **kwargs):
+            pytest.fail("heartbeat rescanned the artifact table")
+        patch.setattr(storage.ProgressLinks, "from_run", forbidden)
+        store.commit_measurement("run", now="2", delta=artifact("batch"))
+        heartbeat()
+        heartbeat()
+    assert [e["artifact_count"] for e in sent] == [1, 2, 2]
+    assert all(e["viewer_manifest"].endswith("viewer.json") for e in sent)
+    assert sent[-1]["latest_artifact_kind"] == "geometric_batch"
+    store.commit_measurement("run", now="3", plan_id="plan", artifacts=[artifact("new", "dfm_viewer")])
+    heartbeat()
+    assert sent[-1]["viewer_manifest"].endswith("new.json")
+    assert store.tool_progress("run")[1] == storage.ProgressLinks.from_run(cold(store).runs[0])
+
+
 def test_pinned_inputs_and_save_barrier_survive_publication_and_plan_replacement(instance):
     service, store, run = instance
     validated = []
@@ -95,6 +127,29 @@ def test_pinned_inputs_and_save_barrier_survive_publication_and_plan_replacement
         with pytest.raises(DFMError) as exc:
             check()
         assert exc.value.code == "review_save_pending"
+
+
+def test_transport_delta_and_stage_do_not_serialize_historical_outputs(instance, monkeypatch):
+    service, store, run = instance
+    previous = [artifact(f"old{i}", "scalar_field") for i in range(200)]
+    store.update_run("run", lambda item: replace(item, artifacts=previous, completed_fragment_refs=["f0"]))
+    store.checkpoint()
+    original = ArtifactRecord.to_dict
+
+    def checked(item):
+        assert not item.artifact_id.startswith("old")
+        return original(item)
+
+    with monkeypatch.context() as guard:
+        guard.setattr(ArtifactRecord, "to_dict", checked)
+        store.commit_measurement("run", now="t", delta=artifact("batch"))
+        service.jobs._advance_stage(store.project_dir.name, "run", "rule_evaluation", 75)
+    assert b"old199" not in store.journal_path.read_bytes()
+    persisted = cold(store).runs[0]
+    assert persisted.plan_snapshot == run.plan_snapshot
+    assert persisted.artifacts == [*previous, artifact("batch")]
+    assert persisted.completed_fragment_refs == ["f0"]
+    assert persisted.progress_percent == 75
 
 
 def test_overlapping_deltas_survive_cold_replay_and_failed_commit(instance, monkeypatch):

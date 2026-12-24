@@ -191,6 +191,10 @@ _LONG_HANDLERS = frozenset(
         # responsive; completion is read-only and write_json is lock-guarded.
         "complete.path",
         "complete.slash",
+        # Project checkpoints and explicit cancellation can wait on disk or a
+        # running job. Keep the WS reader free for other actions in this tab.
+        "dfm.measurement.status",
+        "dfm.measurement.cancel",
         "llm.oneshot",
         # Pet RPCs hit the network (manifest fetch / spritesheet download) or do
         # per-frame PNG decode/encode (pet.cells): inline they serialize on the
@@ -1286,7 +1290,15 @@ def dispatch(req: dict, transport: Optional[Transport] = None) -> dict | None:
 
         _rid, method, _params = normalized
         if method not in _LONG_HANDLERS:
-            return handle_request(req)
+            started = time.monotonic()
+            try:
+                return handle_request(req)
+            finally:
+                elapsed = time.monotonic() - started
+                if elapsed > 0.2:
+                    # Don't log parameters, arbitrary client strings or results.
+                    logger.warning("Slow inline RPC method=%s elapsed_ms=%.1f",
+                                   method if method in _methods else "<unknown>", elapsed * 1000)
 
         # Snapshot the context so the pool worker sees the bound transport.
         ctx = contextvars.copy_context()
@@ -3882,6 +3894,8 @@ def _on_tool_progress(
             "latest_artifact",
             "latest_artifact_kind",
             "progress_detail",
+            "run_created_at",
+            "run_updated_at",
             "run_id",
             "project_id",
             "viewer_manifest",
@@ -8394,15 +8408,18 @@ def _dfm_measurement(rid, params, *, cancel):
     if err:
         return err
     transport = current_transport()
-    if _session_source(session) != "desktop" or (transport and session.get("transport") is not transport):
+
+    def session_current():
+        return (_sessions.get(params["session_id"]) is session
+                and _session_source(session) == "desktop"
+                and (not transport or session.get("transport") is transport))
+
+    if not session_current():
         return _dfm_continuation_error(rid, "dfm_session_mismatch", "请返回原分析窗口操作。")
     with _sessions_lock:
         sessions = _sessions.copy()
     try:
-        with session["history_lock"]:
-            if _sessions.get(params["session_id"]) is not session:
-                return _err(rid, 4001, "session not found")
-            return _ok(rid, measurement(session, sessions, params, cancel=cancel))
+        return _ok(rid, measurement(session, sessions, params, cancel=cancel, session_current=session_current))
     except DFMError as exc:
         return _dfm_continuation_error(rid, exc.code, exc.message)
 

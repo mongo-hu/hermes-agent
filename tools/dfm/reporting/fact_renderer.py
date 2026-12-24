@@ -27,15 +27,15 @@ def _json(value: Any) -> str:
     return json.dumps(value, ensure_ascii=False, separators=(",", ":"), allow_nan=False).replace("<", "\\u003c").replace("\u2028", "\\u2028").replace("\u2029", "\\u2029")
 
 
-def _validate_public_document(document: dict) -> None:
+def _validate_public_document(document: dict) -> str:
     if not isinstance(document, dict) or document.get("schema_version") != "dfm.report-document/v2":
         raise ValueError("Expected a public v2 report document")
     report = document.get("report", {})
     for name in ("public_id", "display_name", "analysis_date", "ruleset_label"):
         if not isinstance(report.get(name), str) or not report[name].strip():
             raise ValueError(f"Missing public report field: {name}")
-    numbers = [x["number"] for x in document.get("issues", [])]
-    if len(numbers) != len(set(numbers)):
+    numbers = {x["number"] for x in document.get("issues", [])}
+    if len(numbers) != len(document.get("issues", [])):
         raise ValueError("Duplicate public issue number")
     categories = {x["number"] for x in document.get("categories", [])}
     for issue in document.get("issues", []):
@@ -113,7 +113,7 @@ def _validate_public_document(document: dict) -> None:
             for item in value:
                 walk(item)
     walk(document)
-    _json(document)
+    return _json(document)
 
 
 def _public_document(document: dict) -> dict:
@@ -145,8 +145,7 @@ def render_fact_document(document: dict, output_dir: Path, *, page_plan: dict | 
     fonts_seconds = monotonic() - started
     shell = (ASSETS / "shell.html").read_text(encoding="utf-8")
     licenses = _json(font_evidence.pop("licenses"))
-    def compose(candidate):
-        doc_json = _json(candidate)
+    def compose(candidate, doc_json):
         plan_json = _json(page_plan)
         values = {"__REPORT_CSS__": font_css + "\n" + styles, "__REPORT_DOCUMENT__": doc_json,
                   "__REPORT_PAGE_PLAN__": plan_json, "__REPORT_FONT_LICENSES__": licenses,
@@ -189,19 +188,33 @@ def render_fact_document(document: dict, output_dir: Path, *, page_plan: dict | 
                         sum(len(i.get("supplementary_image_indices") or ()) for i in (candidate.get("issues") or ())),
                     )
 
+                # The editor already converges the byte count and both limit flags.
+                # Retain that exact serialization in the private page until export.
+                # A new document realm invalidates the cache on every layout change.
+                def serialize_delivery():
+                    return page.evaluate("""async () => {
+                        const runtime = window.reportRuntime;
+                        const html = await runtime.editor.serialize();
+                        window.__dfmDelivery = html;
+                        return [new TextEncoder().encode(html).length, runtime.document.report.resource_grade];
+                    }""")
+
+                measured_grade = None
                 def measure_bytes(candidate, *, force_browser: bool = False):
-                    nonlocal plan, measured_once, measured_key
-                    _validate_public_document(candidate)
+                    nonlocal plan, measured_once, measured_key, measured_grade
                     key = _layout_key(candidate)
                     if key == measured_key:
                         # Numeric byte metadata cannot change layout. Avoid a
                         # full font/image decode when resolving its fixed point.
-                        page.evaluate("value => window.reportRuntime.document.report.resource_grade = value", candidate["report"].get("resource_grade"))
-                        size = page.evaluate("async () => new TextEncoder().encode(await window.reportRuntime.editor.serialize()).length")
+                        grade = candidate["report"].get("resource_grade")
+                        if measured_grade == grade:
+                            return budget_audit[-1]["bytes"]
+                        page.evaluate("value => window.reportRuntime.document.report.resource_grade = value", grade)
+                        size, measured_grade = serialize_delivery()
                         measured_once = True
                         budget_audit.append({"bytes": size, "grade": deepcopy(candidate["report"].get("resource_grade"))})
                         return size
-                    composed = compose(candidate)
+                    composed = compose(candidate, _validate_public_document(candidate))
                     composed_len = len(composed.encode("utf-8"))
                     grade = candidate.get("report", {}).get("resource_grade") or {}
                     soft_lim = grade.get("soft_limit_bytes")
@@ -227,7 +240,7 @@ def render_fact_document(document: dict, output_dir: Path, *, page_plan: dict | 
                         raise ValueError(error or "Unexpected script or resource request")
                     plan = page.evaluate("window.reportRuntime.pagePlan")
                     measured_key = key
-                    size = page.evaluate("async () => new TextEncoder().encode(await window.reportRuntime.editor.serialize()).length")
+                    size, measured_grade = serialize_delivery()
                     measured_once = True
                     budget_audit.append({"bytes":size, "grade":deepcopy(candidate["report"].get("resource_grade"))})
                     return size
@@ -296,7 +309,7 @@ def render_fact_document(document: dict, output_dir: Path, *, page_plan: dict | 
                     raise ValueError('Report-visible text contains internal provenance; see private visible-text-audit.json')
                 page.evaluate("window.reportRuntime.setTheme(false)")
                 page.locator("#pagePlan").evaluate("(node,value)=>node.textContent=value", _json(plan))
-                serialized = page.evaluate("window.reportRuntime.editor.serialize()")
+                serialized = page.evaluate("() => { const html = window.__dfmDelivery; delete window.__dfmDelivery; return html }")
                 html_bytes = serialized.encode("utf-8")
                 if new_delivery_grade and document["report"]["resource_grade"]["delivery_bytes"] != len(html_bytes):
                     raise ValueError("Report bytes changed after fixed delivery budget measurement")

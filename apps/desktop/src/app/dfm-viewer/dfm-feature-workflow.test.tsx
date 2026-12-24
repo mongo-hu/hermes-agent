@@ -45,6 +45,20 @@ vi.mock('three/addons/controls/TrackballControls.js', async () => {
   }
 })
 
+vi.mock('./dfm-viewer-loader.worker?worker&inline', async () => {
+  const { prepareScene } = await import('./dfm-prepare-scene')
+  return { default: class {
+    scene!: Parameters<typeof prepareScene>[0]
+    onmessage!: (event: { data: { value: unknown } }) => void
+    postMessage({ kind, bytes }: { kind: string; bytes: ArrayBuffer }) {
+      const value = JSON.parse(new TextDecoder().decode(bytes))
+      if (kind === 'scene') {this.scene = value}
+      this.onmessage({ data: { value: kind === 'topology' ? prepareScene(this.scene, value) : value } })
+    }
+    terminate() {}
+  } }
+})
+
 const previousBridge = window.hermesDesktop
 const previousScroll = Element.prototype.scrollIntoView
 afterEach(() => {
@@ -78,7 +92,7 @@ function expand(label: string) {
   return details
 }
 
-async function mountObjectMenuWorkflow(inWorkbench = false, embedded = false) {
+async function mountObjectMenuWorkflow(inWorkbench = false, embedded = false, streamed = false) {
   vi.stubGlobal('ResizeObserver', class { observe() {} disconnect() {} })
   vi.stubGlobal('requestAnimationFrame', (frame: FrameRequestCallback) => { rendered.frame = frame; return 0 })
   vi.stubGlobal('cancelAnimationFrame', () => {})
@@ -116,10 +130,17 @@ async function mountObjectMenuWorkflow(inWorkbench = false, embedded = false) {
 
   const api = vi.fn(async (_request: { path: string; method?: string; body?: unknown }) => structuredClone(state))
   const readJsonFile = vi.fn(async (path: string) => path.endsWith('scene.json') ? scene : path.endsWith('topology.json') ? topology : manifest)
+  const readJsonChunk = vi.fn(async (path: string, offset: number | null) => {
+    const value = path.endsWith('final.json') ? { ...manifest, scope_id: 'analysis-final', status: 'completed' } : await readJsonFile(path)
+    const bytes = new TextEncoder().encode(JSON.stringify(value))
+    return { revision: path, size: bytes.byteLength, bytes: offset === null ? new ArrayBuffer(0) : bytes.buffer }
+  })
   const openDfmViewerWindow = vi.fn(async () => ({ ok: true }))
-  Object.defineProperty(window, 'hermesDesktop', { configurable: true, value: { api, readJsonFile, openDfmViewerWindow } })
+  Object.defineProperty(window, 'hermesDesktop', { configurable: true, value: {
+    api, readJsonFile, openDfmViewerWindow, readJsonChunk: streamed ? readJsonChunk : undefined
+  } })
   const target = { projectId: project, manifestPath: '/project/viewer.json', status: 'discovery' as const }
-  render(inWorkbench
+  const view = render(inWorkbench
     ? <DfmWorkbench analysisView={<div>Analysis conversation</div>} target={target} />
     : <DfmViewerPane embedded={embedded} target={target} />)
   await screen.findByText('带孔 BOSS 柱 · 1 组待确认', {}, { timeout: 5000 })
@@ -138,7 +159,8 @@ async function mountObjectMenuWorkflow(inWorkbench = false, embedded = false) {
     }
   }
 
-  return { api, canvas, clickCanvas, readJsonFile, openDfmViewerWindow, getState: () => state, setState: (next: ReviewContext) => { state = next } }
+  return { api, canvas, clickCanvas, readJsonFile, readJsonChunk, view, target, openDfmViewerWindow,
+    getState: () => state, setState: (next: ReviewContext) => { state = next } }
 }
 
 async function mountFormingWorkflow(inWorkbench = false) {
@@ -211,6 +233,54 @@ function directionArrowVisible() {
 }
 
 describe('candidate confirmation and feature editing', () => {
+  it('keeps the selected face, camera and buffers when only the result manifest changes', async () => {
+    const { canvas, clickCanvas, readJsonChunk, view, target } = await mountObjectMenuWorkflow(false, false, true)
+    clickCanvas(4)
+    expect(screen.getByText('当前面 #3')).toBeTruthy()
+    const camera = rendered.camera
+    const selected = faceMaterials()
+    readJsonChunk.mockClear()
+    view.rerender(<DfmViewerPane target={{ ...target, manifestPath: '/project/final.json', status: 'completed' }} />)
+    await screen.findByText(/analysis-final/)
+    expect(document.querySelector('canvas')).toBe(canvas)
+    expect(rendered.camera).toBe(camera)
+    expect(screen.getByText('当前面 #3')).toBeTruthy()
+    expect(faceMaterials()).toEqual(selected)
+    expect(readJsonChunk.mock.calls.filter(([, offset]) => offset !== null)).toEqual([['/project/final.json', 0]])
+  })
+
+  it('sleeps between changes and redraws once when a hidden model is revealed', async () => {
+    let notify: (entries: { isIntersecting: boolean }[]) => void = () => {}
+    vi.stubGlobal('IntersectionObserver', class {
+      constructor(callback: typeof notify) { notify = callback }
+      observe() {}
+      disconnect() {}
+    })
+    const { canvas, clickCanvas } = await mountObjectMenuWorkflow()
+    const host = canvas.parentElement!
+    const drawPending = () => {
+      const pending = rendered.frame
+      expect(pending).toBeTypeOf('function')
+      rendered.frame = null
+      pending!(performance.now())
+    }
+    drawPending()
+    expect(rendered.frame).toBeNull()
+    const camera = rendered.camera
+    clickCanvas(2)
+    drawPending()
+    expect(rendered.frame).toBeNull()
+    notify([{ isIntersecting: false }])
+    host.hidden = true
+    clickCanvas(null)
+    expect(rendered.frame).toBeNull()
+    host.hidden = false
+    notify([{ isIntersecting: true }])
+    drawPending()
+    expect(rendered.camera).toBe(camera)
+    expect(rendered.frame).toBeNull()
+  })
+
   it.each([
     { surface: 'workbench', inWorkbench: true, embedded: false, canPopout: true },
     { surface: 'legacy embedded viewer', inWorkbench: false, embedded: true, canPopout: true },

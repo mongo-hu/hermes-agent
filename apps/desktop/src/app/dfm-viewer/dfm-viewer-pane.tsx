@@ -26,13 +26,12 @@ import { type AnnotationKind, confirmedFeatureIds, type ReviewAnnotation, type R
 import { parseDirectionVector, reviewBuckets, reviewEditTimeout, reviewGeometry, scopeDisplayGeometry } from './dfm-review'
 import { canFinishDirectionLocally, captureReviewEdit, formingScopeModified, geometryRefsEqual, isReviewConflict, type ReviewEditBase, reviewEditUnchanged } from './dfm-review-edits'
 import { DfmReviewPanel, type DfmReviewPanelActions, type DfmScopePreparation, removableObjectReviewGroup } from './dfm-review-panel'
-import { resolveReviewDisplayRefs, type TopologyEdge } from './dfm-viewer-geometry'
+import { type LoadedGeometry, loadViewer } from './dfm-viewer-loader'
 import {
   type GeometryReference,
-  type RenderPrimitive,
   type RenderTriangleReference,
   resolveGeometryRefFaceIndices,
-  type TopologyFace
+  resolveReviewDisplayRefs
 } from './dfm-viewer-geometry'
 import {
   classifyViewerIssueType,
@@ -98,43 +97,6 @@ interface ViewerManifest {
   status?: 'completed' | 'partial' | 'discovery' | 'preview'
   topology_path: string
   verification_level: string
-}
-
-interface RenderSceneDocument {
-  primitives: RenderPrimitive[]
-  render_mesh_snapshot: { render_mesh_snapshot_id?: string; triangle_count: number }
-  schema_version: 2
-}
-
-interface TopologyDocument {
-  faces: TopologyFace[]
-  edges?: TopologyEdge[]
-  schema_version: 2
-}
-
-
-function dirname(filePath: string): string {
-  const index = Math.max(filePath.lastIndexOf('/'), filePath.lastIndexOf('\\'))
-
-  return index < 0 ? '' : filePath.slice(0, index)
-}
-
-function joinPath(base: string, child: string): string {
-  const separator = base.includes('\\') ? '\\' : '/'
-
-  return `${base.replace(/[\\/]$/, '')}${separator}${child}`
-}
-
-async function readJson<T>(filePath: string): Promise<T> {
-  const readJsonFile = window.hermesDesktop.readJsonFile
-
-  if (readJsonFile) {
-    return (await readJsonFile(filePath)) as T
-  }
-
-  const result = await window.hermesDesktop.readFileText(filePath)
-
-  return JSON.parse(result.text) as T
 }
 
 
@@ -693,9 +655,10 @@ export function DfmViewerPane({ embedded = false, showPopout = embedded, target,
   const savedReviewForContinuation = useRef<{ context: ReviewContext; owner: string } | null>(null)
   const [manifest, setManifest] = useState<ViewerManifest | null>(null)
   const projectId = target.projectId ?? manifest?.project_id
-  const [scene, setScene] = useState<RenderSceneDocument | null>(null)
-  const [topologyFaces, setTopologyFaces] = useState<TopologyFace[]>([])
-  const [topologyEdges, setTopologyEdges] = useState<TopologyEdge[]>([])
+  const [geometry, setGeometry] = useState<LoadedGeometry | null>(null)
+  const scene = geometry?.scene
+  const topologyFaces = scene?.faces ?? []
+  const topologyEdges = scene?.edges ?? []
   const [activeIssueId, setActiveIssueId] = useState<string | null>(null)
   const [activeFeatureId, setActiveFeatureId] = useState<string | null>(null)
   const [reviewNavigation, setReviewNavigation] = useState<ReviewNavigation | null>(null)
@@ -768,7 +731,6 @@ export function DfmViewerPane({ embedded = false, showPopout = embedded, target,
     setDirectionError('')
     setSavingFeature(false)
     setDraftFaceIndices(null)
-    setReviewGeometryRefs([])
   }, [projectId, target.manifestPath])
 
   useEffect(() => {
@@ -781,77 +743,50 @@ export function DfmViewerPane({ embedded = false, showPopout = embedded, target,
     const signature = JSON.stringify([reloadRequest, manifestPath, target.projectId, target.revision, target.status])
 
     if (loadedTargetSignature.current === signature) {return}
-    let cancelled = false
+    const controller = new AbortController()
+    const { signal } = controller
 
     async function load() {
       try {
         setError('')
-        setManifest(null)
-        setScene(null)
-        setTopologyFaces([])
-        setTopologyEdges([])
-        setPickedFaceIndex(null)
-        setActiveDirectionId(null)
-        setLatestReviewContext(null)
-        currentReviewContext.current = null
-        setFocusRequest({ sequence: 0, faceIndices: [] })
-        setActiveIssueId(null)
-        setActiveFeatureId(null)
-        setReviewNavigation(null)
-        setHighlightedFeatureIds([])
-        setHighlightSelection(null)
-        setReviewGeometryRefs([])
-        setClarificationPriorityFeatureId(null)
-        setEditingFeatureId(null)
-        setEditingFeatureBaseline(null)
-        setEditingScopeId(null)
-        setEditingAnnotation(null)
-        setDraftFaceIndices(null)
-        setReviewError('')
-
-        if (!workingViewer.current) {setReviewNotice('')}
-        const nextManifest = await readJson<ViewerManifest>(manifestPath)
-
-        if (nextManifest.contract_version !== 'hermes.dfm.viewer/v2') {
-          throw new Error('不支持的 DFM 查看器协议')
-        }
-
-        if (
-          nextManifest.project_id &&
-          (!/^dfm_[a-f0-9]{12,32}$/.test(nextManifest.project_id) ||
-            (target.projectId && target.projectId !== nextManifest.project_id))
-        ) {
-          throw new Error('DFM 项目身份不一致，请重新打开对应项目。')
-        }
-
-        const artifactDir = dirname(manifestPath)
-
-        const [nextScene, topology] = await Promise.all([
-          readJson<RenderSceneDocument>(joinPath(artifactDir, nextManifest.scene_path)),
-          readJson<TopologyDocument>(joinPath(artifactDir, nextManifest.topology_path))
-        ])
-
-        if (nextScene.schema_version !== 2 || topology.schema_version !== 2) {
-          throw new Error('不支持的共享几何工件协议')
-        }
-
-        if (cancelled) {
-          return
-        }
-
+        const { manifest: nextManifest, geometry: next } = await loadViewer<ViewerManifest>(
+          manifestPath, target.projectId, geometry, signal
+        )
+        if (signal.aborted) {return}
+        setGeometry(next)
         setManifest(nextManifest)
         loadedTargetSignature.current = signature
         setProjectRevision(nextManifest.project_revision ?? null)
-        setScene(nextScene)
-        setTopologyFaces(topology.faces)
-        setTopologyEdges(topology.edges ?? [])
-        const initialIssueId = (nextManifest.issue_groups ?? presentViewerIssues(nextManifest.issues))[0]?.evaluation_id ?? null
-        const initialFeatureId = initialIssueId ? null : (nextManifest.features?.[0]?.feature_id ?? null)
-        setActiveIssueId(initialIssueId)
-        setActiveFeatureId(initialFeatureId)
-        setHighlightedFeatureIds(initialFeatureId ? [initialFeatureId] : [])
+        // Saving a direction may deliver the new review before its viewer.
+        // An already-mounted panel doesn't refetch an unchanged revision.
+        const review = currentReviewContext.current
+        if (review && (review.project_id !== nextManifest.project_id ||
+            review.revision !== nextManifest.project_revision || review.snapshot_id !== nextManifest.snapshot_id)) {
+          setLatestReviewContext(null)
+          currentReviewContext.current = null
+        }
+        setReviewError('')
+        if (!workingViewer.current) {setReviewNotice('')}
+        const issues = nextManifest.issue_groups ?? presentViewerIssues(nextManifest.issues)
+        if (geometry === next) {
+          const ids = new Set(nextManifest.features?.map(feature => feature.feature_id))
+          setHighlightedFeatureIds(current => current.filter(id => ids.has(id)))
+          setActiveFeatureId(id => id && ids.has(id) ? id : null)
+          setClarificationPriorityFeatureId(id => id && ids.has(id) ? id : null)
+          setActiveIssueId(id => issues.some(issue => issue.evaluation_id === id) ? id : null)
+          setHighlightSelection(current => current?.category === 'structure' && current.objectId && !ids.has(current.objectId) ? null : current)
+          setReviewNavigation(null)
+        } else {
+          clearHighlight()
+          setFocusRequest({ sequence: 0, faceIndices: [] })
+          const initialIssueId = issues[0]?.evaluation_id ?? null
+          const initialFeatureId = initialIssueId ? null : (nextManifest.features?.[0]?.feature_id ?? null)
+          setActiveIssueId(initialIssueId)
+          setActiveFeatureId(initialFeatureId)
+          setHighlightedFeatureIds(initialFeatureId ? [initialFeatureId] : [])
+        }
       } catch (cause) {
-        if (!cancelled) {
+        if (!signal.aborted) {
           setError(cause instanceof Error ? cause.message : String(cause))
         }
       }
@@ -859,16 +794,15 @@ export function DfmViewerPane({ embedded = false, showPopout = embedded, target,
 
     void load()
 
-    return () => {
-      cancelled = true
-    }
-  }, [reloadRequest, target.manifestPath, target.projectId, target.revision, target.status, editingGeometry])
+    return () => controller.abort()
+  }, [reloadRequest, target.manifestPath, target.projectId, target.revision, target.status, editingGeometry, clearHighlight, geometry])
 
   const activeFeatures = useMemo(() => {
+    if (reviewGeometryRefs.length) {return [{ geometry_refs: reviewGeometryRefs }]}
     const highlighted = new Set(highlightedFeatureIds)
 
     return (manifest?.features ?? []).filter(feature => highlighted.has(feature.feature_id))
-  }, [highlightedFeatureIds, manifest])
+  }, [highlightedFeatureIds, manifest, reviewGeometryRefs])
 
   const clarificationRequest =
     clarifyRequest?.context?.mode === 'dfm_analysis_batch' && clarifyRequest.context.projectId === projectId
@@ -1546,11 +1480,12 @@ export function DfmViewerPane({ embedded = false, showPopout = embedded, target,
 
   const activeDirectionScope = latestReviewContext?.forming_scopes.find(scope => scope.forming_scope_id === activeDirectionId && scope.status !== 'stale')
 
-  const axisState: DirectionAxisState | null = directionDraft ? {
+  const axisState = useMemo<DirectionAxisState | null>(() => directionDraft ? {
     scopeId: directionDraft.scope.forming_scope_id, direction: parseDirectionVector(directionDraft.text),
     geometryRefs: scopeDisplayGeometry(directionDraft.scope), editing: !editingScopeId, mode: directionDraft.mode, origin: directionDraft.origin
   } : activeDirectionScope ? { scopeId: activeDirectionScope.forming_scope_id, direction: activeDirectionScope.draw_direction,
-    geometryRefs: scopeDisplayGeometry(activeDirectionScope), editing: false, mode: 'rotate', origin: axisOrigins[activeDirectionScope.forming_scope_id] } : null
+    geometryRefs: scopeDisplayGeometry(activeDirectionScope), editing: false, mode: 'rotate', origin: axisOrigins[activeDirectionScope.forming_scope_id] } : null,
+    [directionDraft, editingScopeId, activeDirectionScope, axisOrigins])
 
   const displayFormingScope = directionDraft?.scope.mode === 'local' ? directionDraft.scope
     : activeDirectionScope?.mode === 'local' ? activeDirectionScope : null
@@ -1800,7 +1735,7 @@ export function DfmViewerPane({ embedded = false, showPopout = embedded, target,
     )
   }
 
-  if (!manifest || !scene) {
+  if (!manifest || !scene || (target.projectId && manifest.project_id && target.projectId !== manifest.project_id)) {
     return (
       <main className="grid h-full place-items-center bg-[#10151d] text-xs text-slate-300">正在生成 STEP 预览…</main>
     )
@@ -1869,22 +1804,7 @@ export function DfmViewerPane({ embedded = false, showPopout = embedded, target,
       >
         <div className="relative min-h-0 overflow-hidden">
           <ModelCanvas
-            activeFeatures={
-              reviewGeometryRefs.length
-                ? [
-                    {
-                      feature_id: 'review-selection',
-                      kind: 'review_scope',
-                      subtype: '',
-                      confidence: 1,
-                      geometry_refs: reviewGeometryRefs,
-                      parameters: {},
-                      diagnostics: {},
-                      method: 'user_review'
-                    }
-                  ]
-                : activeFeatures
-            }
+            activeFeatures={activeFeatures}
             activeIssue={activeIssue}
             axisSelectable={!editingGeometry}
             directionAxis={axisState}
@@ -1904,7 +1824,6 @@ export function DfmViewerPane({ embedded = false, showPopout = embedded, target,
             onObjectMenu={openObjectMenu}
             pickedFaceIndex={pickedFaceIndex}
             selectedFaceIndices={editingFeatureId || editingAnnotation ? draftFaceIndices : null}
-            topologyFaces={topologyFaces}
           />
           {objectMenu && <DfmObjectMenu busy={editingGeometry || savingFeature || reviewBusy} items={objectMenu.candidates.map(objectMenuItem)}
             onClear={() => { clearDisplaySelection(); dismissObjectMenu() }}

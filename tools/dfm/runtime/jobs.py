@@ -5,6 +5,7 @@ from __future__ import annotations
 from ..project.review_barrier import require_saved_review
 
 from concurrent.futures import Future, ThreadPoolExecutor
+from copy import deepcopy
 from dataclasses import replace
 from datetime import datetime, timezone
 import hashlib
@@ -45,7 +46,7 @@ from ..evidence import FieldEvidenceEngine
 from ..evaluation import EvaluationEngine
 from ..evaluation.engine import PartialEvaluations
 from ..findings import materialize_evaluated_findings
-from ..project.manifest import ManifestStore, ExecutionInputs, ExecutionProjectView
+from ..project.manifest import ManifestStore, ExecutionInputs, ExecutionProjectView, ProgressLinks
 from ..project.workspace import DFMWorkspace
 from ..report_catalog import REPORT_FORMAT_VERSION, require_report_header, require_report_support
 from ..reporting.fact_runtime import CANDIDATE_KINDS, FACT_KINDS, FALLBACK_KINDS, SOURCE_FAILURE_CODES, choose_fact_fallback, generate_fact_candidate, input_identity
@@ -71,6 +72,16 @@ def _utc_now() -> str:
     return datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
 
 
+class ToolProgressListener:
+    """Keep ordinary callbacks intact while allowing compact Worker heartbeats."""
+
+    def __init__(self, emit: Callable[[RunRecord, ProgressLinks], None]):
+        self.emit = emit
+
+    def __call__(self, run: RunRecord) -> None:
+        self.emit(run, ProgressLinks.from_run(run))
+
+
 class JobManager:
     # C0 uses the empty tuple; format support is independent of the creation
     # switch, so disabling new v2 Plans never downgrades existing ones.
@@ -92,6 +103,9 @@ class JobManager:
             max_workers=config.max_concurrent_runs,
             thread_name_prefix="dfm",
         )
+        # Report jobs retain ownership and cancellation tracking, but never occupy
+        # a measurement slot. Serialize the memory-heavy Chromium exports.
+        self._report_executor = executor or ThreadPoolExecutor(max_workers=1, thread_name_prefix="dfm-report")
         self._futures: dict[str, Future] = {}
         self._owners: dict[str, tuple[str, str]] = {}
         self._tokens: dict[str, CancellationToken] = {}
@@ -203,7 +217,7 @@ class JobManager:
             )
 
         with self._lock:
-            active = sum(not future.done() for future in self._futures.values())
+            active = len(self.active_measurement_ids())
             run_id = f"run_{uuid4().hex[:16]}"
             now = _utc_now()
             status = RunStatus.QUEUED if active < self.config.max_concurrent_runs else RunStatus.BLOCKED
@@ -314,9 +328,15 @@ class JobManager:
                 self._owners.pop(key, None)
 
     def active_run_ids(self) -> list[tuple[str, str]]:
-        """Project and run identities consuming this manager's admission slots."""
+        """All live executions, including queued and rendering reports."""
         with self._lock:
             return [self._owners[key] for key, future in self._futures.items() if not future.done()]
+
+    def active_measurement_ids(self) -> list[tuple[str, str]]:
+        """Include cancelling executions until their future has actually exited."""
+        with self._lock:
+            return [self._owners[key] for key, future in self._futures.items()
+                    if not key.endswith(_REPORT_JOB_SUFFIX) and not future.done()]
 
     def measurement_status(self, project_id: str, run_id: str) -> str:
         return self._measurement_status(project_id, run_id, cancel=False)
@@ -338,11 +358,16 @@ class JobManager:
             if run_id in self._tokens or self._report_job_key(run_id) in self._futures:
                 return "inactive"
             try:
-                run = self._store(project_id).load_run(run_id, include_plan=False)
+                def state(current):
+                    run = self._find_run(current, run_id)
+                    return run.status, run.owner_pid, run.runtime_id
+
+                owner = self._store(project_id)._read_projection(state, blocking=cancel)
             except DFMError:
                 return "inactive"
-            if (run.status is RunStatus.CANCELLED and run.owner_pid == os.getpid()
-                    and run.runtime_id == self.runtime_id):
+            if owner is None:
+                return "unconfirmed"
+            if owner == (RunStatus.CANCELLED, os.getpid(), self.runtime_id):
                 return "cancelled"
             return "inactive"
         finally:
@@ -545,7 +570,7 @@ class JobManager:
             if listener is not None:
                 self._listeners[job_key] = listener
             try:
-                future = self._executor.submit(
+                future = self._report_executor.submit(
                     self._execute_report,
                     project_id,
                     run_id,
@@ -802,6 +827,18 @@ class JobManager:
                 factual_guard=lambda run: self._check_fact_commit(run, original, input_artifact, float("inf"), token))
         self._notify(job_key, completed)
 
+    def follow_fact_report(self, project_id, run_id, on_update=None):
+        """Follow an already claimed AI window without reclaiming it on each page."""
+        key = self._report_job_key(run_id)
+        with self._lock:
+            future = self._futures.get(key)
+            if (future is None or future.done() or self._owners.get(key) != (project_id, run_id)
+                    or (project_id, run_id) not in self._report_ai_windows):
+                return False
+            if on_update is not None:
+                self._listeners.setdefault(key, on_update)
+            return True
+
     def report_interpretation_context(self, project_id, run_id) -> dict | None:
         """Read a live bounded window, using only its already sealed document."""
         key = (project_id, run_id)
@@ -809,11 +846,16 @@ class JobManager:
             window = self._report_ai_windows.get(key)
             if window is None or window["closed"] or time.monotonic() >= window["deadline"]:
                 return None
+            if window.get("submission") is not None:
+                return None
             source = window["document"]
+            cached = window.get("context")
         project_dir = self.workspace.project_dir(project_id)
         try:
             self._validate_artifact(project_dir, source)
-            context = interpretation_context(json.loads((project_dir / source.relative_path).read_bytes()))
+            # Keep checking the sealed source, but decode the embedded images only once.
+            context = cached if cached is not None else interpretation_context(
+                json.loads((project_dir / source.relative_path).read_bytes()))
         except (DFMError, ValueError, KeyError) as exc:
             error = DFMError("report_candidate_invalid", "已登记事实文档损坏，不能按AI失败降级。")
             with self._lock:
@@ -821,10 +863,10 @@ class JobManager:
                 window["wake"].set()
             raise error from exc
         with self._lock:
-            if window["closed"] or time.monotonic() >= window["deadline"]:
+            if window["closed"] or window.get("submission") is not None or time.monotonic() >= window["deadline"]:
                 return None
             window["context"] = context
-            return {"context": context, "remaining_seconds": max(0, window["deadline"] - time.monotonic())}
+            return {"context": deepcopy(context), "remaining_seconds": max(0, window["deadline"] - time.monotonic())}
 
     def submit_report_interpretation(
         self,
@@ -950,7 +992,7 @@ class JobManager:
         hashes.discard("")
         return next(iter(hashes)) if len(hashes) == 1 else ""
 
-    def _replace_run(self, project_id: str, run_id: str, transform) -> RunRecord:
+    def _replace_run(self, project_id: str, run_id: str, transform, *, progress_only=False) -> RunRecord:
         def update(run: RunRecord) -> RunRecord:
             current = overlay_progress(self.workspace.project_dir(project_id), run)
             selected = transform(current)
@@ -960,7 +1002,7 @@ class JobManager:
                 ensure_run_transition(run.status, selected.status)
             return selected
 
-        return self._store(project_id).update_run(run_id, update)
+        return self._store(project_id).update_run(run_id, update, progress_only=progress_only)
 
     def _measure(self, project_id, run_id, analyzer, token, current):
         store = self._store(project_id)
@@ -1140,7 +1182,8 @@ class JobManager:
                         run_id, len(snapshot.rows), result.size_bytes, time.monotonic() - started)
         retired = self._refresh_partial_outputs(
             project_id, run_id, plan, by_path, inputs.features, completed_refs=refs,
-            partial=partial, previous_ids=previous_ids, token=token)
+            partial=partial, previous_ids=previous_ids, token=token,
+            publication=(result, snapshot) if snapshot is not None else None)
         published = self._publish_batch(project_id, run_id, list(by_path.values()), refs, retired,
                                         plan_id=plan.plan_id, token=token)
         if published is None:
@@ -1233,7 +1276,7 @@ class JobManager:
                             ),
                         )
                     ])
-                self._advance_stage(project_id, run_id, STAGE_REPORT_MATERIALIZE, 94)
+                self._advance_stage(project_id, run_id, STAGE_REPORT_MATERIALIZE, 88 if plan.report_metadata is not None else 94)
                 report_artifacts = materialize_result_reports(
                     context.project_dir,
                     run_id,
@@ -1328,7 +1371,8 @@ class JobManager:
         return list(by_path.values())
 
     def _refresh_partial_outputs(self, project_id, run_id, plan, by_path, features, *,
-                                 token: CancellationToken, completed_refs=None, partial=None, previous_ids=None):
+                                 token: CancellationToken, completed_refs=None, partial=None, previous_ids=None,
+                                 publication=None):
         """Refresh conclusions even when a revised plan contains no runnable G."""
         started = time.monotonic()
         token.raise_if_cancelled()
@@ -1350,7 +1394,7 @@ class JobManager:
         token.raise_if_cancelled()
         preferred = sorted(artifacts, key=lambda item: item.relative_path.endswith(".incremental.json"))
         evaluation = self._validate_artifact(project_dir, self.evaluation_engine.materialize(
-            project_dir, run_id, plan, preferred, partial=partial))
+            project_dir, run_id, plan, preferred, partial=partial, _publication=publication))
         by_path[evaluation.relative_path] = evaluation
         logger.info("DFM batch project=%s run=%s stage=rule_evaluation_ready elapsed=%.2fs", project_id, run_id, time.monotonic() - started)
         token.raise_if_cancelled()
@@ -1698,6 +1742,7 @@ class JobManager:
                 heartbeat_at=now,
                 updated_at=now,
             ),
+            progress_only=True,
         )
         self._notify(listener_key or run_id, updated)
 
@@ -1756,7 +1801,7 @@ class JobManager:
                             if requires_agent_report
                             else STAGE_COMPLETE
                         ),
-                        progress_percent=98 if requires_agent_report else 100,
+                        progress_percent=90 if is_v2 else 98 if requires_agent_report else 100,
                         artifacts=list(combined.values()),
                     )
                 )
@@ -1785,7 +1830,12 @@ class JobManager:
         # _execute checked the pinned plan before entering this batch. A
         # replacement or an independent caller must pass the guard again.
         store = self._store(project_id)
-        progress_run = store.progress_run(run_id, notify=run_id in self._listeners)
+        links = None
+        listener = self._listeners.get(run_id)
+        if event.type == "progress" and isinstance(listener, ToolProgressListener):
+            progress_run, links = store.tool_progress(run_id)
+        else:
+            progress_run = store.progress_run(run_id, notify=event.type == "progress" and listener is not None)
         if not validated_plan_id or progress_run.plan_id != validated_plan_id:
             self.require_report_support(self.status(project_id, run_id))
         now = _utc_now()
@@ -1797,7 +1847,7 @@ class JobManager:
 
         if event.type == "progress":
             updated = record_progress(project_dir, progress_run, event, now)
-            self._notify(run_id, updated)
+            self._notify(run_id, updated, links)
             return
 
         artifact = self._artifact_from_event(project_dir, run_id, event, now)
@@ -1880,12 +1930,15 @@ class JobManager:
                 updated = self.status(project_id, run_id)
         self._notify(run_id, updated)
 
-    def _notify(self, run_id: str, run: RunRecord) -> None:
+    def _notify(self, run_id: str, run: RunRecord, links: ProgressLinks | None = None) -> None:
         listener = self._listeners.get(run_id)
         if listener is None:
             return
         try:
-            listener(run)
+            if links is not None and isinstance(listener, ToolProgressListener):
+                listener.emit(run, links)
+            else:
+                listener(run)
         except Exception:
             logger.debug("DFM run update listener failed: run_id=%s", run_id, exc_info=True)
 
@@ -1996,7 +2049,9 @@ class JobManager:
             if self._is_fact_report(run):
                 # Explicit user cancellation is durable even if shutdown then
                 # cancels the same token or the owning process is elsewhere.
-                for key in (run_id, self._report_job_key(run_id)):
+                report_key = self._report_job_key(run_id)
+                report_future = self._futures.get(report_key)
+                for key in (run_id, report_key):
                     token = self._tokens.get(key)
                     if token:
                         token.cancel()
@@ -2007,7 +2062,11 @@ class JobManager:
                     replace(item, status=RunStatus.CANCELLED, updated_at=_utc_now(),
                             heartbeat_at=_utc_now(), stage="cancelled")
                     if item.status in {RunStatus.QUEUED, RunStatus.RUNNING, RunStatus.REPORTING} else item)
-                self._notify(self._report_job_key(run_id) if run.status is RunStatus.REPORTING else run_id, cancelled)
+                self._notify(report_key if run.status is RunStatus.REPORTING else run_id, cancelled)
+                if report_future and report_future.cancelled():
+                    # No _execute_report finally block will run for a queued job.
+                    self._tokens.pop(report_key, None)
+                    self._listeners.pop(report_key, None)
                 return cancelled
             if run.status is RunStatus.REPORTING:
                 job_key = self._report_job_key(run_id)
@@ -2243,6 +2302,8 @@ class JobManager:
             for token in self._tokens.values():
                 token.cancel()
         self._executor.shutdown(wait=False, cancel_futures=True)
+        if self._report_executor is not self._executor:
+            self._report_executor.shutdown(wait=False, cancel_futures=True)
         # A service can be recreated inside the same Python process. Release
         # only this stopped runtime's reporting claims; a living PID alone
         # must not prevent the replacement runtime from recovering them.

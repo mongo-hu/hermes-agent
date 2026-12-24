@@ -2023,6 +2023,11 @@ class GeometricResultRecord:
         self.validate()
         return asdict(self)
 
+    def _document_row(self) -> dict[str, Any]:
+        """Borrow nested JSON values only for immediate, synchronous encoding."""
+        self.validate()
+        return vars(self).copy()
+
     @classmethod
     def from_dict(cls, payload: dict[str, Any]) -> "GeometricResultRecord":
         result = cls(**payload)
@@ -2130,7 +2135,11 @@ class GeometricEvaluationRecord:
     rule_selection_result: dict[str, Any] | None = None
 
     def to_dict(self) -> dict[str, Any]:
-        values = asdict(self)
+        return self._document_row(detach=True)
+
+    def _document_row(self, *, detach: bool = False) -> dict[str, Any]:
+        """Only the synchronous document writer may borrow nested JSON values."""
+        values = asdict(self) if detach else vars(self).copy()
         if self.evaluation_gate_result is None:
             values.pop("evaluation_gate_result")
         if self.rule_selection_result is None:

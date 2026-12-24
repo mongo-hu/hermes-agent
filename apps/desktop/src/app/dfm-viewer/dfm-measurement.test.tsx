@@ -40,6 +40,27 @@ afterEach(() => {
 })
 
 describe('DFM measurement controls', () => {
+  it('restores measured progress from a status poll, without rolling back newer tool events', async () => {
+    vi.useFakeTimers()
+    const created = '2026-12-22T10:00:00Z'
+    const updated = '2026-12-22T10:01:10Z'
+    request.mockResolvedValue({ ...identity, status: 'measuring', progress: {
+      status: 'running', stage: 'thin_steel.sections', percent: 51, progress_detail: '候选面对 4/10',
+      run_created_at: created, run_updated_at: updated
+    } })
+    await act(async () => { show() })
+    expect($dfmReportProgress.get()).toMatchObject({
+      projectId: 'dfm_1', runId: 'run_1', createdAt: Date.parse(created), updatedAt: Date.parse(updated),
+      detail: '候选面对 4/10', percent: 51
+    })
+    act(() => setDfmReportProgress('live', {
+      ...$dfmReportProgress.get()!, updatedAt: Date.parse(updated) + 1000, detail: '候选面对 6/10'
+    }))
+    await act(async () => { await vi.advanceTimersByTimeAsync(2500) })
+    expect($dfmReportProgress.get()?.detail).toBe('候选面对 6/10')
+    expect(request.mock.calls.length).toBeGreaterThan(1)
+  })
+
   it('keeps the confirmed target on a slow poll, then checks a lost cancel reply without resending', async () => {
     vi.useFakeTimers()
     await act(async () => { show() })
@@ -48,6 +69,7 @@ describe('DFM measurement controls', () => {
     await act(async () => { await vi.advanceTimersByTimeAsync(8000) })
     expect(request).toHaveBeenCalledTimes(2)
     expect(screen.getByText(/正在核对测量状态/)).toBeTruthy()
+    expect(screen.getByText(/上次确认测量中/)).toBeTruthy()
     fireEvent.click(screen.getByRole('button', { name: '取消本次分析' }))
     request.mockRejectedValueOnce(new Error('cancel timed out'))
       .mockResolvedValueOnce({ ...identity, status: 'unconfirmed' })

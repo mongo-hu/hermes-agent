@@ -89,6 +89,12 @@ def _metric_detail(raw: Mapping, requests: int, elapsed: float) -> str:
             "boundary_exclusion": "边界排除", "local_transition_measurement": "壁厚过渡测量",
             "sphere_field": "壁厚采样", "support": "支撑面分析", "segmentation": "区域分割",
             "mesh": "网格准备", "nominal_regions": "标称壁厚分区",
+            "paired_panel_measurement": "配对面板测量", "paired_panel_discovery": "查找配对面板",
+            "locate_section_cells": "定位截面单元", "connector_reference": "连接处参考壁厚",
+            "terminal_face_identity": "识别端面", "fillet_corner_identity": "识别圆角",
+            "fillet_radius_classification": "圆角半径分类", "planar_wall_steps": "平面壁台阶",
+            "opposite_gradient_paths": "对向梯度路径", "gradient_paths": "梯度路径",
+            "sharp_corner_identity": "识别尖角",
         }.get(phase, phase[:64]))
     for key in ("feature_id", "geometric_id"):
         value = details.get(key)
@@ -98,13 +104,26 @@ def _metric_detail(raw: Mapping, requests: int, elapsed: float) -> str:
         ("pair_index", "candidate_pairs", "候选面对"),
         ("completed_candidates", "candidate_count", "候选区域"),
         ("boundary_processed_cells", "sampled_cells", "边界单元"),
+        ("processed_faces", "total_faces", "已处理面"),
+        ("completed_regions", "region_count", "已处理区域"),
     ):
         n, count = details.get(done), details.get(total)
         if type(n) is int and type(count) is int and 0 <= n <= count and count > 0:
             if done == "boundary_processed_cells" and phase != "boundary_exclusion":
                 continue
             parts.append(f"{label} {n}/{count}（{100*n//count}%）")
+            if done == "pair_index":
+                a, b = details.get("side_a_face_index"), details.get("side_b_face_index")
+                if type(a) is int and type(b) is int and min(a, b) >= 0:
+                    parts.append(f"当前面号 {a} / {b}")
             break
+    else:
+        percent = raw.get("percent")
+        if type(percent) is int and 0 < percent <= 100 and raw.get("stage") != "completed":
+            parts.append(f"当前步骤 {percent}%")
+        work = details.get("completed_work")
+        if type(work) is int and work > 0:
+            parts.append(f"累计工作量 {work:,}")
     parts.append(f"本批用时 {int(elapsed)//60}分{int(elapsed)%60:02d}秒")
     return " · ".join(parts)
 
@@ -323,7 +342,7 @@ class GeometryPublication:
         size, digest = write_result_document(path, "geometric_results", {
             "schema_version": 1, "contract_version": SESSION_CONTRACT,
             "run_id": self.run_id, "input_sha256": self.input_sha256,
-            "results": [row.to_dict() for row in self.rows],
+            "results": [row._document_row() for row in self.rows],
             "model_scans": self.model_scans, "automatic_results": self.automatic_results,
             "postprocessing": self.postprocessing,
         })
@@ -503,6 +522,11 @@ class OcctAnalyzer:
                            {"timeout_seconds": limit, "measurement_timeout": True})
         log = logging.getLogger(__name__)
         request_count = sum(len(item["geometric_ids"]) for item in items)
+        # A Worker percent is per operation, not per batch. A group_done with
+        # one feature gives a lower bound on the distinct requests finished.
+        # Deduplicate repeats, including the same G in different contexts.
+        submitted_metrics = {(item["feature_id"], gid) for item in items for gid in item["geometric_ids"]}
+        finished_metrics: set[tuple[str, str]] = set()
         log.info("DFM metric batch submitted project=%s features=%s requests=%s model_scan=%s finalize_phase=%s",
                  context.project_id, len(items), request_count, include_scan, finalize_phase)
 
@@ -513,13 +537,28 @@ class OcctAnalyzer:
             if not isinstance(raw, Mapping):
                 return
             elapsed = time.monotonic() - started
+            stage = raw.get("stage")
+            details = raw.get("details")
+            if stage == "geometrics.compute.group_done" and isinstance(details, Mapping):
+                feature, metrics = details.get("feature_id"), details.get("geometric_ids")
+                if (details.get("feature_count") == 1 and not details.get("failed")
+                        and isinstance(feature, str) and isinstance(metrics, list)):
+                    finished_metrics.update((feature, gid) for gid in metrics
+                                            if isinstance(gid, str) and (feature, gid) in submitted_metrics)
+            if progress_range:
+                start, end = progress_range
+                # Retain the upper bound for completed, including model-level
+                # checks that run after the last group and before the result.
+                advance = (end - start) * len(finished_metrics) // max(request_count, 1)
+                percent = end if stage == "completed" else max(start, min(end - 1, start + advance))
+            else:
+                percent = int(raw.get("percent") or 0)
             context.event_sink(
                 WorkerEvent(
                     schema_version=1,
                     type="progress",
                     stage="geometrics.batch.completed" if raw.get("stage") == "completed" else str(raw.get("stage") or "geometrics.compute"),
-                    percent=(progress_range[1] if raw.get("stage") == "completed" else progress_range[0])
-                            if progress_range else int(raw.get("percent") or 0),
+                    percent=percent,
                     elapsed_seconds=elapsed,
                     message=_metric_detail(raw, request_count, elapsed),
                     external_job_id=external_job_id,
