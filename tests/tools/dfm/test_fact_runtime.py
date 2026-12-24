@@ -16,18 +16,29 @@ from tools.dfm.reporting import fact_runtime
 from tools.dfm.reporting.bounded_process import BoundedProcessCancelled
 
 
+def test_renderer_ignores_implicit_launch_directory(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.syspath_prepend(str(tmp_path))
+    monkeypatch.syspath_prepend("")
+    paths = fact_runtime._renderer_paths()
+    assert paths[0] == str(Path(fact_runtime.__file__).resolve().parents[3])
+    assert str(tmp_path) not in paths and "" not in paths
+
+
 def test_real_child_keeps_dependency_diagnostics_out_of_json_control_message(tmp_path):
+    (tmp_path / "queue.py").write_text("raise ImportError('local queue shadowed standard library')\n")
     package = tmp_path / "tools" / "dfm" / "reporting"
     package.mkdir(parents=True)
     for directory in (package, package.parent, package.parent.parent):
         (directory / "__init__.py").write_text("print('dependency import diagnostic')\n")
     (package / "fact_runtime.py").write_text(
+        "import queue\n"
         "print('optional PDF import diagnostic')\n"
         "def build_in_process(request):\n"
         "    print('render progress diagnostic')\n"
         "    return {'unchanged_fact': request['fact']}\n"
     )
-    result = fact_runtime.run_bounded([sys.executable, "-c", fact_runtime._CHILD_BOOTSTRAP],
+    result = fact_runtime.run_bounded([sys.executable, "-I", "-c", fact_runtime._CHILD_BOOTSTRAP],
         input=json.dumps({"python_path": [str(tmp_path)], "fact": 0}), timeout=15)
     assert result.returncode == 0
     assert json.loads(result.stdout) == {"unchanged_fact": 0}

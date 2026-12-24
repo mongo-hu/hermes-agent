@@ -32,7 +32,11 @@ SOURCE_FAILURE_CODES = frozenset({"report_input_invalid", "report_candidate_inva
 _MEDIA = {"html": "text/html", "pdf": "application/pdf", "page_plan": "application/json"}
 _CHILD_BOOTSTRAP = """import contextlib,json,sys
 r=json.load(sys.stdin)
-sys.path[:0]=r.pop('python_path')
+# -I starts with the interpreter's own paths. Keep its standard library
+# ahead of application dependencies, even when a launcher prepends helpers.
+paths=r.pop('python_path')
+site=next((i for i,p in enumerate(sys.path) if p.endswith(('site-packages','dist-packages'))),len(sys.path))
+sys.path[site:site]=[p for p in paths if p not in sys.path]
 # Optional geometry/PDF dependencies may print import diagnostics. Keep them
 # out of the single JSON control message, without ignoring malformed output.
 with contextlib.redirect_stdout(sys.stderr):
@@ -45,6 +49,17 @@ with contextlib.redirect_stdout(sys.stderr):
         result={'error': {'code': getattr(exc,'code','report_fact_failed')}}
 print(json.dumps(result,ensure_ascii=True))
 """
+
+
+def _renderer_paths() -> list[str]:
+    """Retain explicit package roots, never the implicit launch directory."""
+    root = Path(__file__).resolve().parents[3]
+    cwd = Path.cwd().resolve()
+    paths = [str(root)]
+    for entry in sys.path:
+        if entry and Path(entry).is_absolute() and Path(entry).resolve() not in (cwd, root):
+            paths.append(entry)
+    return paths
 
 
 def input_identity(artifact: ArtifactRecord) -> str:
@@ -194,7 +209,7 @@ def generate_fact_candidate(project_dir: Path, run: RunRecord, input_artifact: A
         raise DFMError("report_fact_timeout", "事实报告构建超出运行时限。")
     output_dir = project_dir / "runs" / run.run_id / "artifacts" / "report_candidates" / uuid4().hex
     request = {"project_dir": str(project_dir.resolve()), "output_dir": str(output_dir.resolve()),
-               "input": input_artifact.to_dict(), "python_path": sys.path, "ai_enabled": ai_enabled}
+               "input": input_artifact.to_dict(), "python_path": _renderer_paths(), "ai_enabled": ai_enabled}
     request["validated_input"] = input_artifact.sha256
     # Private renderer process option only. Do not persist it in the report input or run.
     if geometry_executable:
@@ -231,7 +246,7 @@ def generate_fact_candidate(project_dir: Path, run: RunRecord, input_artifact: A
     # Waiting for stdin is deliberate: Windows Job membership is installed
     # before this worker can start font tools or any browser descendants.
     try:
-        result = run_bounded([sys.executable, "-c", _CHILD_BOOTSTRAP],
+        result = run_bounded([sys.executable, "-I", "-c", _CHILD_BOOTSTRAP],
                              input=json.dumps(request, ensure_ascii=True), timeout=remaining,
                              cancelled=lambda: cancellation.is_cancelled, **run_kwargs)
     except subprocess.TimeoutExpired as exc:
