@@ -910,6 +910,8 @@
     "prepareFieldsParams": {
       "type": "object",
       "additionalProperties": false,
+      "if": {"required": ["background"], "properties": {"background": {"const": true}}},
+      "then": {"properties": {"fields": {"items": {"enum": ["wall_thickness", "draft"]}}}},
       "required": [
         "snapshot_id",
         "fields"
@@ -919,6 +921,10 @@
           "$ref": "#/$defs/snapshotId"
         },
         "wall_field_format": {"const": "packed-v1"},
+        "background": {
+          "type": "boolean",
+          "description": "Opt in to bounded preparation. Returns compact field status. A skipped field is computed on demand."
+        },
         "fields": {
           "type": "array",
           "minItems": 1,

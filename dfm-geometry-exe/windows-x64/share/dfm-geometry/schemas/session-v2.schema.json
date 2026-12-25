@@ -211,6 +211,7 @@
         "optional_job_methods": {
           "$ref": "https://hermes.local/dfm/geometry/capabilities-v2.schema.json#/properties/optional_job_methods"
         },
+        "background_fields": {"type": "boolean"},
         "wall_field_format": {"const": "packed-v1"},
         "review_approvals": {"type": "boolean"},
         "transport": {

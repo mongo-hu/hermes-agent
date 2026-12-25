@@ -1,7 +1,7 @@
 ---
 title: "DFM 部署环境定义"
 status: implementation-reference
-updated: 2026-12-24
+updated: 2026-12-25
 type: deployment-guide
 ---
 
@@ -13,17 +13,19 @@ type: deployment-guide
 
 ## 1. 版本基线
 
-Windows 随仓运行包来自 OCCT Worker 提交 `773b763`，保留了 `aaaae50` 中按定模、动模属性确定薄钢测量方向的算法。多次开发构建都显示 `3.4.2`，请用 `dependency_fingerprint` 核对实际运行的版本。
+Windows 随仓运行包来自 OCCT Worker 提交 `4633183`，保留了 `aaaae50` 中按定模、动模属性确定薄钢测量方向的算法。多次开发构建都显示 `3.4.2`，请用 `dependency_fingerprint` 核对实际运行的版本。
 
-| 核对项 | 2026-12-24 随仓版本 |
+| 核对项 | 2026-12-25 随仓版本 |
 | --- | --- |
 | 引擎与通信协议 | `occt-dfm-geometry-3.4.2` · `dfm.geometry/v2` · `stdio-jsonrpc` |
 | Agent 的握手要求 | `backend=occt`，`schema_bundle_version=2.14.0` |
 | 能力清单 | 11 个特征类别、60 项几何指标，`review_approvals=true` |
-| 构建指纹 | `d2b3666e59a58f5160909ccf07efcbfe76309217fee247afb7c6034552974b46` |
-| EXE 的 SHA-256 | `e80c3317eb36a3fa6a684eaabb567320c4666236d04c8a570a2c56e63cc03050` |
+| 构建指纹 | `6feda66dbe1d57be3f851913481cb0fbc1f411d831b09b89768352a9783db0b7` |
+| EXE 的 SHA-256 | `153fe7200f6f63c65b2064d31e52c100097674e6c170e8c7ac49da4f284bb8b4` |
 
-本次按安装清单同步 51 个文件。将 `bin/` 下的程序与依赖放入 `dfm-geometry-exe/windows-x64/` 根目录，保留 `share/` 目录结构。用 `capabilities.get` 核对随包的 `share/dfm-geometry/schemas/geometry_capability_v1.json`。本构建支持 `recognition_preparation=recognition-preparation/1` 和 `wall_field_format=packed-v1`。独立凸台指标的处理见[会话契约](dfm-geometric-session-contract.md)。
+本次按安装清单核对 51 个文件，更新 EXE 和 4 份配套 Schema。将 `bin/` 下的程序与依赖放入 `dfm-geometry-exe/windows-x64/` 根目录，保留 `share/` 目录结构。用 `capabilities.get` 核对随包的 `share/dfm-geometry/schemas/geometry_capability_v1.json`。本构建支持 `recognition_preparation=recognition-preparation/1` 和 `wall_field_format=packed-v1`。独立凸台指标的处理见[会话契约](dfm-geometric-session-contract.md)。
+
+本版保留自动分型边的快照证据。Hermes 仅为人工标注的分型边建立确认项，原有模侧和外观确认流程保持不变。仅识别时不会额外提交 `fields.prepare`。指标阶段沿用 `geometrics.compute` 的 `model_scan`，复用同一会话的基础场。
 
 ### Windows 本地启动前检查
 

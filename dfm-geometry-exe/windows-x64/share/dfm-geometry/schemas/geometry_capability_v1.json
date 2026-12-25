@@ -47,7 +47,7 @@
         "edge"
       ],
       "kind": "parting_boundary",
-      "recognition_status": "not_implemented",
+      "recognition_status": "supported",
       "value_schema": {
         "enum": [
           "parting"
@@ -57,13 +57,14 @@
     }
   ],
   "backend": "occt",
+  "background_fields": true,
   "contract_version": "dfm.geometry/v2",
   "coverage_statuses": [
     "complete",
     "partial",
     "failed"
   ],
-  "dependency_fingerprint": "d2b3666e59a58f5160909ccf07efcbfe76309217fee247afb7c6034552974b46",
+  "dependency_fingerprint": "6feda66dbe1d57be3f851913481cb0fbc1f411d831b09b89768352a9783db0b7",
   "engine_version": "occt-dfm-geometry-3.4.2",
   "feature_kinds": [
     "blend",

@@ -22,6 +22,7 @@
   ],
   "properties": {
     "wall_field_format": {"const": "packed-v1"},
+    "background_fields": {"type": "boolean"},
     "review_approvals": {"type": "boolean"},
     "contract_version": {
       "const": "dfm.geometry/v2"

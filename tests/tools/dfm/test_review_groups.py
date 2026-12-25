@@ -35,6 +35,27 @@ def test_attribute_review_is_content_bound_not_transport_or_source_bound():
     assert all(group.status == "stale" for group in retired)
 
 
+def test_derived_parting_edges_do_not_require_manual_approval():
+    edge = {
+        "annotation_id": "derived", "kind": "parting_boundary", "value": "parting",
+        "source": "recognizer", "geometry_refs": [{"kind": "edge", "index": 1}],
+    }
+    manual = {**edge, "annotation_id": "manual", "source": "user",
+              "geometry_refs": [{"kind": "edge", "index": 2}]}
+    side = {
+        "annotation_id": "side", "kind": "forming_side", "value": "core",
+        "source": "recognizer", "geometry_refs": [{"kind": "face", "index": 3}],
+    }
+    groups = annotation_review_groups([edge, manual, side], [], snapshot_id="s1", created_at="now")
+    assert {tuple(g.target_refs) for g in groups if g.status == "pending_review"} == {
+        ("manual",), ("side",),
+    }
+    # An earlier review of an edge must not block the project after reanalysis.
+    previous = annotation_review_groups([{**edge, "source": "user"}], [], snapshot_id="s1", created_at="now")
+    refreshed = annotation_review_groups([edge], previous, snapshot_id="s2", created_at="later")
+    assert refreshed == [replace(previous[0], status="stale")]
+
+
 def feature(identity, kind, face):
     return FeatureRecord(
         identity,

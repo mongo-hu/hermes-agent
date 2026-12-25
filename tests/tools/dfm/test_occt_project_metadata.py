@@ -122,8 +122,9 @@ def test_step_import_is_strict_first_with_audited_fixshape_fallback():
     assert '"geometry_healing_applied", model.shape_process_attempted' in preflight
     assert '"strict_validation", model.strict_validation' in preflight
     assert '"post_shape_process_validation", model.post_shape_process_validation' in preflight
-    assert "if (!aag_ready())" in geometry_context
-    assert "build_aag(model_);" in geometry_context
+    # The lazy build may also receive the shared model edge cache.
+    ensure_aag = geometry_context.split("GeometryContext::ensure_aag()", 1)[1].split("\n}", 1)[0]
+    assert ensure_aag.index("if (!aag_ready())") < ensure_aag.index("build_aag(model_")
     assert "make_preflight(" in session
     assert "build_aag" not in reader
 

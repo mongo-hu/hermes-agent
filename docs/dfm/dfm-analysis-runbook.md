@@ -1,7 +1,7 @@
 ---
 title: "DFM 运行数据与故障排查"
 status: implementation-reference
-updated: 2026-12-22
+updated: 2026-12-25
 type: runbook
 ---
 
@@ -9,7 +9,7 @@ type: runbook
 
 [开发导航](README.md) · [安装和 doctor](dfm-deployment-environment.md)
 
-> 当前随仓包为 Worker **3.4.2** / `dfm.geometry/v2` / bundle **2.14.0**，构建指纹以 `d2b3666e59a5` 开头。更新后重启持有旧进程的后台。跨构建处理旧快照前先保留人工修改和恢复记录，详见[部署指南](dfm-deployment-environment.md#34-已有-windows-环境升级)。
+> 当前随仓包为 Worker **3.4.2** / `dfm.geometry/v2` / bundle **2.14.0**，构建指纹以 `6feda66dbe1d` 开头。更新后重启持有旧进程的后台。跨构建处理旧快照前先保留人工修改和恢复记录，详见[部署指南](dfm-deployment-environment.md#34-已有-windows-环境升级)。
 
 本文说明现有实现的数据入口和排查方法，不定义新的分析流程。总体流程见[主流程](dfm-main-workflow-explained.md)，常驻会话与增量编排按[会话接入设计](dfm-geometric-session-contract.md)实施。
 

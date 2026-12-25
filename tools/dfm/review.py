@@ -138,6 +138,10 @@ def annotation_review_groups(
     for annotation in annotations:
         if annotation.get("status", "active") == "stale":
             continue
+        # Automatic parting edges are derived from the mold sides. Keep the
+        # snapshot intact without asking for a separate approval for each edge.
+        if annotation["kind"] == "parting_boundary" and annotation.get("source") == "recognizer":
+            continue
         content = {
             "kind": annotation["kind"],
             "value": annotation.get("value"),
