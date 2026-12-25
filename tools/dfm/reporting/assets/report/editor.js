@@ -33,7 +33,7 @@
     function syncSaveButton(){
       const btn=document.getElementById('saveHtml');if(!btn)return;
       const busy=Boolean(saving)||preparing;
-      btn.disabled=locked||busy;btn.textContent=busy?'正在另存…':'另存 HTML';
+      btn.disabled=locked||busy||(!runtime.ready&&!!runtime.error);btn.textContent=busy?'正在另存…':'另存 HTML';
       btn.setAttribute('aria-busy',String(busy));
     }
     function syncPrintButton(){
@@ -60,6 +60,7 @@
       // Spec 5.4 priority: integrity mismatch > newer schema version > repaginating > large file > transient message.
       if(lockReason==='tamper'){setBar('此文件内容校验不一致，可能被其他程序修改过。可以继续阅读，编辑和导出 PDF 已停用。','error');return;}
       if(lockReason==='version'){setBar('此文件由较新版本生成，当前只能阅读。','error');return;}
+      if(runtime.error){setBar(runtime.error,'error');return;}
       if(!runtime.ready){setBar('正在排版，完成后可导出 PDF','info');return;}
       if(transientNotice){setBar(transientNotice.text,transientNotice.level||'info',transientNotice.buttons||[]);return;}
       const grade=D.report?.resource_grade;
@@ -163,8 +164,7 @@
     }
     function restoreSelection(saved){
       if(!saved)return;
-      // A click elsewhere while pagination is awaiting assets wins over the
-      // former caret. Otherwise restore by source offsets across new fragments.
+      // Restore by source offset unless the caret moved during asynchronous reflow.
       if(document.activeElement!==document.body&&document.activeElement!==saved.node)return;
       const nodes=[...host.querySelectorAll('[data-edit-path]')].filter(n=>n.dataset.editPath===saved.path);
       const point=offset=>{
@@ -187,6 +187,7 @@
       }
       if(changed){changed=false;working=working.then(async()=>{const selection=rememberSelection();await runtime.repaginate(()=>{refresh();restoreSelection(selection);});refresh();});}
       await working;
+      await runtime.waitForImages();
       syncDirtyIndicator();syncPrintButton();renderBanner();
       if(!runtime.ready||runtime.error)throw Error('排版尚未完成，请稍后再试');
     }
@@ -279,6 +280,7 @@
     }
 
     async function serialize(){
+      await runtime.waitForImages();
       window.DFMReportDistribution?.resetAll();
       const planText=safeJSON(runtime.pagePlan),planDigest=await digest(planText);
       const clone=document.documentElement.cloneNode(true);
@@ -296,9 +298,7 @@
       const pEl=clone.querySelector('#print');if(pEl){pEl.disabled=true;pEl.textContent='正在排版';}
       const sEl=clone.querySelector('#saveHtml');if(sEl){sEl.disabled=true;sEl.textContent='另存 HTML';sEl.setAttribute('aria-busy','false');}
       clone.querySelectorAll('[contenteditable]').forEach(n=>n.removeAttribute('contenteditable'));
-      // Saving records the bytes of this actual file, including the byte-count
-      // digits themselves. Resource selection remains fixed even when new text
-      // crosses a budget; never remove images or 3D during an offline edit.
+      // Include size and digits in the byte count. Never drop assets on offline edits.
       for(let pass=0;pass<12;pass++){
         const docText=safeJSON(D),integrity={algorithm:'sha256',document:await digest(docText),page_plan:planDigest};
         clone.querySelector('#reportDocument').textContent=docText;clone.querySelector('#reportIntegrity').textContent=safeJSON(integrity);
@@ -314,8 +314,7 @@
       if(locked)throw Error('当前文件只能阅读');if(saving||preparing)throw Error('另存正在进行');
       preparing=true;syncSaveButton();
       try{
-      // Paint feedback before serializing a large report. Both the offline
-      // toolbar and the desktop save bridge enter through this same function.
+      // Paint save feedback before either client serializes a large report.
       await new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve)));
       await flush();runtime.clearTransient();
       const old={local_revision:D.report.local_revision,saved_date:D.report.saved_date},content=savedText();
@@ -333,8 +332,7 @@
     }
     async function finishSave(token,success){
       if(!saving||saving.token!==token)return false;
-      // prepareSave already paginated and serialized this revision. Confirming
-      // its write only commits the baseline; it must not rebuild every page.
+      // Commit the prepared revision without paginating again.
       if(success){committed=saving.content;saving=null;refresh();return true;}
       for(const[key,value]of Object.entries(saving.old)){if(value===undefined)delete D.report[key];else D.report[key]=value;}
       saving=null;await runtime.repaginate();refresh();return true;
@@ -362,17 +360,17 @@
     }
     async function exportPDF(){
       if(locked||saving)return;
-      const run=dark=>{
+      const run=async dark=>{
         window.DFMReportDistribution?.resetAll();
         runtime.preparePrint(dark);
         let restored=false;
         const cleanup=()=>{if(!restored){restored=true;runtime.restoreReading();}};
         window.addEventListener('afterprint',cleanup,{once:true});
-        try{window.print();}catch(e){cleanup();throw e;}
+        try{await runtime.waitForImages();window.print();}catch(e){cleanup();throw e;}
       };
       let skip=false,savedDark=false;
       try{skip=localStorage.getItem('dfm-report-hide-print-help')==='true';savedDark=localStorage.getItem('dfm-report-print-dark')==='true';}catch{}
-      if(skip){await flush();run(savedDark);return;}
+      if(skip){await flush();return run(savedDark);}
       if(!changed&&(!runtime.ready||runtime.error)){await flush();return;}
       const initialFlush=flush().catch(error=>{message(error.message);return false;});
       document.querySelector('.report-dialog-backdrop')?.remove();
@@ -403,7 +401,7 @@
             localStorage.setItem('dfm-report-hide-print-help',String(remember.checked));
             localStorage.setItem('dfm-report-print-dark',String(dark.checked));
           }catch{}
-          backdrop.remove();run(dark.checked);document.getElementById('print')?.focus();
+          backdrop.remove();await run(dark.checked);document.getElementById('print')?.focus();
         }catch(error){message(error.message);proceed.disabled=false;}
       };
       dialog.onkeydown=e=>{if(e.key==='Escape'){e.preventDefault();closeDialog();}if(e.key==='Tab'){const nodes=[dark,remember,cancel,proceed],index=nodes.indexOf(document.activeElement);if(e.shiftKey&&index===0){e.preventDefault();proceed.focus();}if(!e.shiftKey&&index===3){e.preventDefault();dark.focus();}}};

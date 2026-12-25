@@ -179,9 +179,7 @@
       // name pins the position tag to the top, independent of the added lines.
       head.classList.toggle('wrapped',name.getBoundingClientRect().height>line+.5*unit);
     }
-    // Decide wrapping from the final font metrics in the actual column. Short
-    // reference headings retain their inline pill; a long requirement that does
-    // not fit switches to a sibling .rt row (Rev-2 §3.3), never a full-width pill.
+    // Keep short headings inline. Move long requirements to a sibling .rt row using actual font metrics.
     for(const head of root.querySelectorAll('.ckh')){
       const pill=head.querySelector('.pill'),name=head.querySelector('.ckn'),count=head.querySelector('.cnt');
       if(!pill||!name||!count)continue;
@@ -400,10 +398,7 @@
       }
       return svg;
     }
-    // Approved full-view geometry also defines the existing fixed chart slot.
-    // Rev9's numeric bins and transient zoom layer replace dense marks in mount()
-    // below, while small full views retain their golden geometry. Keep this slot
-    // calculation independent of the current zoom so interaction never repaginates.
+    // Use the original full-view slot even when dense charts zoom. Interaction must not repaginate.
     const failPoints=points.filter(p=>p.state==='fail'), passPoints=points.filter(p=>p.state!=='fail');
     const failures=failPoints.length;
     const highDensity=failures>12, densePasses=highDensity||points.length>20;
@@ -414,7 +409,7 @@
     const distributionRange=(left,right)=>{const labels=[left,right].map(distributionThreshold);if(labels.some(n=>!/^[-+]?\d+(?:\.\d+)?$/.test(n)))return labels.join('–');const digits=Math.max(...labels.map(n=>(n.split('.')[1]||'').length));return `${Number(labels[0]).toFixed(digits)}–${Number(labels[1]).toFixed(digits)}`;};
     const plotted=[];
 
-    // 1) Pass points (deduplicated per horizontal pixel bin in high-density charts so 30+ pass points stay crisp).
+    // Bin dense pass points per pixel.
     if(densePasses&&passPoints.length>8){
       const passBins=new Map();
       for(const [index,p] of passPoints.entries()){
@@ -436,8 +431,7 @@
     const thresholdVals=thresholds.map(t=>t.value).sort((u,v)=>u-v);
     const zoneOf=v=>{let z=0;for(const tv of thresholdVals)if(v>tv)z++;return z;};
 
-    // 2) Fail points: exact-value merge on normal charts; same-zone horizontal bin merge on high-density charts
-    // so adjacent pills/dots never cross pass/fail boundaries or stack on top of each other's "×N" labels.
+    // Merge exact failures or bin within one zone so counts never cross boundaries.
     if(highDensity){
       const sortedFails=failPoints.map(p=>({p,x:at(p.value),zone:zoneOf(p.value)})).sort((u,v)=>u.zone-v.zone||u.x-v.x);
       const bins=[];
@@ -648,8 +642,7 @@
     const x=E('div','oc');x.append(E('div','och','本类其他检查'));
     if(pairedCoverageCounts(items)){
       const [unavailable,absent]=items;
-      // Names stay in the linked coverage chapter. Both counts fit in the
-      // original one-row summary without moving the category interpretation.
+      // Keep both counts together. See names in the coverage chapter.
       x.classList.add('named-other-checks');
       const ref=link('见第 000–000 页','gap-summary','first');
       ref.dataset.gapGroups=arr(unavailable.gap_group_numbers).join(' ');
@@ -1414,9 +1407,7 @@
     return out;
   }
   function measureCategoryLayout(c, blocks, other, wide, compactOther=false) {
-    // Measure the same page and .catp/.wide selectors used by final rendering.
-    // Container height and margin-top:auto include deliberate empty space;
-    // only real child heights plus the prescribed gap count as content.
+    // Use final selectors. Count only child heights and the gap, excluding intentional auto margins.
     const body = categoryContent(c, blocks, other, wide, false, compactOther),
       stage = page("category", c.name, "风险类别 " + num(c.number), body,
         { category: c, wide }),
@@ -1602,8 +1593,7 @@
     }
     let last = out[out.length - 1];
     const fitsOtherOnLast = (otherList,compactOther=false) => {
-      // A compact first-page summary must be a single physical line; it must
-      // not pass the height test merely because two short lines also fit.
+      // Check for a single line even if two short lines fit the height.
       if(compactOther&&measureElement(otherChecks(otherList,true),last.continued?colWidth:WIDTH*.64-28)>27)return false;
       if (!last.continued) {
         return measureCategoryLayout(c,last.blocks,otherList,false,compactOther).fits;
@@ -1616,8 +1606,7 @@
       last = { kind: "category", category: index, blocks: [], other: [], wide: false, continued: true };
       out.push(last);
     };
-    // Keep a short coverage summary with the check blocks. An otherwise empty
-    // continuation is not justified by this secondary summary (Rev-9 §3.3).
+    // Avoid a continuation just for the secondary coverage summary.
     if(other.length&&!fitsOtherOnLast(other)){
       if(fitsOtherOnLast(other,true)){
         last.other=other;last.compact_other=true;
@@ -1636,8 +1625,7 @@
         if(measureCol(last.blocks,other,true)>BODY)last.other_column=1;
       }
     }else if(pairedCoverageCounts(other)){
-      // The counts share one row. Measuring either in isolation would
-      // expand it into a full list and could add an empty continuation.
+      // Measure the two counts together to avoid spurious continuations.
       last.other=other;
     }else for (const item of other) {
       if (item.state !== 'absent' && arr(item.checks).length > 1 && measureCol([], [item]) > BODY) {
@@ -1669,15 +1657,13 @@
         limit = blocks.length === 1 ? 0.5 : blocks.length === 2 ? 0.7 : null;
       let wide = intact && limit !== null && (blocks.length === 1 || standard.right_fill_ratio < limit)
           ? measureCategoryLayout(c, only.blocks, only.other, true,only.compact_other) : null;
-      // A single complete check keeps the wide model view when the approved
-      // one-line other-checks summary makes the whole right column fit.
+      // Keep a wide model if one full check and a one-line summary fit.
       if (wide && !wide.fits && blocks.length === 1 && only.other.length && !only.compact_other &&
           measureElement(otherChecks(only.other,true),WIDTH*.4-28)<=27) {
         const compactWide = measureCategoryLayout(c,only.blocks,only.other,true,true);
         if (compactWide.fits) { wide=compactWide;only.compact_other=true; }
       }
-      // The approved two-short-check exception is limited to one complete
-      // category page whose standard layout uses less than 70% of the column.
+      // The two-check exception requires a complete page below 70% fill.
       only.wide = Boolean(wide?.fits)&&(!only.compact_other||measureElement(otherChecks(only.other,true),WIDTH*.4-28)<=27);
       only.layout_selection = {
         rule: only.wide
@@ -1695,9 +1681,7 @@
   function gapContent(rows=[],unsupported=[],na=[],meta={}){
     if(meta.continued){const body=E('div','v g12 gap-continuation');append(body,E('div','f15 b7','本次需要处理的事项（续）'),gapTable(rows));return body;}
     const body=E('div','flow-columns gap-first'),left=E('div','v g12 gap-pending'),right=E('div','v g12 gap-coverage');body.style.gap='calc(36*var(--u))';left.style.flex='1.5';right.style.flex='1';append(body,left,right);
-    // Counts describe the report, never the current page fragment. Explicit
-    // page fixtures have no engineering input: infer their scope from all
-    // supplied gap pages when a pre-pagination total was not supplied.
+    // Count the entire report. Infer totals from all gap pages for fixtures without engineering input.
     const fixturePages=arr(supplied?.pages).filter(p=>p.kind==='gaps'),
       total=(key,items)=>fixturePages.length?fixturePages.reduce((n,p)=>n+arr(p[key]).length,0):items.length,
       pendingCount=meta.pending_count??total('rows',rows),
@@ -1918,8 +1902,7 @@
       if(cp.total>1)number.append(E('span','dkk',cp.part+'/'+cp.total));
       const part=E('div','dkpart',issue.part_name),check=E('div','dkchk',issue.check_name+(cp.continued?'（续）':''));
       const footer=append(E('div','dkpg'),E('span','','问题卡'),E('span','',pageNumber?`第 ${pageNumber} 页`:''));
-      // Page-plan rows, rather than all issue rows, define this actual card.
-      // Repeated fragments are counted once in the summary.
+      // Summarize the planned card, counting repeated fragments once.
       const visibleRows=[...new Map([...arr(cp.rows),...arr(cp.columns).flat()].filter(r=>r.group>=0).map(r=>[r.group+':'+r.row,r])).values()];
       const groups=arr(issue.condition_groups);
       if(cp.span>1&&groups.length){
@@ -1962,8 +1945,7 @@
       const issue=issueByNumber(selected.issue_number),controls=E('div','h ac g12 ctl'),current=E('span','f12 i2 trunc');
       current.style.maxWidth='calc(260*var(--u))';
       append(current,E('span','num',`${num(unique.indexOf(issue.number)+1)} / ${num(unique.length)}`),document.createTextNode('　'+issue.part_name+(selected.total>1?' · '+selected.part+'/'+selected.total:'')));
-      // The return control keeps its slot while the ring is open; it appears
-      // only after spreading cards into their normal page positions.
+      // Reserve the return slot until cards have spread back into position.
       const back=E('span','btn','卡片环');back.style.opacity='0';back.style.pointerEvents='none';
       append(controls,current,append(E('span','seg'),E('span',p.view==='out'?'':'on','逐张'),E('span',p.view==='out'?'on':'','全览')),back);
       stage.querySelector('.rh').append(controls);
@@ -2002,8 +1984,7 @@
         const opacity=1-(out?.5:0)*smooth(.3,1,depth),w=width(p.cards[i].span);
         wrap.style.transform=`translate3d(${((640+x-w/2)*u).toFixed(2)}px,${((392-H/2)*u).toFixed(2)}px,${(z*u).toFixed(2)}px) rotateY(${rotation.toFixed(2)}deg) scale(.7)`;
         wrap.style.visibility=hidden?'hidden':'';
-        // Defocus only card faces. Wider cards become blurred after their
-        // visible near edge leaves the central reading area, not their center.
+        // Blur a wide card only when its near edge leaves the reading area.
         const offset=ws[i]/2-W*SC/2;
         let blur=out?Math.max(14*Math.pow(smooth(110+offset,584+offset,Math.abs(screenX)),1.4),14*Math.pow(smooth(.25,.8,depth),1.2)):0;
         blur=Math.round(blur*2)/2;
@@ -2264,6 +2245,61 @@
     );
     plan.gap_group_pages=Object.fromEntries([...byGap].map(([n,p])=>[n,p+1]));
   }
+  // An edit or theme change can invalidate pending decodes.
+  let imageTask, generation=0;
+  // Give Chromium two frames to reclaim decoded bitmaps between batches.
+  // First paint defers offscreen decodes.
+  const painted=()=>new Promise(done=>requestAnimationFrame(()=>requestAnimationFrame(done)));
+  async function decodePages(images, owner) {
+    for (let i=0; i<images.length && owner===generation; i+=8) {
+      await Promise.all(images.slice(i,i+8).map(async img=>{
+        try { await img.decode(); }
+        catch {
+          if (owner!==generation) return;
+          const page=pages.indexOf(img.closest('.stage'))+1;
+          throw Error('第 '+page+' 页图片无法读取，请重新生成报告');
+        }
+      }));
+      if (i+8<images.length) await painted();
+    }
+  }
+  function loadImages() {
+    const visible=[], rest=[], owner=++generation;
+    for (const stage of pages) {
+      const rect=stage.getBoundingClientRect();
+      const target=rect.bottom>0 && rect.top<innerHeight ? visible : rest;
+      target.push(...stage.querySelectorAll('img'));
+    }
+    const first=decodePages(visible,owner);
+    imageTask=first.then(async()=>{if(rest.length){await painted();await decodePages(rest,owner);}});
+    imageTask.catch(error=>{if (owner===generation) failed(error);});
+    return first;
+  }
+  async function waitForImages() {
+    let current;
+    do {
+      current=imageTask;
+      await current;
+    } while (current!==imageTask);
+    if (window.reportRuntime.error) throw Error(window.reportRuntime.error);
+  }
+  function failed(error) {
+    const rt=window.reportRuntime;
+    rt.ready=rt.interactiveReady=false;
+    rt.error=String(error.message||error);
+    const notice=document.getElementById('reportNotice');
+    if (notice) {
+      notice.hidden=false;
+      notice.classList.add('level-error');
+      document.getElementById('reportNoticeText').textContent=rt.error;
+    }
+    const status=document.getElementById('readiness');
+    if (status) status.textContent=rt.error;
+    for (const id of ['print','saveHtml']) {
+      const button=document.getElementById(id);
+      if (button) button.disabled=true;
+    }
+  }
   async function ready(reflow=false,onMounted=null) {
     const previousTheme=document.documentElement.dataset.theme;
     window.reportRuntime.ready=false;
@@ -2273,8 +2309,7 @@
     plan = (!reflow && supplied) || buildPlan();
     pages = plan.pages.map(renderPage);
     host.replaceChildren(...pages);
-    // Assign semantic surface hooks; CSSOM normalizes literal #fff to rgb(),
-    // whereas the reference stylesheet's literal style selector does not.
+    // Match literal white after CSSOM normalizes #fff to rgb().
     host.querySelectorAll('[style]').forEach(n=>{if(n.style.backgroundColor==='rgb(255, 255, 255)')n.classList.add('white-inline-surface');});
     layoutDecks();
     pages.forEach((p, i) => {
@@ -2284,18 +2319,17 @@
       if (plan.pages[i].scene_id) p.dataset.sceneId = plan.pages[i].scene_id;
     });
     syncCharts(host);
-    // Give natural-height examples an integral CSS-pixel extent so subsequent
-    // 720px pages do not inherit a fractional origin and screenshot rounding.
+    // Round example heights so following pages start on whole pixels.
     for(const stage of pages)if(['gallery','screen-toolbar','screen-viewer'].includes(stage.dataset.pageKind))stage.style.height=Math.ceil(stage.getBoundingClientRect().height)+'px';
     refs();
-    window.reportRuntime.setTheme(previousTheme === 'dark');
+    window.reportRuntime.setTheme(previousTheme === 'dark',true);
     if(onMounted)onMounted();
-    await Promise.all([...host.querySelectorAll("img")].map((i) => i.decode()));
-    // Chromium may cache an empty SVG glyph run when a newly inserted card is
-    // immediately transformed in 3D. Rebuild those text nodes after font and
-    // image readiness; the prescribed embedded font and coordinates stay intact.
+    await loadImages();
+    if(reflow)await waitForImages();
+    // Rebuild SVG runs after images load to fix blank transformed text in Chromium.
     host.querySelectorAll('.dkp svg text').forEach(n=>{const text=n.textContent;n.textContent='';n.textContent=text;});
-    await new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve)));
+    await painted();
+    if (window.reportRuntime.error) throw Error(window.reportRuntime.error);
     const headingEl=document.getElementById("reportHeading");
     if(headingEl){const t=R.display_name+" · DFM 分析报告";headingEl.textContent=t;headingEl.title=t;}
     const idEl=document.getElementById("reportPublicId");
@@ -2443,15 +2477,21 @@
     scrollToPage: scrollToPageNumber,
     jumpToIssue,
     repaginate:onMounted=>ready(true,onMounted),
-    setTheme: (dark) => {
+    setTheme: (dark,mounting=false) => {
       dark = dark === true || dark === 'dark' || dark === 'black';
       document.documentElement.dataset.theme = dark ? "dark" : "light";
       const seg=document.getElementById("themeSeg");
       if(seg)seg.querySelectorAll("[data-t]").forEach(b=>{const on=(b.dataset.t==="dark")===dark;b.classList.toggle("on",on);b.setAttribute("aria-pressed",String(on));});
-      host.querySelectorAll('img[data-evidence]').forEach(im=>{const ev=evidence[Number(im.dataset.evidence)],light=ev.data_uri??D.image_assets?.[ev.image_asset],black=ev.data_uri_dark??D.image_assets?.[ev.dark_image_asset];im.src=dark&&black?black:light;});
+      let changed=false;
+      for(const im of host.querySelectorAll('img[data-evidence]')){
+        const ev=evidence[im.dataset.evidence];
+        const src=(dark&&(ev.data_uri_dark??D.image_assets?.[ev.dark_image_asset]))||ev.data_uri||D.image_assets?.[ev.image_asset];
+        if(im.getAttribute('src')!==src){im.src=src;changed=true;}
+      }
+      if(changed&&!mounting)loadImages();
       window.reportRuntime.viewer?.setTheme?.(dark);
     },
-    preparePrint,
+    preparePrint, waitForImages,
     restoreReading,
     clearTransient: () => {
       closeToolbarPopovers();
@@ -2520,13 +2560,14 @@
     await window.reportRuntime.editor?.flush();
     preparePrint(false);
     try {
+      await waitForImages();
       window.print();
     } finally {
       restoreReading();
     }
   });
   document.addEventListener('report-selection-change',e=>{window.reportRuntime.selectedIssueNumber=e.detail?.issueNumber;});
-  // Immediately sync toolbar theme segmented control with pre-paint <head> theme restore (zero white flash, Rev-5 §5.4).
+  // Match the theme set before paint.
   {
     const initDark = document.documentElement.dataset.theme === "dark";
     const seg = document.getElementById("themeSeg");
@@ -2538,10 +2579,7 @@
     if(window.installReportCardRing)rt.cardRing=window.installReportCardRing(rt);
     if(window.ReportViewer)rt.viewer=window.ReportViewer.install({document:D,host,getPagePlan:()=>plan});
     try{const saved=window.localStorage.getItem('dfm-report-theme')||window.localStorage.getItem('dfm-report-theme:'+window.location.pathname);const wantDark=saved==='dark';if((saved==='dark'||saved==='light')&&(document.documentElement.dataset.theme==='dark')!==wantDark)rt.setTheme(wantDark);}catch{}
+    if(rt.error)throw Error(rt.error);
     rt.interactiveReady=true;
-  }).catch((e) => {
-    window.reportRuntime.error = String(e.message || e);
-    const rEl=document.getElementById("readiness");if(rEl)rEl.textContent="排版未完成";
-    const pEl=document.getElementById("print");if(pEl){pEl.disabled=true;pEl.textContent="排版未完成";}
-  });
+  }).catch(failed);
 })();

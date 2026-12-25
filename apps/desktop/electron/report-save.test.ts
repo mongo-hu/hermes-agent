@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict'
 import path from 'node:path'
+import { runInNewContext } from 'node:vm'
 import { pathToFileURL } from 'node:url'
 import test from 'node:test'
 import { exportOpenReportPdf, prepareOpenReportSave } from './report-save'
@@ -104,4 +105,36 @@ test('exportOpenReportPdf restores reading theme even when printToPDF fails', as
   })
   await assert.rejects(exportOpenReportPdf(reportPath, 10, [active], { dark: true }), /print failed/)
   assert(active.calls.at(-1)?.includes('restoreReading'))
+})
+
+test('PDF export waits for evidence and restores reading on a failed image, including older reports', async () => {
+  for (const legacy of [false, true]) {
+    let restored = 0, printed = 0, pending = 0, peak = 0, requested = 0
+    const reportRuntime = {
+      document: { schema_version: 'dfm.report-document/v2' },
+      preparePrint() {},
+      restoreReading() { restored++ },
+      waitForImages: legacy ? undefined : async () => { throw new Error('bad image') },
+    }
+    const images = Array.from({ length: 20 }, (_, index) => ({
+      async decode() {
+        requested++
+        peak = Math.max(peak, ++pending)
+        await Promise.resolve()
+        pending--
+        if (index === 19) throw new Error('bad image')
+      },
+    }))
+    const active = view({
+      executeJavaScript: async (code: string) => runInNewContext(code, {
+        window: { reportRuntime }, document: { querySelectorAll: () => images },
+      }),
+      printToPDF: async () => { printed++; return Buffer.from('invalid') },
+    })
+    await assert.rejects(exportOpenReportPdf(reportPath, 10, [active]), /bad image/)
+    assert.equal(printed, 0)
+    assert.equal(restored, 1)
+    assert.equal(requested, legacy ? 20 : 0)
+    assert(peak <= 8)
+  }
 })

@@ -238,6 +238,7 @@ def render_fact_document(document: dict, output_dir: Path, *, page_plan: dict | 
                     error = page.evaluate("window.reportRuntime.error")
                     if error or errors or requests:
                         raise ValueError(error or "Unexpected script or resource request")
+                    page.evaluate("window.reportRuntime.waitForImages()")
                     plan = page.evaluate("window.reportRuntime.pagePlan")
                     measured_key = key
                     size, measured_grade = serialize_delivery()
@@ -299,7 +300,7 @@ def render_fact_document(document: dict, output_dir: Path, *, page_plan: dict | 
                 layout_audit = []
                 text_audit = []
                 for theme in (False, True):
-                    page.evaluate("dark => window.reportRuntime.setTheme(dark)", theme)
+                    page.evaluate("dark => { window.reportRuntime.setTheme(dark); return window.reportRuntime.waitForImages() }", theme)
                     layout_audit.extend({"theme": "dark" if theme else "light", **row} for row in page.evaluate(audit_script))
                     visible = page.evaluate(VISIBLE_TEXT_SCRIPT)
                     findings = scan_visible_text(visible['text'], allowed_public_labels=[document['report'][key] for key in ('public_id','ruleset_label')])
@@ -325,10 +326,10 @@ def render_fact_document(document: dict, output_dir: Path, *, page_plan: dict | 
                     # not readable in some isolated Windows service accounts.
                     result = print_session.send("Page.printToPDF", {"preferCSSPageSize": True, "printBackground": True, "generateTaggedPDF": True, "transferMode": "ReturnAsBase64"})
                     path.write_bytes(base64.b64decode(result["data"], validate=True))
-                page.evaluate("window.reportRuntime.preparePrint(false)")
+                page.evaluate("window.reportRuntime.preparePrint(false);window.reportRuntime.waitForImages()")
                 print_pdf(pdf_path)
                 if include_black_pdf:
-                    page.evaluate("window.reportRuntime.restoreReading();window.reportRuntime.preparePrint(true)")
+                    page.evaluate("window.reportRuntime.restoreReading();window.reportRuntime.preparePrint(true);window.reportRuntime.waitForImages()")
                     print_pdf(black_path)
                 page.evaluate("window.reportRuntime.restoreReading()")
                 verification = {"browser": browser.version, "pages": len(plan["pages"]), "external_requests": requests,
