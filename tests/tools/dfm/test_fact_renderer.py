@@ -35,6 +35,48 @@ def assert_pdf(path: Path, pages: int) -> str:
     return "\n".join(p.get_text() for p in pdf)
 
 
+def test_overview_check_rows_reserve_totals_and_page_links(tmp_path: Path) -> None:
+    from playwright.sync_api import sync_playwright
+
+    from tools.dfm.reporting.fact_renderer import _OVERVIEW_OVERLAPS
+
+    doc = public_document()
+    # Exercise both the current ruleset's longest row and a row that must wrap.
+    for category, size in zip(doc["categories"], (13, 19)):
+        category["matrix_checks"] = [
+            {"display_name": f"检查 {i}", "state": "pass", "counts": {"pass": 1}}
+            for i in range(size)
+        ]
+    result = render_fact_document(doc, tmp_path / "render")
+    verification = json.loads((result["html"].parent / "render-verification.json").read_bytes())
+    overview = [p for p in verification["layout_audit"] if p["kind"] == "overview"]
+    assert {p["theme"] for p in overview} == {"light", "dark"}
+    assert all(not p["overflow"] and not p["small"] for p in overview)
+    with sync_playwright() as playwright:
+        browser = playwright.chromium.launch(headless=True)
+        try:
+            page = browser.new_page(viewport={"width": 1280, "height": 900}, reduced_motion="reduce")
+            page.goto(result["html"].as_uri())
+            page.wait_for_function("window.reportRuntime?.interactiveReady")
+            stage = page.locator('.stage[data-page-kind=overview]')
+            for mode in ("cat", "st", "cat"):
+                stage.locator(f"#ovView [data-v={mode}]").click()
+                assert stage.locator(".ovwrap").get_attribute("data-view") == mode
+                assert stage.locator(".ovc:visible").count() == 32
+                assert not stage.evaluate(_OVERVIEW_OVERLAPS)
+            assert stage.locator(".ovl a").first.is_visible()
+            # Place a cell over the page link without changing scroll dimensions.
+            stage.evaluate("""stage => {
+                const cell = stage.querySelector('.ovc');
+                const a = cell.getBoundingClientRect(), b = stage.querySelector('.ovl a').getBoundingClientRect();
+                cell.style.transition = 'none';
+                cell.style.transform = `translate(${b.left-a.left}px, ${b.top-a.top}px)`;
+            }""")
+            assert any(item["direction"] == "overlap" for item in stage.evaluate(_OVERVIEW_OVERLAPS))
+        finally:
+            browser.close()
+
+
 def test_card_range_combines_only_colliding_labels_above_the_band(tmp_path: Path) -> None:
     from playwright.sync_api import sync_playwright
     doc = public_document(2)

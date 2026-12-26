@@ -2565,17 +2565,13 @@
       kpis = [...host.querySelectorAll("#ovKpi .kp")];
       const layer = overviewWrap.querySelector(".ovl");
       let currentCategory, ordinal = 0, labelIndex = 0;
-      for (const element of [...layer.children]) {
+      for (const element of layer.querySelectorAll(".ovlab,.ovc")) {
         if (element.classList.contains("ovlab")) {
           currentCategory = cats.get(Number(element.dataset.categoryNumber)) || list(D.categories)[labelIndex++];
           element.dataset.categoryNumber = String(currentCategory.number);
           ordinal = 0;
           const strip = node("div", "ovstrip vc");
-          strip.style.left = "calc(-8*var(--u))";
-          strip.style.top = `calc(${parseFloat(element.style.top) - 7 || 24}*var(--u))`;
-          strip.style.width = "calc(716*var(--u))"; strip.style.height = "calc(44*var(--u))";
-          strip.style.pointerEvents = "none";
-          layer.insertBefore(strip, layer.firstChild);
+          element.closest(".ovrow")?.prepend(strip);
           catStrips.set(currentCategory.number, strip);
         }
         if (element.classList.contains("ovc") && currentCategory) {

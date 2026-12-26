@@ -1276,13 +1276,45 @@
     const kpis=E('div','h');kpis.id='ovKpi';for(const[state,key]of[['fail','f'],['indeterminate','i'],['pass','p'],['not_applicable','n']]){const kp=E('div','kp'),lab=E('div','lab'),bar=E('i');kp.dataset.k=key;bar.style.width=(ec.total?(ec[state]||0)/ec.total*100:0)+'%';lab.append(E('span',state==='fail'?'st fail':state==='indeterminate'?'st ind':'',S[state]));append(kp,lab,append(E('div','val'+(['pass','not_applicable'].includes(state)?' i3':'')),document.createTextNode(String(ec[state]||0)),E('span','unit','次')),append(E('div','kb'),bar));kpis.append(kp);}left.append(kpis);
     const legend=E('div','oleg');legend.style.marginTop='calc(4*var(--u))';legend.append(E('span','f12 b7',`检查 ${cc.configured||0} 项：`));for(const[state,cls,label]of[['fail','f','有未通过'],['incomplete','i','有未完成'],['pass','ok','已通过'],['unsupported','u','平台暂不支持'],['absent','','无对应结构']])legend.append(append(E('span',state==='absent'?'i3':''),cls?E('i',cls):null,document.createTextNode(label+' '),E('b','',sc[state]||0)));if(sc.not_applicable)legend.append(append(E('span','i3'),E('i','na'),document.createTextNode('本次不适用 '),E('b','',sc.not_applicable)));left.append(legend);
     const matrix=E('div','ovwrap'),layer=E('div','ovl');matrix.dataset.view='cat';matrix.append(layer);left.append(matrix);
-    const pos=(el,x,y,rightAlign=false)=>{el.style.left=`calc(${x}*var(--u))`;el.style.top=`calc(${y}*var(--u))`;if(rightAlign)el.style.transform='translateX(-100%)';layer.append(el);return el;};
-    [['风险类别',0,false],['检查（每格一项，格内数字为问题数）',196,false],['未通过问题',622,true],['页码',700,true]].forEach(([t,x,r])=>pos(E('div','ovd ovhd vc',t),x,0,r));
-    for(let ri=0;ri<rowNumbers.length;ri++){const c=cats[rowNumbers[ri]],y=32+ri*48,blocks=arr(c.matrix_checks||c.checks).filter(b=>!['absent','no_structure'].includes(b.state||b.status));const label=E('div','ovd ovlab vc');label.dataset.categoryNumber=c.number;append(label,E('span','idx',num(c.number)),E('span','nm',c.name));pos(label,0,y-1);
-      if(!blocks.length){pos(E('span','ovd vc f12 i3',c.configured_check_count?'无对应结构':'本次规则集未配置检查项'),196,y-1);continue;}
-      const stateOf=b=>b.state||b.status||(b.counts?.fail?'fail':b.counts?.indeterminate?'incomplete':b.counts?.pass?'pass':'unsupported'),rank=b=>b.reference_category_number?1:({fail:0,incomplete:2,indeterminate:2,pass:3,not_applicable:4,unsupported:5})[stateOf(b)]??2,ordered=[...blocks].sort((a,b)=>rank(a)-rank(b));
-      blocks.forEach(b=>{const s=stateOf(b),i=ordered.indexOf(b),cl=b.reference_category_number?'r':({fail:'f',incomplete:'i',indeterminate:'i',pass:'ok',unsupported:'u',not_applicable:'na'})[s]||'i';const cell=E('i','ovc '+cl);cell.dataset.categoryNumber=c.number;cell.dataset.checkIndex=arr(c.matrix_checks||c.checks).indexOf(b);cell.style.transform=`translate(calc(${196+i*36}*var(--u)),calc(${y}*var(--u)))`;cell.title=b.display_name||'';cell.dataset.issueNumbers=arr(b.issue_numbers).join(' ');if(cl==='f'||cl==='r')cell.append(E('b','',b.counts?.fail||arr(b.issue_numbers).length));layer.append(cell);});
-      pos(E('div','ovd vc f11 i3',`${blocks.length} 项`),196+blocks.length*36+4,y-1);const count=arr(c.issue_numbers).length,n=E('div','ovd vc');if(count)append(n,E('span','num b6 f18',count),E('span','f11 i2',' 个'));else n.append(E('span','num f16 i3','0'));pos(n,622,y-1,true);const ref=count?link('见类别','category',c.number):E('span','i3','—');if(c.reference_page)ref.dataset.displayPage=c.reference_page;pos(append(E('div','ovd vc f12'),ref),700,y-1,true);
+    // Share column widths across the matrix. Only the checks may wrap.
+    const header = text => E('div', 'ovd ovhd vc', text);
+    const columns = E('div', 'ovrow');
+    append(columns, header('风险类别'), header('检查（每格一项，格内数字为问题数）'),
+      header('未通过问题'), header('页码'));
+    layer.append(columns);
+    const stateOf=b=>b.state||b.status||(b.counts?.fail?'fail':b.counts?.indeterminate?'incomplete':b.counts?.pass?'pass':'unsupported');
+    const rank=b=>b.reference_category_number?1:({fail:0,incomplete:2,indeterminate:2,pass:3,not_applicable:4,unsupported:5})[stateOf(b)]??2;
+    for (const index of rowNumbers) {
+      const c = cats[index], checks = arr(c.matrix_checks || c.checks);
+      const line = E('div', 'ovrow'), label = E('div', 'ovd ovlab vc');
+      label.dataset.categoryNumber = c.number;
+      append(label, E('span','idx',num(c.number)), E('span','nm',c.name));
+      line.append(label);
+      layer.append(line);
+      const group = E('div', 'ovchecks');
+      checks.forEach((b, i) => {
+        if (['absent','no_structure'].includes(b.state || b.status)) return;
+        const cl = b.reference_category_number ? 'r' :
+          ({fail:'f',incomplete:'i',indeterminate:'i',pass:'ok',unsupported:'u',not_applicable:'na'})[stateOf(b)] || 'i';
+        const cell = E('i', 'ovc ' + cl);
+        cell.dataset.categoryNumber = c.number;
+        cell.dataset.checkIndex = i;
+        cell.style.order = rank(b);
+        cell.title = b.display_name || '';
+        cell.dataset.issueNumbers = arr(b.issue_numbers).join(' ');
+        if (cl === 'f' || cl === 'r') cell.append(E('b','',b.counts?.fail || arr(b.issue_numbers).length));
+        group.append(cell);
+      });
+      if (!group.childElementCount) {
+        line.append(E('span','ovd vc f12 i3',c.configured_check_count?'无对应结构':'本次规则集未配置检查项'));
+        continue;
+      }
+      const count = arr(c.issue_numbers).length, n = E('div','ovd vc');
+      if (count) append(n,E('span','num b6 f18',count),E('span','f11 i2',' 个'));
+      else n.append(E('span','num f16 i3','0'));
+      const ref = count ? link('见类别','category',c.number) : E('span','i3','—');
+      if (c.reference_page) ref.dataset.displayPage = c.reference_page;
+      append(line, group, E('div','ovd vc f11 i3',group.childElementCount+' 项'), n, append(E('div','ovd vc f12'),ref));
     }
     const missing=[...new Set(rowNumbers.flatMap(i=>arr(cats[i].issue_numbers)).filter(n=>['unmarked','unlocated','none'].includes(issueByNumber(n)?.location?.kind)))];const cap=append(E('div','mcap'),E('b','','全部问题的位置'));if(missing.length>12){cap.append(document.createTextNode(` · ${missing.length} 个问题未标出；`),link('见问题详情','issue',missing[0]));}else if(missing.length)cap.append(document.createTextNode(' · 问题 '+missing.map(num).join('、')+' 未标出'));right.append(cap);
     const legend2=E('div','lg');legend2.style.cssText='position:absolute;left:calc(12*var(--u));right:calc(12*var(--u));bottom:calc(12*var(--u));z-index:5;flex-wrap:wrap';append(legend2,append(E('span'),E('span','sw x'),document.createTextNode('准确位置')),append(E('span'),E('span','sw p'),document.createTextNode('所在范围')));
