@@ -100,7 +100,15 @@ export async function exportOpenReportPdf(
     `if(window.reportRuntime.editor?.locked)throw new Error('当前文件只能阅读');` +
     `await window.reportRuntime.editor?.flush();` +
     `window.reportRuntime.preparePrint(${dark ? 'true' : 'false'});` +
-    `await Promise.all([...document.querySelectorAll('img')].map(i=>i.decode().catch(()=>{})));` +
+    `try {` +
+    `  if (window.reportRuntime.waitForImages) await window.reportRuntime.waitForImages();` +
+    `  else {` +
+    `    const images = [...document.querySelectorAll('#reportPages img')];` +
+    `    for (let i = 0; i < images.length; i += 8) {` +
+    `      await Promise.all(images.slice(i, i + 8).map(image => image.decode()));` +
+    `    }` +
+    `  }` +
+    `} catch (error) { window.reportRuntime.restoreReading(); throw error; }` +
     `await new Promise(r=>requestAnimationFrame(()=>requestAnimationFrame(r)));` +
     `const r=window.reportRuntime.document?.report||{};` +
     `return {name:String(r.display_name||'DFM报告'),id:String(r.public_id||''),rev:Number(r.local_revision||0)};` +
