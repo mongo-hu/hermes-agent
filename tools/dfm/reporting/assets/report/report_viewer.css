@@ -210,14 +210,15 @@ html[data-theme=dark] .rv-notice{background:#1a1e1c;color:var(--ink);box-shadow:
 
 /* ---------- Overview & Category Interaction States (Spec 5.3) ---------- */
 .rv-dim{opacity:.2!important;transition:opacity var(--duration-sm) var(--ease-out)}
-.ovwrap.rv-by-status{overflow-y:auto;overflow-x:hidden}
-.ovwrap.rv-by-status .ovd{visibility:hidden;pointer-events:none}
+.ovwrap.rv-by-status{overflow-y:auto;overflow-x:hidden;scrollbar-width:none}
+.ovwrap.rv-by-status .ovd,.ovwrap:not(.rv-by-status) .rv-status-heading,.ovc.rv-duplicate{visibility:hidden;pointer-events:none}
+.ovwrap.switching .ovd,.ovwrap.switching .rv-status-heading{visibility:visible;pointer-events:none;transition:none}
+.ovwrap.switching .ovc{pointer-events:none;transition:none}
 .ovwrap .rv-status-heading{position:absolute;left:0;font-size:calc(13*var(--u));line-height:calc(30*var(--u));cursor:pointer;white-space:nowrap;z-index:3;transition:opacity var(--duration-sm) var(--ease-out)}
 .ovwrap .rv-status-heading .nm{padding:0 calc(8*var(--u));margin-left:calc(-8*var(--u));border-radius:var(--r-pill);transition:background var(--duration-xs) var(--ease-out),color var(--duration-xs) var(--ease-out)}
 .ovwrap .rv-status-heading.pill .nm{background:var(--ink);color:#fff}
 html[data-theme=dark] .ovwrap .rv-status-heading.pill .nm{background:var(--accent);color:#06210f}
 .ovwrap.dimming .rv-status-heading:not(.pill){opacity:.45}
-.ovwrap.rv-by-status .ovc{transition:transform var(--duration-lg) var(--ease-in-out),opacity var(--duration-sm) var(--ease-out),box-shadow var(--duration-xs) var(--ease-out)}
 
 /* Ensure pinned floating detail card (.tipc) is clickable while hovered card lets pointer pass through */
 .tipc.pin{pointer-events:auto}

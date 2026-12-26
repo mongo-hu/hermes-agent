@@ -1267,6 +1267,7 @@
     layer.append(columns);
     const stateOf=b=>b.state||b.status||(b.counts?.fail?'fail':b.counts?.indeterminate?'incomplete':b.counts?.pass?'pass':'unsupported');
     const rank=b=>b.reference_category_number?1:({fail:0,incomplete:2,indeterminate:2,pass:3,not_applicable:4,unsupported:5})[stateOf(b)]??2;
+    let longest = 0, width = 28;
     for (const index of rowNumbers) {
       const c = cats[index], checks = arr(c.matrix_checks || c.checks);
       const line = E('div', 'ovrow'), label = E('div', 'ovd ovlab vc');
@@ -1286,8 +1287,11 @@
         cell.title = b.display_name || '';
         cell.dataset.issueNumbers = arr(b.issue_numbers).join(' ');
         if (cl === 'f' || cl === 'r') cell.append(E('b','',b.counts?.fail || arr(b.issue_numbers).length));
+        // Keep wide issue counts legible without shifting subsequent columns.
+        if (cell.textContent.length > 3) width = Math.max(width, 4 + 9 * cell.textContent.length);
         group.append(cell);
       });
+      longest = Math.max(longest, group.childElementCount);
       if (!group.childElementCount) {
         line.append(E('span','ovd vc f12 i3',c.configured_check_count?'无对应结构':'本次规则集未配置检查项'));
         continue;
@@ -1299,6 +1303,14 @@
       if (c.reference_page) ref.dataset.displayPage = c.reference_page;
       append(line, group, E('div','ovd vc f11 i3',group.childElementCount+' 项'), n, append(E('div','ovd vc f12'),ref));
     }
+    // Reserve 160 of 700 units for the right-hand columns and their gutters.
+    // Keep the original 196-unit start where possible, then tighten the gap,
+    // leaving at least 120 units for labels. Flex wraps against actual text widths.
+    const span = gap => longest * (width + gap) - gap;
+    const gap = span(8) <= 412 ? 8 : 4;
+    matrix.style.setProperty('--ov-width', width);
+    matrix.style.setProperty('--ov-gap', gap);
+    matrix.style.setProperty('--ov-label', Math.max(120, Math.min(188, 532 - span(gap))));
     const missing=[...new Set(rowNumbers.flatMap(i=>arr(cats[i].issue_numbers)).filter(n=>['unmarked','unlocated','none'].includes(issueByNumber(n)?.location?.kind)))];const cap=append(E('div','mcap'),E('b','','全部问题的位置'));if(missing.length>12){cap.append(document.createTextNode(` · ${missing.length} 个问题未标出；`),link('见问题详情','issue',missing[0]));}else if(missing.length)cap.append(document.createTextNode(' · 问题 '+missing.map(num).join('、')+' 未标出'));right.append(cap);
     const legend2=E('div','lg');legend2.style.cssText='position:absolute;left:calc(12*var(--u));right:calc(12*var(--u));bottom:calc(12*var(--u));z-index:5;flex-wrap:wrap';append(legend2,append(E('span'),E('span','sw x'),document.createTextNode('准确位置')),append(E('span'),E('span','sw p'),document.createTextNode('所在范围')));
     const ovNote=evidence[ovIdx]?.annotation_note;if(ovNote)legend2.append(E('span','lg-note i2',ovNote));
