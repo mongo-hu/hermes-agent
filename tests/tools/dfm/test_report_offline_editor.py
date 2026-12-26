@@ -70,6 +70,72 @@ def test_offscreen_decode_does_not_block_reading_but_blocks_save(offline_page):
     assert page.evaluate("reportRuntime.ready && window.done")
 
 
+def test_retries_a_transient_decode_failure_before_unlocking_delivery(offline_page):
+    page = offline_page
+    page.add_init_script("""
+        const decode = HTMLImageElement.prototype.decode;
+        HTMLImageElement.prototype.decode = function() {
+            if (!this.closest('#reportPages')) return decode.call(this);
+            if (!window.failedOnce) {
+                window.failedOnce = this;
+                return Promise.reject(new DOMException('Transient failure', 'EncodingError'));
+            }
+            if (this === window.failedOnce) window.retried = true;
+            return decode.call(this);
+        };
+    """)
+    page.reload()
+    page.wait_for_function("window.reportRuntime?.interactiveReady || window.reportRuntime?.error")
+    page.evaluate("reportRuntime.waitForImages()")
+    assert page.evaluate("window.retried && reportRuntime.ready && !reportRuntime.error")
+    assert page.locator("#print").is_enabled()
+    assert page.locator("#saveHtml").is_enabled()
+    assert page.evaluate("reportRuntime.editor.prepareSave().then(s => !!s.html)")
+
+
+def test_bitmap_fallback_validates_the_same_image_and_releases_it(offline_page):
+    page = offline_page
+    page.evaluate("""async () => {
+        const bitmap = window.createImageBitmap;
+        window.checks = [];
+        await reportRuntime.repaginate(() => {
+            const image = document.querySelector('#reportPages img');
+            image.decode = () => {
+                checks.push('decode');
+                return Promise.reject(new DOMException('Pressure', 'EncodingError'));
+            };
+            window.createImageBitmap = async source => {
+                if (source !== image) throw Error('Wrong image');
+                const result = await bitmap(source);
+                checks.push(result.width, result.height);
+                return {close() { result.close(); checks.push(result.width); }};
+            };
+        });
+        window.createImageBitmap = bitmap;
+    }""")
+    assert page.evaluate("window.checks") == ["decode", "decode", 60, 40, 0]
+    assert page.evaluate("reportRuntime.ready && !reportRuntime.error")
+    assert page.locator("#print").is_enabled()
+
+
+def test_suspended_frames_do_not_block_image_batches(offline_page):
+    page = offline_page
+    page.evaluate("""async () => {
+        const frame = window.requestAnimationFrame;
+        window.requestAnimationFrame = () => 0;
+        try {
+            await reportRuntime.repaginate(() => {
+                const host = document.querySelector('#reportPages');
+                for (let i = 0; i < 48; i++)
+                    host.lastElementChild.append(host.querySelector('img').cloneNode());
+            });
+        } finally {
+            window.requestAnimationFrame = frame;
+        }
+    }""")
+    assert page.evaluate("reportRuntime.ready && !reportRuntime.error")
+
+
 def test_corrupt_offscreen_image_reports_page_and_blocks_delivery(offline_page):
     page = offline_page
     error = page.evaluate("""() => reportRuntime.repaginate(() => {
@@ -81,6 +147,9 @@ def test_corrupt_offscreen_image_reports_page_and_blocks_delivery(offline_page):
     number = page.evaluate("reportRuntime.pagePlan.pages.length")
     assert f"第 {number} 页图片无法读取" in error
     assert error in page.locator("#reportNotice").inner_text()
+    assert "重新打开报告" in error
+    page.evaluate("reportRuntime.editor.refresh()")
+    assert page.locator("#print").inner_text() == "无法导出 PDF"
     assert page.locator("#print").is_disabled()
     assert page.locator("#saveHtml").is_disabled()
     assert not page.evaluate("reportRuntime.ready || reportRuntime.interactiveReady")

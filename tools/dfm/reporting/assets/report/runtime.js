@@ -38,8 +38,7 @@
       for (const match of value.matchAll(pattern)) {
         x.append(document.createTextNode(value.slice(offset, match.index)));
         const token = document.createElement("span");
-        // No font override here: prose keeps its prescribed text face. Numeric
-        // components explicitly opt into .num/ .vv in their own constructors.
+        // Only .num and .vv override the default prose font style.
         token.className = "number-unit";
         token.textContent = match[0];
         x.append(token);
@@ -175,11 +174,10 @@
       const name=head.querySelector('.card-check-name');if(!name)continue;
       const style=getComputedStyle(name),line=parseFloat(style.lineHeight)||parseFloat(style.fontSize)*1.55,
         unit=(head.closest('.rp')?.getBoundingClientRect().width||1280)/1280;
-      // Short headers keep the prescribed centred alignment. A wrapped check
-      // name pins the position tag to the top, independent of the added lines.
+      // Top-align the position tag only for wrapped headings.
       head.classList.toggle('wrapped',name.getBoundingClientRect().height>line+.5*unit);
     }
-    // Keep short headings inline. Move long requirements to a sibling .rt row using actual font metrics.
+    // Use font metrics to move long requirements to a separate .rt row.
     for(const head of root.querySelectorAll('.ckh')){
       const pill=head.querySelector('.pill'),name=head.querySelector('.ckn'),count=head.querySelector('.cnt');
       if(!pill||!name||!count)continue;
@@ -263,8 +261,7 @@
         }
       });
     }
-    // Spec Rev-7 §3.3: issue chips in a check block cap at 2 rows; overflow
-    // collapses into "另 N 个，问题卡第 X–Y 页" so tall chip lists never starve columns.
+    // Rev-7 §3.3: cap chips at two rows and link overflow to the issue cards.
     for(const refsBox of root.querySelectorAll('.ckb > .cps[data-total-issues]')){
       const total=Number(refsBox.dataset.totalIssues)||0;
       const chips=[...refsBox.querySelectorAll('a.cp')];
@@ -309,8 +306,7 @@
       )
         cell.classList.add("full-fact");
     }
-    // SVG coordinates follow the actual column width, while text remains 11px
-    // on the 1280px design grid. A fixed 504px viewBox would shrink card labels.
+    // Size the SVG to its column to preserve 11px labels at 1280px.
     for (const svg of root.querySelectorAll("svg.chart")) {
       const rp = svg.closest(".rp"),
         scale = rp ? rp.getBoundingClientRect().width / 1280 : 1,
@@ -339,8 +335,7 @@
         lo = mid + 1;
       } else hi = mid - 1;
     }
-    // Retain a paragraph boundary whenever it fits; a single over-page paragraph
-    // is allowed to continue at a measured text boundary instead of being lost.
+    // Split within a paragraph only if it cannot fit on a page.
     if (best < total && best > 1) {
       const prefix = chars.slice(0, best).join(""),
         nl = prefix.lastIndexOf("\n");
@@ -398,7 +393,7 @@
       }
       return svg;
     }
-    // Use the original full-view slot even when dense charts zoom. Interaction must not repaginate.
+    // Keep the full-view slot during zoom to avoid repagination.
     const failPoints=points.filter(p=>p.state==='fail'), passPoints=points.filter(p=>p.state!=='fail');
     const failures=failPoints.length;
     const highDensity=failures>12, densePasses=highDensity||points.length>20;
@@ -431,7 +426,7 @@
     const thresholdVals=thresholds.map(t=>t.value).sort((u,v)=>u-v);
     const zoneOf=v=>{let z=0;for(const tv of thresholdVals)if(v>tv)z++;return z;};
 
-    // Merge exact failures or bin within one zone so counts never cross boundaries.
+    // Merge failures only within the same zone.
     if(highDensity){
       const sortedFails=failPoints.map(p=>({p,x:at(p.value),zone:zoneOf(p.value)})).sort((u,v)=>u.zone-v.zone||u.x-v.x);
       const bins=[];
@@ -482,8 +477,7 @@
       }
     }
 
-    // 3) Interval-packed non-overlapping vertical row assignment (never wrap onto an occupied pill!).
-    // Place fail pills/dots first on the central axis row, then place pass dots on non-colliding rows.
+    // Pack failures on the central row first. Keep pass dots clear of labels.
     const packOrder=[...plotted].sort((u,v)=>{
       const pu=u.kind==='pass'?1:0, pv=v.kind==='pass'?1:0;
       if(pu!==pv)return pu-pv;
@@ -552,7 +546,7 @@
       if(a.unit&&!String(label).includes(a.unit))label+='\u00a0'+a.unit;
       shape('text',{x:at(t.value),y:tickY,'font-size':11,fill:'#55606c','text-anchor':'middle','font-family':'Barlow'},label);
     });
-    // Draw pass dots underneath and fail pills/dots cleanly on top.
+    // Draw failures above pass dots.
     const drawOrder=[...plotted].sort((u,v)=>(u.kind==='pass'?0:1)-(v.kind==='pass'?0:1));
     for(const item of drawOrder){
       const y=rowY[item.row??0]??axisY;
@@ -573,8 +567,7 @@
         if(item.numbered)shape('text',{x:item.x,y:y+4,'font-size':11,'font-weight':600,fill:'#fff','text-anchor':'middle','font-family':'Barlow'},num(item.p.issue_number),group);
       }
     }
-    // Reuse the fixed problem-card value text. This presentation-only copy is
-    // never written into reportDocument or used to change a numeric judgment.
+    // Reuse display text only. Leave report data and numeric judgments intact.
     const displayedModel={...model,points:arr(model.points).map(p=>{
       const texts=arr(issueByNumber(p.issue_number)?.measured).filter(m=>m.value===p.value&&m.unit===(a.unit||'')).map(m=>m.text);
       return texts.length&&texts.every(text=>text===texts[0])?{...p,_displayText:texts[0]}:p;
@@ -625,8 +618,7 @@
   function otherChecks(items,compact=false){
     if(compact){
       const x=E('div','other-checks-compact f11 i2');x.dataset.compactOther='true';
-      // Keep the model and judgment column at their original width when
-      // splitting one absence count into two distinct coverage states.
+      // Keep model and judgment columns at the original width when showing separate coverage states.
       const split=items.length>=4 && items.some(i=>i.state==='unsupported') && items.some(i=>i.state==='absent');
       if(!split)x.append(E('b','','本类其他检查：'));
       const names={incomplete:'有未完成',indeterminate:'无法判定',pass:'已通过',unsupported:'平台暂不支持',not_applicable:'本次不适用',absent:'无对应结构'};
@@ -753,8 +745,7 @@
       const ok=r.state==='pass'?' ok':'',label=E('span','cn'+ok,r.label+(r.fragment?'（续）':''));if(r.requirement_text)label.append(E('span','num',' '+r.requirement_text));
       const value=E('span','cv'+ok,r.measured_text),state=E('span','cs'+ok,r.state==='fail'?'未满足':r.state==='pass'?'满足':labelState(r.state));
       const families=['"Barlow","Noto Sans SC",sans-serif','"Outfit","Noto Sans SC",sans-serif'],weight=r.state==='pass'?400:600;
-      // Measure the loaded static face with the same tabular-number shaping as
-      // the component. Canvas defaults to proportional digits and differs here.
+      // Measure with the loaded face and tabular digits, unlike canvas defaults.
       const key=JSON.stringify([weight,r.measured_text||'']);panels.valueWidths||=new Map();
       if(!panels.valueWidths.has(key)){
         const widths=families.map(family=>{const probe=value.cloneNode(true);probe.style.cssText=`position:absolute;width:max-content;white-space:nowrap;font-family:${family};font-weight:${weight};font-size:14px;font-variant-numeric:tabular-nums;`;
@@ -762,8 +753,7 @@
         panels.valueWidths.set(key,Math.max(...widths));
       }
       const valueWidth=panels.valueWidths.get(key),columnWidth=options.dense?50:46;
-      // Preserve the complete value/unit token. A long value uses its own row,
-      // so actual measured card height, rather than clipping, selects capacity.
+      // Keep all the units intact. Measure long values on their own row.
       if(valueWidth>columnWidth+6){
         label.style.gridColumn='1';const plot=miniChart(r,options.dense?84:96);plot.style.gridColumn='2';state.style.gridColumn='3 / 5';
         value.style.gridColumn='1 / -1';value.style.textAlign='left';value.style.whiteSpace='normal';
@@ -2245,33 +2235,53 @@
     );
     plan.gap_group_pages=Object.fromEntries([...byGap].map(([n,p])=>[n,p+1]));
   }
-  // An edit or theme change can invalidate pending decodes.
   let imageTask, generation=0;
-  // Give Chromium two frames to reclaim decoded bitmaps between batches.
-  // First paint defers offscreen decodes.
-  const painted=()=>new Promise(done=>requestAnimationFrame(()=>requestAnimationFrame(done)));
+  // Hidden tabs may suspend frames. Bound each yield, not the decode itself.
+  const painted=()=>new Promise(done=>{
+    const timer=setTimeout(done,250);
+    requestAnimationFrame(()=>requestAnimationFrame(()=>{clearTimeout(timer);done();}));
+  });
+  const printing=window.__DFM_HEADLESS_RENDER__;
   async function decodePages(images, owner) {
-    for (let i=0; i<images.length && owner===generation; i+=8) {
-      await Promise.all(images.slice(i,i+8).map(async img=>{
-        try { await img.decode(); }
-        catch {
-          if (owner!==generation) return;
-          const page=pages.indexOf(img.closest('.stage'))+1;
-          throw Error('第 '+page+' 页图片无法读取，请重新生成报告');
+    const size=printing?32:8;
+    for(let i=0;i<images.length && owner===generation;i+=size){
+      // Let the desktop reclaim decoded bitmaps between batches.
+      if(i && !printing && images.length>40)await painted();
+      if(owner!==generation)return;
+      const batch=images.slice(i,i+size);
+      const results=await Promise.allSettled(batch.map(async img=>img.decode()));
+      for(const [j,result] of results.entries()){
+        if(result.status==='fulfilled')continue;
+        if(owner!==generation)return;
+        await painted();
+        if(owner!==generation)return;
+        const img=batch[j];
+        try{await img.decode();}
+        catch{
+          if(owner!==generation)return;
+          // A hidden tab may not release compositor bitmaps. Decode the same
+          // image independently and immediately release the temporary bitmap.
+          try{(await createImageBitmap(img)).close();}
+          catch{
+            if(owner!==generation)return;
+            const page=pages.indexOf(img.closest('.stage'))+1;
+            throw Error('第 '+page+' 页图片无法读取。请重新打开报告，仍有问题请联系报告提供者。');
+          }
         }
-      }));
-      if (i+8<images.length) await painted();
+      }
     }
   }
   function loadImages() {
     const visible=[], rest=[], owner=++generation;
+    // Full-document audits do not need a viewport or a paint.
+    if(printing)return imageTask=decodePages([...host.querySelectorAll('img')],owner);
     for (const stage of pages) {
       const rect=stage.getBoundingClientRect();
       const target=rect.bottom>0 && rect.top<innerHeight ? visible : rest;
       target.push(...stage.querySelectorAll('img'));
     }
     const first=decodePages(visible,owner);
-    imageTask=first.then(async()=>{if(rest.length){await painted();await decodePages(rest,owner);}});
+    imageTask=first.then(async()=>{if(rest.length>40)await painted();await decodePages(rest,owner);});
     imageTask.catch(error=>{if (owner===generation) failed(error);});
     return first;
   }
@@ -2298,6 +2308,7 @@
     for (const id of ['print','saveHtml']) {
       const button=document.getElementById(id);
       if (button) button.disabled=true;
+      if (button && id==='print') button.textContent='无法导出 PDF';
     }
   }
   async function ready(reflow=false,onMounted=null) {
@@ -2309,7 +2320,7 @@
     plan = (!reflow && supplied) || buildPlan();
     pages = plan.pages.map(renderPage);
     host.replaceChildren(...pages);
-    // Match literal white after CSSOM normalizes #fff to rgb().
+    // Match white after CSSOM normalizes #fff.
     host.querySelectorAll('[style]').forEach(n=>{if(n.style.backgroundColor==='rgb(255, 255, 255)')n.classList.add('white-inline-surface');});
     layoutDecks();
     pages.forEach((p, i) => {

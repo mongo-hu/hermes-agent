@@ -40,7 +40,7 @@
       const btn=document.getElementById('print');
       if(!btn)return;
       if(locked){btn.disabled=true;btn.textContent='导出 PDF';return;}
-      if(!runtime.ready){btn.disabled=true;btn.textContent='正在排版';return;}
+      if(!runtime.ready){btn.disabled=true;btn.textContent=runtime.error?'无法导出 PDF':'正在排版';return;}
       btn.disabled=false;btn.textContent='导出 PDF';
     }
     function renderBanner(){

@@ -80,7 +80,7 @@ def test_large_report_decodes_every_evidence_image_in_desktop(tmp_path, monkeypa
                     }
                     const rt = window.reportRuntime;
                     if (rt.error) throw Error(rt.error);
-                    await rt.waitForImages();
+                    await rt.waitForImages?.();
                     const images = [...document.querySelectorAll('#reportPages img[data-evidence]')];
                     return {
                         ready: rt.ready && rt.interactiveReady && !rt.error,
