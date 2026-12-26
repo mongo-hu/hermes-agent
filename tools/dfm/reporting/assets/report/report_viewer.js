@@ -680,6 +680,7 @@
     let tipCard = null, ovViewSeg = null, overviewModel = null, overviewWrap = null, overviewStage = null;
     let ovCapEl = null, ovCapDefaultHtml = "", groupMode = false;
     const originalTransforms = new WeakMap(), originalKpis = new WeakMap();
+    let groupAnimations = [];
 
     const activeSelection = () => modal ? modalSelected : (ovHover || ovPin || catHover || null);
     const makeBtn = (text, action, cls = "", signal = abort.signal) => {
@@ -2499,25 +2500,26 @@
     const sumCounts = rows => Object.fromEntries([...stateKeys, "total"].map(k => [k, rows.reduce((s, r) => s + (r.counts?.[k] || 0), 0)]));
     const normGroupState = st => st === "indeterminate" ? "incomplete" : st;
 
-    function switchGrouping(on) {
-      groupMode = Boolean(on);
-      if (!overviewWrap) return;
-      overviewWrap.classList.toggle("rv-by-status", groupMode);
-      overviewWrap.dataset.view = groupMode ? "st" : "cat";
-      if (ovViewSeg) {
-        ovViewSeg.querySelectorAll("[data-v]").forEach(s => {
-          const active = (s.dataset.v === "st") === groupMode;
-          s.classList.toggle("on", active); s.setAttribute("aria-pressed", String(active));
-        });
-      }
-      overviewWrap.querySelectorAll(".rv-status-heading").forEach(n => n.remove());
-      statusHeadings = [];
-      if (!groupMode) {
-        cells.forEach(({ node: n }) => { n.style.transform = originalTransforms.get(n); n.hidden = false; });
-        ovHover = null; ovPin = null; lastOverviewKey = "";
-        renderOverview(true);
-        return;
-      }
+    function stopGroupingMotion() {
+      groupAnimations.forEach(a => a.cancel());
+      groupAnimations = [];
+      overviewWrap?.classList.remove("switching");
+    }
+
+    reduced.addEventListener("change", () => {
+      if (reduced.matches) stopGroupingMotion();
+    }, events);
+
+    function placeStatusGroups() {
+      // Measure in the unchanged category grid, before writing any transforms.
+      // Large counts, long category names and the page links can change its width.
+      const rect = overviewWrap.getBoundingClientRect(), unit = rect.width / 700 || 1;
+      const grid = overviewWrap.querySelector(".ovchecks")?.getBoundingClientRect();
+      const start = grid ? (grid.left - rect.left) / unit : 196;
+      const gap = Number(overviewWrap.style.getPropertyValue("--ov-gap")) || 8;
+      const step = (Number(overviewWrap.style.getPropertyValue("--ov-width")) || 28) + gap;
+      const columns = grid ? Math.max(1, Math.floor((grid.width / unit + gap) / step)) : 13;
+      const positions = new Map(cells.map(entry => [entry, entry.node.getBoundingClientRect()]));
       const groups = [["fail", "有未通过"], ["incomplete", "有未完成"], ["pass", "已通过"], ["not_applicable", "本次不适用"], ["unsupported", "平台暂不支持"]];
       const seen = new Set(); let row = 0;
       const layer = overviewWrap.querySelector(".ovl");
@@ -2526,29 +2528,98 @@
         if (!matches.length) continue;
         const uniqueMatches = [];
         matches.forEach(entry => {
-          if (entry.scope.selectionKey !== undefined && seen.has(entry.scope.selectionKey)) { entry.node.hidden = true; return; }
+          if (entry.scope.selectionKey !== undefined && seen.has(entry.scope.selectionKey)) { entry.node.classList.add("rv-duplicate"); return; }
           if (entry.scope.selectionKey !== undefined) seen.add(entry.scope.selectionKey);
-          entry.node.hidden = false;
           uniqueMatches.push(entry);
         });
         if (!uniqueMatches.length) continue;
         const heading = node("div", "rv-status-heading");
         heading.dataset.statusKey = state; heading.tabIndex = 0; heading.setAttribute("role", "button");
-        heading.style.top = `calc(${24 + row * 52}*var(--u))`;
+        heading.style.top = `calc(${24 + row * 40}*var(--u))`;
         heading.append(node("span", "nm", label), document.createTextNode(" "), node("span", "num f11 i3", `${uniqueMatches.length}\u00a0项`));
         const groupChecks = uniqueMatches.map(e => e.scope);
         const allNums = [...new Set(groupChecks.flatMap(s => s.numbers))].sort((a, b) => a - b);
         heading._reportScope = { source: "overview", kind: "status", key: "status:" + state, statusKey: state, title: label, numbers: allNums, counts: sumCounts(groupChecks) };
         layer.append(heading); statusHeadings.push(heading);
-        let col = 0;
-        uniqueMatches.forEach(({ node: n }) => {
-          n.style.transform = `translate(calc(${196 + (col % 13) * 36}*var(--u)),calc(${24 + (row + Math.floor(col / 13)) * 52}*var(--u)))`;
-          col++;
+        uniqueMatches.forEach((entry, col) => {
+          const box = positions.get(entry);
+          const x = start + (col % columns) * step;
+          const y = 24 + (row + Math.floor(col / columns)) * 40;
+          const dx = grid ? x - (box.left - rect.left) / unit : x;
+          const dy = grid ? y - (box.top - rect.top) / unit : y;
+          entry.node.style.transform = `translate(calc(${dx}*var(--u)),calc(${dy}*var(--u)))`;
         });
-        row += Math.max(1, Math.ceil(col / 13));
+        row += Math.ceil(uniqueMatches.length / columns);
+      }
+    }
+
+    function switchGrouping(on, animate = true) {
+      if (!overviewWrap) return;
+      const motion = animate && !reduced.matches && !printing && overviewWrap.offsetWidth > 0;
+      const labels = () => [...overviewWrap.querySelectorAll(".ovd,.rv-status-heading")];
+      // Status headings are rebuilt from the selected checks; key their opacity by state.
+      const key = el => el.dataset.statusKey || el;
+      // Sample before cancelling so reversing at any point starts at the painted position.
+      const from = motion && cells.map(({node}) => getComputedStyle(node).transform);
+      const opacity = motion && new Map(labels().map(el => {
+        const style = getComputedStyle(el);
+        return [key(el), style.visibility === "hidden" ? 0 : Number(style.opacity)];
+      }));
+      stopGroupingMotion();
+      cancelAnimationFrame(hoverFrame); hoverFrame = 0;
+      clearTimeout(leaveTimer);
+      // A detached 3D frame may still show the previous group's highlights.
+      // Restore the live static overlays without losing the user's saved camera.
+      if (snapshots.delete(overviewModel)) {
+        overviewModel.querySelector(".rv-snapshot")?.remove();
+        overviewModel.classList.remove("rv-cached");
+      }
+      groupMode = on;
+      overviewWrap.classList.toggle("rv-by-status", on);
+      overviewWrap.dataset.view = on ? "st" : "cat";
+      ovViewSeg?.querySelectorAll("[data-v]").forEach(s => {
+        const active = (s.dataset.v === "st") === on;
+        s.classList.toggle("on", active); s.setAttribute("aria-pressed", String(active));
+      });
+      if (on) {
+        statusHeadings.forEach(h => h.remove());
+        statusHeadings = [];
+        placeStatusGroups();
+      } else {
+        cells.forEach(({node}) => {
+          node.style.transform = originalTransforms.get(node);
+          node.classList.remove("rv-duplicate");
+        });
       }
       ovHover = null; ovPin = null; lastOverviewKey = "";
-      renderOverview(true);
+      renderOverview(animate);
+      if (!motion) return;
+
+      const fadeOut = 80, move = 280, duration = fadeOut + move + 100;
+      overviewWrap.classList.add("switching");
+      const to = cells.map(({node}) => getComputedStyle(node).transform);
+      cells.forEach(({node}, i) => {
+        if (from[i] === to[i]) return;
+        groupAnimations.push(node.animate([{transform: from[i]}, {transform: to[i]}],
+          {delay: fadeOut, duration: move, fill: "backwards", easing: "ease-in-out"}));
+      });
+      for (const el of labels()) {
+        const show = el.classList.contains("rv-status-heading") === on;
+        groupAnimations.push(el.animate([
+          {opacity: opacity.get(key(el)) || 0}, {opacity: 0, offset: fadeOut / duration},
+          {opacity: 0, offset: (fadeOut + move) / duration}, {opacity: show ? 1 : 0}
+        ], {duration, fill: "both"}));
+      }
+      const last = groupAnimations.at(-1);
+      if (last) last.onfinish = () => { if (groupAnimations.at(-1) === last) stopGroupingMotion(); };
+      else stopGroupingMotion();
+    }
+
+    function resetGrouping() {
+      if (groupMode) switchGrouping(false, false);
+      stopGroupingMotion();
+      statusHeadings.forEach(n => n.remove());
+      statusHeadings = [];
     }
 
     function bindOverview() {
@@ -2565,17 +2636,13 @@
       kpis = [...host.querySelectorAll("#ovKpi .kp")];
       const layer = overviewWrap.querySelector(".ovl");
       let currentCategory, ordinal = 0, labelIndex = 0;
-      for (const element of [...layer.children]) {
+      for (const element of layer.querySelectorAll(".ovlab,.ovc")) {
         if (element.classList.contains("ovlab")) {
           currentCategory = cats.get(Number(element.dataset.categoryNumber)) || list(D.categories)[labelIndex++];
           element.dataset.categoryNumber = String(currentCategory.number);
           ordinal = 0;
           const strip = node("div", "ovstrip vc");
-          strip.style.left = "calc(-8*var(--u))";
-          strip.style.top = `calc(${parseFloat(element.style.top) - 7 || 24}*var(--u))`;
-          strip.style.width = "calc(716*var(--u))"; strip.style.height = "calc(44*var(--u))";
-          strip.style.pointerEvents = "none";
-          layer.insertBefore(strip, layer.firstChild);
+          element.closest(".ovrow")?.prepend(strip);
           catStrips.set(currentCategory.number, strip);
         }
         if (element.classList.contains("ovc") && currentCategory) {
@@ -2588,7 +2655,7 @@
           const isRef = Boolean(c.reference_category_number);
           const scope = {
             source: "overview", kind: "check",
-            key: `check:${currentCategory.number}:${ordinal}:${c.selection_key ?? c.display_name}`,
+            key: `check:${currentCategory.number}:${element.dataset.checkIndex ?? ordinal}:${c.selection_key ?? c.display_name}`,
             selectionKey: c.selection_key, categoryNumber: currentCategory.number,
             categoryNumbers: list(c.category_numbers).length ? c.category_numbers : [currentCategory.number],
             refCategoryNumber: c.reference_category_number || null,
@@ -2639,13 +2706,13 @@
         leaveTimer = setTimeout(() => { if (ovHover) { ovHover = null; renderOverview(false); } }, 90);
       };
       const handleHover = e => {
-        if (modal) return;
+        if (modal || overviewWrap.classList.contains("switching")) return;
         let n = scopeNode(e.target);
         if (!n && e.type === "pointermove") {
           const unit = overviewWrap.getBoundingClientRect().width / 700;
           let bestDist = Infinity;
           for (const row of cells) {
-            if (row.node.hidden) continue;
+            if (row.node.classList.contains("rv-duplicate")) continue;
             const r = row.node.getBoundingClientRect();
             const dx = Math.max(r.left - e.clientX, 0, e.clientX - r.right);
             const dy = Math.max(r.top - e.clientY, 0, e.clientY - r.bottom);
@@ -2800,6 +2867,7 @@
     }
 
     function refresh() {
+      resetGrouping();
       // A refresh may reuse the same DOM; do not capture a hover caption as default.
       if (ovCapEl && host.contains(ovCapEl)) ovCapEl.innerHTML = ovCapDefaultHtml;
       host.querySelectorAll(".rv-group-unlabeled").forEach(n => n.classList.remove("rv-group-unlabeled"));
@@ -2826,8 +2894,8 @@
       close();
       ovHover = null; ovPin = null; catHover = null; occludedSelection = false;
       if (dtip) dtip.classList.remove("on");
-      if (groupMode) switchGrouping(false);
-      else renderOverview(false);
+      resetGrouping();
+      renderOverview(false);
       for (const n of snapshots) { n.querySelector(".rv-snapshot")?.remove(); n.classList.remove("rv-cached"); savedCameras.delete(n); }
       snapshots.clear();
       if (canvasHost) standard("iso", false);
@@ -2848,6 +2916,7 @@
       updateStatic();
     }
     function destroy() {
+      resetGrouping();
       destroyed = true; close(); detach(false);
       cancelAnimationFrame(renderFrame); cancelAnimationFrame(hoverFrame); cancelAnimationFrame(staticFrame);
       clearTimeout(leaveTimer); clearTimeout(idleTimer);
