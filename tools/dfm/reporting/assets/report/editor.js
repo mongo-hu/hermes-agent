@@ -176,8 +176,7 @@
       const anchor=point(saved.anchor),focus=point(saved.focus);if(!anchor||!focus)return;
       focus.node.focus({preventScroll:true});window.getSelection().setBaseAndExtent(anchor.text,anchor.offset,focus.text,focus.offset);window.scrollTo(saved.x,saved.y);
     }
-    async function flush(){
-      if(composing){document.activeElement?.blur();await new Promise(r=>setTimeout(r,0));if(composing)throw Error('请先完成当前中文输入');}
+    function queueEdits(){
       clearTimeout(timer);timer=null;
       host.querySelectorAll('[contenteditable]').forEach(capture);
       // Drop empty trailing action lines created by deleting all text in an item.
@@ -186,8 +185,18 @@
         if(cleaned.length!==D.summary.actions.length){D.summary.actions=cleaned;changed=true;}
       }
       if(changed){changed=false;working=working.then(async()=>{const selection=rememberSelection();await runtime.repaginate(()=>{refresh();restoreSelection(selection);});refresh();});}
-      await working;
-      await runtime.waitForImages();
+    }
+    async function flush(){
+      // A freshly mounted page accepts edits before its images finish decoding.
+      // Include edits already consumed by a newer debounced layout, too.
+      let pending;
+      do{
+        if(composing){document.activeElement?.blur();await new Promise(r=>setTimeout(r,0));if(composing)throw Error('请先完成当前中文输入');}
+        queueEdits();
+        pending=working;
+        await pending;
+        await runtime.waitForImages();
+      }while(changed||composing||pending!==working);
       syncDirtyIndicator();syncPrintButton();renderBanner();
       if(!runtime.ready||runtime.error)throw Error('排版尚未完成，请稍后再试');
     }
@@ -283,9 +292,18 @@
       await runtime.waitForImages();
       window.DFMReportDistribution?.resetAll();
       const planText=safeJSON(runtime.pagePlan),planDigest=await digest(planText);
-      const clone=document.documentElement.cloneNode(true);
+      // The on-screen pages and measurement probes are discarded on save.
+      // Copy the shell directly instead of cloning every rendered image and SVG.
+      const measure=document.getElementById('measure');
+      const shell=node=>{
+        if(node===host||node===measure)return node.cloneNode(false);
+        if(!node.contains(host)&&!node.contains(measure))return node.cloneNode(true);
+        const copy=node.cloneNode(false);
+        for(const child of node.childNodes)copy.append(shell(child));
+        return copy;
+      };
+      const clone=shell(document.documentElement);
       clone.dataset.theme='light';clone.classList.remove('distribution-has-zoomed');clone.removeAttribute('style');clone.querySelector('body')?.removeAttribute('style');
-      clone.querySelector('#reportPages')?.replaceChildren();clone.querySelector('#measure')?.replaceChildren();
       clone.querySelectorAll('[data-report-transient]').forEach(n=>n.remove());
       const notice=clone.querySelector('#reportNotice');if(notice){notice.hidden=true;const nt=notice.querySelector('#reportNoticeText'),na=notice.querySelector('#reportNoticeActions');if(nt)nt.textContent='';if(na)na.replaceChildren();}
       const toc=clone.querySelector('#tocMenu');if(toc){toc.hidden=true;toc.replaceChildren();}
@@ -310,6 +328,18 @@
       }
       throw Error('文件大小记录未能稳定，请重试另存');
     }
+    async function applyRevision(){
+      if(!runtime.refreshRevision())await runtime.repaginate();
+    }
+    async function restoreRevision(){
+      const {old,grade}=saving;
+      saving=null;
+      for(const [key,value] of Object.entries(old)){
+        if(value===undefined)delete D.report[key];else D.report[key]=value;
+      }
+      if(grade)D.report.resource_grade=grade;
+      try{await applyRevision();}finally{refresh();}
+    }
     async function prepareSave(){
       if(locked)throw Error('当前文件只能阅读');if(saving||preparing)throw Error('另存正在进行');
       preparing=true;syncSaveButton();
@@ -318,15 +348,15 @@
       await new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve)));
       await flush();runtime.clearTransient();
       const old={local_revision:D.report.local_revision,saved_date:D.report.saved_date},content=savedText();
-      saving={token:String(++sequence),old,content};
+      const grade=D.report.resource_grade;
+      saving={token:String(++sequence),old,content,grade:grade&&{...grade}};
       try{
-      if(content!==committed){D.report.local_revision=(D.report.local_revision||0)+1;D.report.saved_date=new Date().toISOString().slice(0,10);await runtime.repaginate();}
+      if(content!==committed){D.report.local_revision=(D.report.local_revision||0)+1;D.report.saved_date=new Date().toISOString().slice(0,10);await applyRevision();}
       host.querySelectorAll('[contenteditable]').forEach(n=>n.contentEditable='false');
       const html=await serialize(),filename=`${D.report.display_name}_DFM报告_${D.report.public_id}_修订${D.report.local_revision||0}.html`.replace(/[<>:"/\\|?*\u0000-\u001f]/g,'_');
       return {html,filename,token:saving.token,bytes:new TextEncoder().encode(html).byteLength};
       }catch(error){
-        for(const[key,value]of Object.entries(old)){if(value===undefined)delete D.report[key];else D.report[key]=value;}
-        saving=null;refresh();throw error;
+        await restoreRevision();throw error;
       }
       }finally{preparing=false;syncSaveButton();}
     }
@@ -334,8 +364,7 @@
       if(!saving||saving.token!==token)return false;
       // Commit the prepared revision without paginating again.
       if(success){committed=saving.content;saving=null;refresh();return true;}
-      for(const[key,value]of Object.entries(saving.old)){if(value===undefined)delete D.report[key];else D.report[key]=value;}
-      saving=null;await runtime.repaginate();refresh();return true;
+      await restoreRevision();return true;
     }
     async function save(){
       let prepared;
