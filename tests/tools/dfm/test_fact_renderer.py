@@ -755,6 +755,48 @@ def test_script_like_public_text_stays_text_after_reopen(tmp_path: Path) -> None
             browser.close()
 
 
+def test_category_check_reflows_after_the_wide_first_column(tmp_path: Path) -> None:
+    """Long first checks move from 64% width into narrower two-column pages."""
+    from playwright.sync_api import sync_playwright
+
+    doc = public_document()
+    category = doc["categories"][0]
+    category["other_checks"] = []
+    check = category["checks"][0]
+    check["rule_explanation"] = "孔壁过薄会影响充填和强度，请结合局部壁厚及开孔方向调整结构。" * 96
+    check["rule_advice"] = "建议加厚开孔周边，保持壁厚平缓过渡。" * 32
+    result = render_fact_document(doc, tmp_path / "column-flow")
+    layout = json.loads((result["html"].parent / "render-verification.json").read_bytes())["layout_audit"]
+    plan = json.loads(result["page_plan"].read_bytes())
+    pages = [(i, p) for i, p in enumerate(plan["pages"], 1) if p["kind"] == "category" and p["category"] == 0]
+    assert len(pages) >= 2 and not pages[0][1]["continued"]
+    assert all(p["continued"] for _, p in pages[1:])
+    assert any(b["col"] == 1 for _, p in pages[1:] for b in p["blocks"])
+    fragments = [row for _, p in pages for b in p["blocks"] for row in b["texts"]]
+    for label, field in [("规则说明", "rule_explanation"), ("规则建议", "rule_advice")]:
+        assert "".join(row["text"] for row in fragments if row["label"] == label) == check[field]
+    for n, _ in pages:
+        audits = [row for row in layout if row["page"] == n]
+        assert {row["theme"] for row in audits} == {"light", "dark"}
+        assert all(not row["overflow"] and not row["small"] for row in audits)
+    with sync_playwright() as pw:
+        browser = pw.chromium.launch(headless=True)
+        try:
+            page = browser.new_page(viewport={"width": 1280, "height": 900})
+            page.goto(result["html"].as_uri())
+            page.wait_for_function("window.reportRuntime?.ready")
+            for i, (n, _) in enumerate(pages):
+                links = page.locator(f"#report-page-{n} .check-continuation")
+                if i + 1 == len(pages):
+                    assert links.count() == 0
+                else:
+                    assert links.count() == 1
+                    assert links.get_attribute("href") == f"#report-page-{pages[i+1][0]}"
+                    assert links.evaluate("a => a.closest('.ck') === [...a.closest('.stage').querySelectorAll('.ck')].at(-1)")
+        finally:
+            browser.close()
+
+
 def test_long_check_graph_gap_and_note_flow_preserves_all_text(tmp_path: Path) -> None:
     from playwright.sync_api import sync_playwright
     doc = public_document()
