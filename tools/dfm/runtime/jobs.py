@@ -2311,6 +2311,12 @@ class JobManager:
             except DFMError as exc:
                 raise DFMError("artifact_invalid", "A shared geometry artifact cannot be validated.", {"path": artifact.relative_path}) from exc
             size_bytes, sha256 = info.size_bytes, info.sha256
+        elif artifact.kind == "scalar_field" and hasattr(hashlib, "file_digest"):
+            # Always reopen the evidence. file_digest streams into a reusable
+            # buffer instead of requesting a new 1 MiB bytes object per read.
+            size_bytes = resolved.stat().st_size
+            with resolved.open("rb") as handle:
+                sha256 = hashlib.file_digest(handle, "sha256").hexdigest()
         else:
             size_bytes = resolved.stat().st_size
             digest = hashlib.sha256()
