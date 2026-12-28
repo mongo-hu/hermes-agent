@@ -69,6 +69,9 @@ logger = logging.getLogger(__name__)
 
 
 _REPORT_JOB_SUFFIX = ":report"
+# Only reap a cancelled preparation after closing the AI window. A stuck
+# optional thread must not keep the held report slot or reopen that window.
+_PREPARE_REAP_SECONDS = 0.5
 
 
 def _utc_now() -> str:
@@ -301,6 +304,12 @@ class JobManager:
                 return
             self._futures.pop(run_id, None)
             self._owners.pop(run_id, None)
+            # A deferred preparation is reconsidered on completion, never on
+            # every timeout tick. The waiter rechecks under the same lock, so a
+            # resumed or newly queued measurement still takes precedence.
+            for window in self._report_ai_windows.values():
+                if window.pop("wait_for_measurement", False):
+                    window["wake"].set()
             run = self.status(project_id, run_id)
             if token.is_cancelled and run.status is RunStatus.RUNNING and (
                 token.measurement_cancelled or not (self._closed and self._is_fact_report(run))
@@ -1047,14 +1056,21 @@ class JobManager:
                 self._listeners.setdefault(key, on_update)
             return True
 
+    def _accepts_interpretation(self, key, window) -> bool:
+        """Check the same live window under the scheduler lock, including after I/O."""
+        return (
+            not self._closed and window is not None and self._report_ai_windows.get(key) is window
+            and not window["closed"] and not window["token"].is_cancelled
+            and not window["failed"] and window.get("fatal") is None
+            and window["submission"] is None and time.monotonic() < window["deadline"]
+        )
+
     def report_interpretation_context(self, project_id, run_id) -> dict | None:
         """Read a live bounded window, using only its already sealed document."""
         key = (project_id, run_id)
         with self._lock:
             window = self._report_ai_windows.get(key)
-            if window is None or window["closed"] or time.monotonic() >= window["deadline"]:
-                return None
-            if window.get("submission") is not None:
+            if not self._accepts_interpretation(key, window):
                 return None
             source = window["document"]
             cached = window.get("context")
@@ -1064,14 +1080,14 @@ class JobManager:
             # Keep checking the sealed source, but decode the embedded images only once.
             context = cached if cached is not None else interpretation_context(
                 json.loads((project_dir / source.relative_path).read_bytes()))
-        except (DFMError, ValueError, KeyError) as exc:
+        except (DFMError, OSError, ValueError, KeyError) as exc:
             error = DFMError("report_candidate_invalid", "已登记事实文档损坏，不能按AI失败降级。")
             with self._lock:
                 window["fatal"] = error
                 window["wake"].set()
             raise error from exc
         with self._lock:
-            if window["closed"] or window.get("submission") is not None or time.monotonic() >= window["deadline"]:
+            if not self._accepts_interpretation(key, window):
                 return None
             window["context"] = context
             return {"context": deepcopy(context), "remaining_seconds": max(0, window["deadline"] - time.monotonic())}
@@ -1085,12 +1101,10 @@ class JobManager:
         on_update: Callable[[RunRecord], None] | None = None,
     ) -> bool:
         """Receive the existing Agent's response; never wait on a browser here."""
+        key = (project_id, run_id)
         with self._lock:
-            if on_update is not None:
-                self._listeners.setdefault(self._report_job_key(run_id), on_update)
-            window = self._report_ai_windows.get((project_id, run_id))
-            if (window is None or window["closed"] or time.monotonic() >= window["deadline"]
-                    or window.get("submission") is not None):
+            window = self._report_ai_windows.get(key)
+            if not self._accepts_interpretation(key, window):
                 return False
             if window.get("context") is None:
                 raise DFMError("report_context_required", "请先读取本次固定报告的report_context。")
@@ -1100,6 +1114,12 @@ class JobManager:
                 window["failed"] = True
                 window["wake"].set()
                 raise
+            # Validation can cross the deadline. Do not attach a late listener
+            # after the worker that would have removed it has already exited.
+            if not self._accepts_interpretation(key, window):
+                return False
+            if on_update is not None:
+                self._listeners.setdefault(self._report_job_key(run_id), on_update)
             window["submission"] = validated
             window["failed"] = validated["status"] == "failed"
             window["wake"].set()
@@ -1112,27 +1132,48 @@ class JobManager:
         documents = [row for row in facts if row.kind == "report_fact_document"]
         if len(documents) != 1:
             raise DFMError("report_candidate_invalid", "已登记事实候选缺少唯一事实文档。")
-        window = {"deadline": deadline, "document": documents[0], "wake": Event(),
+        window = {"deadline": deadline, "document": documents[0], "wake": Event(), "token": token,
                   "closed": False, "failed": False, "submission": None, "context": None}
         child_token = CancellationToken()
         key = (project_id, run_id)
         job_key = self._report_job_key(run_id)
-        with self._lock:
-            self._report_ai_windows[key] = window
-        self._advance_stage(project_id, run_id, STAGE_REPORT_EDITING, 98,
-                            listener_key=job_key)
         started = False
+        prepared_once = False
+        preparation: Thread | None = None
 
         def on_ai_preview(row):
             token.raise_if_cancelled()
             return self._show_preview(project_id, original, source, deadline, child_token, row, window=window)
 
-        def render():
+        def pending_ai(ready, commit):
+            nonlocal prepared_once
+            with self._lock:
+                if (window["closed"] or window["failed"] or self._closed or token.is_cancelled
+                        or child_token.is_cancelled or self._report_ai_windows.get(key) is not window
+                        or time.monotonic() >= deadline):
+                    raise DFMError("run_cancelled", "AI 准备已结束。")
+                if self.active_measurement_ids():
+                    # Retry only a preparation yielded to measurement. Other
+                    # failures stay cold. No new attempt while started is true.
+                    prepared_once = False
+                    window["wait_for_measurement"] = True
+                    raise DFMError("run_cancelled", "正在测量，释放报告准备资源。")
+                if ready and window.get("deliver"):
+                    if commit is not None:
+                        commit()
+                        window["delivered"] = True
+                    return window["submission"]
+                return None
+
+        def render(preparing=False):
+            nonlocal started
             try:
+                options = {"pending_ai": pending_ai} if preparing else {"interpretation": window["submission"]}
                 rows = generate_fact_candidate(self.workspace.project_dir(project_id), original, source,
                     deadline=deadline, cancellation=child_token, validated=validated,
-                    interpretation=window["submission"], base_document=window["document"],
-                    on_preview=on_ai_preview)
+                    base_document=window["document"], on_preview=on_ai_preview, **options)
+                if preparing and not window.get("delivered"):
+                    raise RuntimeError("Renderer completed without interpretation")
                 rows = self._validate_fact_candidates(self.workspace.project_dir(project_id), run_id, source, rows)
                 with self._lock:
                     if not window["closed"] and time.monotonic() < deadline:
@@ -1143,6 +1184,10 @@ class JobManager:
                         active = self._report_previews.get(key)
                         if exc.code in SOURCE_FAILURE_CODES:
                             window["fatal"] = exc
+                        elif preparing and not window.get("delivered"):
+                            # A failed or preempted preparation does not spend the
+                            # one actual render. Leave the original deadline alone.
+                            started = False
                         elif (exc.code == "report_export_failed" and active and active[0].kind == "ai"
                               and active[1] == "generating" and vars(active[0]) == exc.details.get("preview")):
                             # Only a PDF failure after a checked AI document can
@@ -1153,11 +1198,18 @@ class JobManager:
             except Exception:
                 logger.exception("Optional report interpretation failed")
                 with self._lock:
-                    window["failed"] = True
+                    if preparing and not window.get("delivered"):
+                        started = False
+                    else:
+                        window["failed"] = True
             finally:
                 window["wake"].set()
         fallback_needed: str | None = None
+        with self._lock:
+            self._report_ai_windows[key] = window
         try:
+            self._advance_stage(project_id, run_id, STAGE_REPORT_EDITING, 98,
+                                listener_key=job_key)
             while True:
                 token.raise_if_cancelled()
                 if self._closed:
@@ -1175,16 +1227,29 @@ class JobManager:
                         return window["result"], deadline
                     if window.pop("retry", False):
                         started = False
-                    if window["submission"] is not None and not started:
-                        started = True
-                        # A private thread only waits on its owned, killable
-                        # subprocess. It cannot commit any Run or hold a lock
-                        # while rendering; the arbiter never joins it on timeout.
+                    if (window["submission"] is None and window["context"] is not None
+                            and not started and not prepared_once and validated is not None
+                            and not window.get("wait_for_measurement")):
+                        if self.active_measurement_ids():
+                            window["wait_for_measurement"] = True
+                        else:
+                            prepared_once = True
+                            try:
+                                started = True
+                                thread = Thread(target=render, args=(True,), daemon=True, name="dfm-report-prepare")
+                                thread.start()
+                                preparation = thread
+                            except RuntimeError:
+                                started = False
+                    if window["submission"] is not None and not window.get("deliver"):
                         try:
                             self._advance_stage(project_id, run_id, "report_finalizing", 99,
                                                 listener_key=job_key)
                         except DFMError:
                             pass
+                        window["deliver"] = True
+                    if window["submission"] is not None and not started:
+                        started = True
                         try:
                             Thread(target=render, daemon=True, name="dfm-report-ai").start()
                         except RuntimeError:
@@ -1197,7 +1262,15 @@ class JobManager:
                 window["closed"] = True
                 self._report_ai_windows.pop(key, None)
             child_token.cancel()
+            # The renderer may still need self._lock to finish the transfer or
+            # report an error. Wait only outside the lock, after the deadline
+            # gate was irrevocably closed. Do not join the cold renderer.
+            if preparation is not None and "result" not in window and preparation.is_alive():
+                preparation.join(timeout=_PREPARE_REAP_SECONDS)
+                if preparation.is_alive():
+                    logger.warning("DFM AI preparation still exiting after bounded cancellation")
         assert fallback_needed is not None
+        token.raise_if_cancelled()
         return self._resolve_fact_fallback(
             project_id, run_id, original, source, facts, fallback_needed, token, validated
         ), float("inf")

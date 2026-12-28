@@ -11,6 +11,34 @@ import pytest
 from tools.dfm.reporting.fact_renderer import _validate_public_document, render_fact_document
 
 
+def test_private_transfer_stays_under_the_run_and_is_unique(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    from tools.dfm.reporting import fact_renderer as renderer
+
+    monkeypatch.setattr(renderer, "os", SimpleNamespace(name="nt"))
+    root = tmp_path / "artifacts" / "report_candidates"
+    output = root / ("a" * 32)
+    output.mkdir(parents=True)
+    with renderer._private_transfer(output) as first, renderer._private_transfer(output) as second:
+        assert Path(first).parent == Path(second).parent == root
+        assert first != second and len(first) < len(str(output))
+        assert not list(output.iterdir())
+    assert not Path(first).exists() and not Path(second).exists()
+    for other in (tmp_path / output.name, root / "standalone"):
+        other.mkdir()
+        with renderer._private_transfer(other) as private:
+            assert Path(private).parent == other
+    original = renderer.TemporaryDirectory
+    def restricted(**kwargs):
+        if kwargs["dir"] == root:
+            raise PermissionError("Private candidate only")
+        return original(**kwargs)
+    monkeypatch.setattr(renderer, "TemporaryDirectory", restricted)
+    with renderer._private_transfer(output) as private:
+        assert Path(private).parent == output
+    assert not Path(private).exists()
+
+
 @pytest.mark.parametrize("changed", [False, True])
 def test_offline_transfer_verifies_the_tail_without_file_digest(tmp_path, monkeypatch, changed):
     from unittest.mock import Mock
@@ -421,7 +449,18 @@ def test_public_document_rejects_private_provenance_and_external_resources() -> 
         _validate_public_document(doc)
 
 
-def test_revision9_keeps_other_checks_with_blocks_and_resource_notice_in_footer(tmp_path: Path) -> None:
+def test_revision9_keeps_other_checks_with_blocks_and_resource_notice_in_footer(tmp_path: Path, monkeypatch) -> None:
+    from tools.dfm.reporting import fact_renderer as renderer
+
+    original = renderer._validate_public_document
+    validated = []
+
+    def observe(value):
+        raw = original(value)
+        validated.append(raw)
+        return raw
+
+    monkeypatch.setattr(renderer, "_validate_public_document", observe)
     from playwright.sync_api import sync_playwright
     doc=public_document(3)
     category=doc['categories'][0]
@@ -443,6 +482,7 @@ def test_revision9_keeps_other_checks_with_blocks_and_resource_notice_in_footer(
                                      'over_soft_limit':False,'large_file':False}
     before=deepcopy(doc)
     result=render_fact_document(doc,tmp_path/'revision9')
+    assert len(validated) == 1 and json.loads(validated[0]) == before
     assert doc==before
     plan=json.loads(result['page_plan'].read_text(encoding='utf-8'))
     categories=[p for p in plan['pages'] if p['kind']=='category']
@@ -1165,3 +1205,17 @@ def test_merged_platform_coverage_keeps_each_checks_category(tmp_path: Path) -> 
     for pdf in (generated['pdf'],generated['pdf_black']):
         text=assert_pdf(pdf,len(plan['pages']))
         assert all(e['check_name'] in text for e in entries)
+
+def test_preparing_fonts_uses_public_characters_and_preserves_gap_sources(tmp_path, monkeypatch):
+    from contextlib import nullcontext
+    from tools.dfm.reporting import fact_renderer as renderer
+
+    doc = {"gap_groups": [{"source_gap_indices": [3, 4], "name": "图例"}], "issues": []}
+    expected = deepcopy(doc)
+    seen = []
+    monkeypatch.setattr(renderer, "_read_assets", lambda _: ("runtime", "", ""))
+    monkeypatch.setattr(renderer, "_render_browser", lambda _: nullcontext("private"))
+    monkeypatch.setattr(renderer, "build_font_css", lambda data, _: seen.append(deepcopy(data["document"])))
+    with renderer.prepare_interpretation(doc, tmp_path):
+        assert seen == [renderer._public_document(expected)]
+    assert doc == expected

@@ -5,10 +5,12 @@ module only writes an isolated candidate directory, never a project manifest.
 """
 from __future__ import annotations
 
+from contextlib import contextmanager, nullcontext
 from copy import deepcopy
 import hashlib
 import base64
 import json
+import os
 import re
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -239,24 +241,79 @@ def _delivery_bytes(page, transfer: Path) -> bytes:
         }""")
 
 
+def _read_assets(document):
+    runtime = "\n".join((ASSETS / name).read_text(encoding="utf-8") for name in ("editor.js", "card_ring.js", "report_viewer.js", "distribution.js", "issue_map.js", "runtime.js"))
+    styles = "\n".join((ASSETS / name).read_text(encoding="utf-8") for name in ("components.css", "tokens.css", "layout.css", "editor.css", "card_ring.css", "report_viewer.css", "distribution.css", "issue_map.css"))
+    vendor = ASSETS.parent.parent / "html" / "vendor"
+    viewer_runtime = "\n".join((vendor / name).read_text(encoding="utf-8") for name in ("three.r128.min.js", "TrackballControls.r128.js")) if document.get("viewer", {}).get("models") else ""
+    return runtime, styles, viewer_runtime
+
+
+def _private_transfer(output_dir: Path):
+    # Chromium appends a GUID and a temporary extension. On Windows it can
+    # cancel a download before Python sees the completed file. Keep private
+    # scratch alongside this run's UUID candidates, never outside the run.
+    root = output_dir.parent
+    if (os.name == "nt" and root.name == "report_candidates"
+            and re.fullmatch(r"[0-9a-f]{32}", output_dir.name)):
+        try:
+            return TemporaryDirectory(dir=root, prefix=".x-")
+        except OSError:
+            pass  # A pre-created candidate can be writable even if its parent is not.
+    return TemporaryDirectory(dir=output_dir)
+
+
+@contextmanager
+def _render_browser(output_dir):
+    from playwright.sync_api import sync_playwright
+    with _private_transfer(output_dir) as private, sync_playwright() as playwright:
+        transfer = Path(private).resolve()
+        browser = playwright.chromium.launch(headless=True, timeout=15000, downloads_path=transfer)
+        try:
+            yield browser, transfer
+        finally:
+            browser.close()
+
+
+@contextmanager
+def prepare_interpretation(document, output_dir):
+    """One sealed document, one bounded rendering process, no loaded report pages."""
+    assets = _read_assets(document)
+    # Font subsetting is keyed by verified source and the exact requested glyphs.
+    # Always resolve the real glyph set again after interpretation arrives.
+    # The font inventory is read-only. The only engineering data omitted
+    # by _public_document are the source indices on gap groups.
+    public = dict(document)
+    if "gap_groups" in public:
+        public["gap_groups"] = [
+            {key: value for key, value in row.items() if key != "source_gap_indices"}
+            for row in document["gap_groups"]
+        ]
+    build_font_css({"document": public, "page_plan": None}, assets[0])
+    with _render_browser(output_dir) as owned:
+        yield owned, assets
+
+
 def render_fact_document(document: dict, output_dir: Path, *, page_plan: dict | None = None,
                          include_black_pdf: bool = True,
-                         progress_callback=None, preview_callback=None) -> dict[str, Path]:
+                         progress_callback=None, preview_callback=None, prepared=None) -> dict[str, Path]:
     """Use one plan measured with both final themes, then print the same DOM."""
     document = _public_document(document)
-    _validate_public_document(document)
+    validated_json = _validate_public_document(document)
     new_delivery_grade = not document.get("report", {}).get("resource_grade", {}).get("fixed")
+    # A fixed grade is already a detached snapshot. Its validated bytes
+    # remain the exact input for the one forced layout below. New grades
+    # can replace assets and metadata and must validate each new candidate.
+    if new_delivery_grade:
+        validated_json = None
     started = monotonic()
     if progress_callback is not None:
         progress_callback("report_rendering", 96)
     output_dir = Path(output_dir).resolve()
     output_dir.mkdir(parents=True, exist_ok=True)
     html_path, pdf_path, black_path, plan_path = (output_dir / name for name in ("report.html", "report.pdf", "report-black.pdf", "page_plan.json"))
-    runtime = "\n".join((ASSETS / name).read_text(encoding="utf-8") for name in ("editor.js", "card_ring.js", "report_viewer.js", "distribution.js", "issue_map.js", "runtime.js"))
-    styles = "\n".join((ASSETS / name).read_text(encoding="utf-8") for name in ("components.css", "tokens.css", "layout.css", "editor.css", "card_ring.css", "report_viewer.css", "distribution.css", "issue_map.css"))
+    runtime, styles, viewer_runtime = prepared[1] if prepared else _read_assets(document)
     font_css, font_evidence = build_font_css({"document": document, "page_plan": page_plan}, runtime)
-    vendor = ASSETS.parent.parent / "html" / "vendor"
-    viewer_runtime = "\n".join((vendor / name).read_text(encoding="utf-8") for name in ("three.r128.min.js", "TrackballControls.r128.js")) if document.get("viewer", {}).get("models") else ""
     fonts_seconds = monotonic() - started
     shell = (ASSETS / "shell.html").read_text(encoding="utf-8")
     licenses = _json(font_evidence.pop("licenses"))
@@ -272,10 +329,9 @@ def render_fact_document(document: dict, output_dir: Path, *, page_plan: dict | 
                 raise ValueError("Invalid report template slot")
         return re.sub("|".join(map(re.escape, values)), lambda match: values[match.group()], shell)
     try:
-        from playwright.sync_api import sync_playwright
-        with TemporaryDirectory(dir=output_dir) as private, sync_playwright() as p:
-            transfer = Path(private).resolve()
-            browser = p.chromium.launch(headless=True, timeout=15000, downloads_path=transfer)
+        scope = nullcontext(prepared[0]) if prepared else _render_browser(output_dir)
+        with scope as (browser, transfer):
+            context = None
             try:
                 context = browser.new_context(viewport={"width": 1280, "height": 900}, reduced_motion="reduce", service_workers="block", offline=True)
                 # Skip software SwiftShader WebGL mounting during server-side pagination
@@ -330,7 +386,8 @@ def render_fact_document(document: dict, output_dir: Path, *, page_plan: dict | 
                         measured_once = True
                         budget_audit.append({"bytes": size, "grade": deepcopy(candidate["report"].get("resource_grade"))})
                         return size
-                    composed = compose(candidate, _validate_public_document(candidate)).encode("utf-8")
+                    raw = validated_json if validated_json is not None else _validate_public_document(candidate)
+                    composed = compose(candidate, raw).encode("utf-8")
                     composed_len = len(composed)
                     grade = candidate.get("report", {}).get("resource_grade") or {}
                     soft_lim = grade.get("soft_limit_bytes")
@@ -360,7 +417,8 @@ def render_fact_document(document: dict, output_dir: Path, *, page_plan: dict | 
                     measured_once = True
                     budget_audit.append({"bytes":size, "grade":deepcopy(candidate["report"].get("resource_grade"))})
                     return size
-                document = choose_resource_tier(document, measure_bytes=measure_bytes)
+                if new_delivery_grade:
+                    document = choose_resource_tier(document, measure_bytes=measure_bytes)
                 if not measured_once or _layout_key(document) != measured_key:
                     grade = document.get("report", {}).get("resource_grade")
                     if new_delivery_grade and isinstance(grade, dict):
@@ -461,7 +519,8 @@ def render_fact_document(document: dict, output_dir: Path, *, page_plan: dict | 
                                 "resources": {"grade":document["report"].get("resource_grade"),"measurements":budget_audit,"html_utf8_bytes":len(html_bytes)},
                                 "seconds": {"fonts": fonts_seconds, "layout": layout_seconds, "pdf": monotonic() - started - fonts_seconds - layout_seconds}}
             finally:
-                browser.close()
+                if context is not None:
+                    context.close()
         required_paths = [html_path, pdf_path, plan_path] + ([black_path] if include_black_pdf else [])
         for path in required_paths:
             if not path.is_file() or not path.stat().st_size:
