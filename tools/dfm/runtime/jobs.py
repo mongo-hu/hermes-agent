@@ -46,7 +46,7 @@ from ..evidence import FieldEvidenceEngine
 from ..evaluation import EvaluationEngine
 from ..evaluation.engine import PartialEvaluations
 from ..findings import materialize_evaluated_findings
-from ..project.manifest import ManifestStore, ExecutionInputs, ExecutionProjectView, ProgressLinks
+from ..project.manifest import ManifestStore, ExecutionInputs, ExecutionProjectView, ProgressLinks, ReportState
 from ..project.workspace import DFMWorkspace
 from ..report_catalog import REPORT_FORMAT_VERSION, require_report_header, require_report_support
 from ..reporting.fact_runtime import CANDIDATE_KINDS, FACT_KINDS, FALLBACK_KINDS, SOURCE_FAILURE_CODES, choose_fact_fallback, generate_fact_candidate, input_identity
@@ -140,7 +140,7 @@ class JobManager:
             logger.warning("DFM stage checkpoint deferred: project_id=%s", project_id, exc_info=True)
 
     @staticmethod
-    def _find_run(manifest: ProjectManifest | ExecutionProjectView, run_id: str) -> RunRecord:
+    def _find_run(manifest: ProjectManifest | ExecutionProjectView | ReportState, run_id: str) -> RunRecord:
         for run in manifest.runs:
             if run.run_id == run_id:
                 return run
@@ -199,21 +199,25 @@ class JobManager:
         on_update: Callable[[RunRecord], None] | None = None,
     ) -> RunRecord:
         store = self._store(project_id)
-        manifest = store.load()
-        if idempotency_key:
-            for existing in manifest.runs:
-                if existing.idempotency_key == idempotency_key:
-                    if existing.status is not RunStatus.SUCCEEDED:
-                        self.require_report_support(existing)
-                    return existing
+
+        def select_start(current):
+            existing = next((row for row in current.runs if row.idempotency_key == idempotency_key),
+                            None) if idempotency_key else None
+            return existing, current.input_mode, current.inputs if existing is None else []
+
+        existing, input_mode, inputs = store._read_projection(select_start)
+        if existing is not None:
+            if existing.status is not RunStatus.SUCCEEDED:
+                self.require_report_support(existing)
+            return existing
         if plan is not None:
             self.require_plan_report_support(plan)
         analyzer = self.registry.get(analyzer_key)
         context = AnalyzerContext(
             project_id,
             self.workspace.project_dir(project_id),
-            manifest.input_mode,
-            manifest.inputs,
+            input_mode,
+            inputs,
             plan=plan,
         )
         capability = analyzer.capability(context)
@@ -252,7 +256,7 @@ class JobManager:
                 worker_stdout_path=f"runs/{run_id}/worker.stdout.log",
                 worker_stderr_path=f"runs/{run_id}/worker.stderr.log",
             )
-            store.update(lambda current: replace(current, runs=[*current.runs, run], updated_at=now))
+            store.append_execution(run, updated_at=now)
             if status is RunStatus.BLOCKED:
                 return run
             token = CancellationToken(measurement_timeout_seconds=self.config.geometry_measurement_timeout_seconds)
@@ -1010,7 +1014,7 @@ class JobManager:
                     updated_at=now, heartbeat_at=now) if item.run_id == run_id else item for item in current.runs],
                     artifacts=list(combined.values()), updated_at=now)
 
-            self._store(project_id).update(register)
+            self._store(project_id).update_report_state(register)
             # Emit report_fact_ready immediately so UI can open the immutable fact HTML
             # without waiting for optional AI interpretation to finish.
             self._advance_stage(project_id, run_id, "report_fact_ready", 97,
@@ -1513,9 +1517,20 @@ class JobManager:
             if outcome is None or token.finish_measurement():
                 return
             context, plan, checked_by_path = outcome
-            # Report assembly needs semantic artifacts and observation provenance
-            # from full snapshots; only the per-batch execution reads are narrow.
-            manifest = self._store(project_id).load()
+            # Read the same revision as before. Only the legacy HTML runtime
+            # uses semantic artifacts and observation provenance.
+            def select_output(current):
+                legacy = plan is not None and plan.report_metadata is None
+                return (
+                    current.features if plan is not None else [],
+                    current.inputs if legacy else [],
+                    current.artifacts if legacy else [],
+                    [ref for snapshot in current.discovery_snapshots
+                     if snapshot.snapshot_id in plan.discovery_snapshot_refs
+                     for ref in snapshot.observation_refs] if legacy else [],
+                )
+
+            features, inputs, semantic, observations = self._store(project_id)._read_projection(select_output)
             checked = list(checked_by_path.values())
             # Batch signature hits are not final content proof. Re-hash every
             # shared file before evidence/report sealing, including preflight.
@@ -1588,15 +1603,10 @@ class JobManager:
                     context.project_dir,
                     run_id,
                     plan,
-                    manifest.inputs,
+                    inputs,
                     checked,
-                    semantic_artifacts=manifest.artifacts,
-                    observation_refs={
-                        observation_id
-                        for snapshot in manifest.discovery_snapshots
-                        if snapshot.snapshot_id in plan.discovery_snapshot_refs
-                        for observation_id in snapshot.observation_refs
-                    },
+                    semantic_artifacts=semantic,
+                    observation_refs=set(observations),
                 )
                 if html_runtime is not None:
                     checked = self._merge_final_artifacts(checked, [
@@ -1607,7 +1617,7 @@ class JobManager:
                     run_id,
                     plan,
                     checked,
-                    features=manifest.features,
+                    features=features,
                 )
                 if viewer_artifact is not None:
                     checked = self._merge_final_artifacts(checked, [
@@ -2052,7 +2062,7 @@ class JobManager:
         artifacts: list[ArtifactRecord],
     ) -> None:
         store = self._store(project_id)
-        prepared = store.load()
+        prepared = store.load_report_state()
         source_run = next((item for item in prepared.runs if item.run_id == run_id), None)
         if source_run is None:
             raise DFMError("run_not_found", "DFM run was not found.", {"run_id": run_id})
@@ -2077,7 +2087,7 @@ class JobManager:
             RunStatus.REPORTING if requires_agent_report else RunStatus.SUCCEEDED
         )
 
-        def complete(current: ProjectManifest) -> ProjectManifest:
+        def complete(current: ReportState) -> ReportState:
             runs = []
             found = False
             for run in current.runs:
@@ -2121,7 +2131,7 @@ class JobManager:
                 updated_at=now,
             )
 
-        store.update(complete, expected_revision=prepared.revision if is_v2 else None)
+        store.update_report_state(complete, findings=True, expected_revision=prepared.revision if is_v2 else None)
         self._checkpoint_project(project_id)
         self._notify(run_id, self.status(project_id, run_id))
 
@@ -2174,7 +2184,7 @@ class JobManager:
 
         updated = self._replace_run(project_id, run_id, update)
         if artifact is not None and artifact.kind == "geometric_results":
-            run = self._find_run(self._store(project_id).load(), run_id)
+            run = self._store(project_id)._read_projection(lambda current: self._find_run(current, run_id))
             if run.plan_snapshot:
                 require_saved_review(self._store(project_id).load_review_save_state())
                 plan = PlanRecord.from_dict(run.plan_snapshot)
@@ -2194,7 +2204,7 @@ class JobManager:
                 )
                 finding_ids = {item.finding_id for item in findings}
 
-                def publish(current: ProjectManifest) -> ProjectManifest:
+                def publish(current: ReportState) -> ReportState:
                     require_saved_review(current)
                     runs = [
                         replace(
@@ -2225,7 +2235,7 @@ class JobManager:
                         updated_at=now,
                     )
 
-                self._store(project_id).update(publish)
+                self._store(project_id).update_report_state(publish, findings=True)
                 updated = self.status(project_id, run_id)
         self._notify(run_id, updated)
 
@@ -2443,7 +2453,7 @@ class JobManager:
             )
         now = _utc_now()
 
-        def attach(current: ProjectManifest) -> ProjectManifest:
+        def attach(current: ReportState) -> ReportState:
             runs: list[RunRecord] = []
             found = False
             for run in current.runs:
@@ -2502,7 +2512,7 @@ class JobManager:
                 updated_at=now,
             )
 
-        updated = self._store(project_id).update(attach)
+        updated = self._store(project_id).update_report_state(attach)
         self._checkpoint_project(project_id)
         return self._find_run(updated, run_id)
 

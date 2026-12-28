@@ -5,6 +5,7 @@ from dataclasses import replace
 from pathlib import Path
 from concurrent.futures import ThreadPoolExecutor
 from threading import Event
+from unittest.mock import Mock
 
 import pytest
 
@@ -16,6 +17,225 @@ from tools.dfm.project.manifest import ManifestStore
 
 def project():
     return ProjectManifest("project-memory", "part", "now", "now")
+
+
+@pytest.mark.parametrize("collision", ["none", "new", "legacy"])
+def test_execution_appends_replay_exact_update_journal_without_copying_cad(tmp_path, monkeypatch, collision):
+    full, narrow = (ManifestStore(tmp_path / name) for name in ("full", "narrow"))
+    plan = PlanRecord("plan", "step", ["a"], "ready", "now", report_metadata={"extra": [0]})
+    run = RunRecord("run", "a", "1", RunStatus.RUNNING, "now", "now", plan_snapshot={"extra": [0]})
+    count = 2 if collision == "legacy" else 1
+    initial = replace(project(), plans=[plan] * count, runs=[run] * count,
+                      features=[FeatureRecord("wall", "wall", [], 1, properties={"cad": [1, 2]})])
+    full.save(initial)
+    narrow.save(initial)
+    plan = replace(plan, plan_id="plan" if collision == "new" else "next-plan", report_metadata={"extra": [1]})
+    run = replace(run, run_id="run" if collision == "new" else "next-run", plan_snapshot={"extra": [2]})
+    full.update(lambda current: replace(current, plans=[*current.plans, plan], updated_at="one"))
+    full.update(lambda current: replace(current, runs=[*current.runs, run], updated_at="two"))
+
+    copy = module._copy_record
+
+    def reject_cad(value, memo):
+        assert not isinstance(value, (ProjectManifest, FeatureRecord))
+        return copy(value, memo)
+
+    with monkeypatch.context() as scoped:
+        scoped.setattr(module, "_copy_record", reject_cad)
+        narrow.append_execution(plan, updated_at="one", expected_revision=0)
+        narrow.append_execution(run, updated_at="two")
+        assert narrow.load_report_state().runs[-1].run_id == run.run_id
+        narrow.update_report_state(lambda view: replace(view, updated_at="three"), expected_revision=2)
+    full.update(lambda current: replace(current, updated_at="three"))
+    plan.report_metadata["extra"].clear()
+    run.plan_snapshot["extra"].clear()
+    assert narrow.journal_path.read_bytes() == full.journal_path.read_bytes()
+    assert narrow.load().to_dict() == full.load().to_dict()
+    with module._LOCKS_GUARD:
+        module._STATES.pop(narrow.path, None)
+    assert narrow.load().to_dict() == full.load().to_dict()
+    narrow.checkpoint()
+    full.checkpoint()
+    assert narrow.path.read_bytes() == full.path.read_bytes()
+
+
+@pytest.mark.parametrize(("status", "parent_id", "expected"), [
+    (RunStatus.RUNNING, None, "append"),
+    (RunStatus.QUEUED, "", "append"),
+    (RunStatus.QUEUED, "active", "append"),
+    (RunStatus.SUCCEEDED, "done", "start"),
+])
+def test_start_preserves_first_active_parent_even_with_a_legacy_id(tmp_path, status, parent_id, expected):
+    from tools.dfm.service import DFMService
+
+    store = ManifestStore(tmp_path)
+    plan = PlanRecord("child", "step", ["a"], "ready", "now", parent_plan_id="parent")
+    row = RunRecord(parent_id, "a", "1", status, "now", "now", plan_id="parent")
+    runs = [
+        replace(row, run_id="other", plan_id="other", status=RunStatus.RUNNING),
+        replace(row, run_id="finished", status=RunStatus.SUCCEEDED),
+        row,
+    ]
+    if expected == "append":
+        runs.append(replace(row, run_id="later", status=RunStatus.RUNNING))
+    store.save(replace(project(), plans=[plan], runs=runs))
+    with module._LOCKS_GUARD:
+        module._STATES.pop(store.path, None)
+
+    # Exercise analysis(), including review checks and actual disk decoding.
+    # Neither branch should schedule jobs or require a geometry runtime.
+    service = DFMService.__new__(DFMService)
+    service.workspace = Mock()
+    service.workspace.project_dir.return_value = tmp_path
+    service.ontology_synchronizer = None
+    service.jobs = Mock()
+    service.jobs.start.return_value = replace(row, run_id="new", status=RunStatus.QUEUED)
+    service.jobs.append_plan.return_value = row
+    result = service.analysis("start", project_id=project().project_id, plan_id=plan.plan_id,
+                              idempotency_key="once")
+    if expected == "append":
+        service.jobs.append_plan.assert_called_once_with(project().project_id, parent_id, plan)
+        service.jobs.start.assert_not_called()
+        assert result["run"]["run_id"] == parent_id
+    else:
+        service.jobs.start.assert_called_once_with(project().project_id, "a", plan=plan,
+                                                   idempotency_key="once", on_update=None)
+        service.jobs.append_plan.assert_not_called()
+        assert result["run"]["run_id"] == "new"
+
+
+@pytest.mark.parametrize(("kind", "before", "after", "findings"), [
+    pytest.param("report_fact_html", RunStatus.REPORTING, RunStatus.REPORTING, False, id="register"),
+    pytest.param("dfm_report_input", RunStatus.RUNNING, RunStatus.REPORTING, True, id="complete"),
+    pytest.param("evaluations", RunStatus.RUNNING, RunStatus.RUNNING, True, id="publish"),
+    pytest.param("report_html", RunStatus.REPORTING, RunStatus.SUCCEEDED, False, id="attach"),
+])
+def test_report_update_detaches_guard_and_result_and_replays_outputs(tmp_path, kind, before, after, findings):
+    full, narrow = (ManifestStore(tmp_path / name) for name in ("full", "narrow"))
+    first = RunRecord("first", "a", "1", RunStatus.RUNNING, "now", "now", plan_snapshot={"extra": [1]})
+    last = replace(first, run_id="last", status=before, plan_snapshot={"extra": [2]})
+    finding = module.FindingRecord("f", "title", "warning", "open", [], [], [], [], [], [], "recommend")
+    initial = replace(project(), runs=[first, last], findings=[finding],
+                      capabilities={"future": {"unrelated": [1]}})
+    full.save(initial)
+    narrow.save(initial)
+    sealed = narrow.load_report_state()
+    assert [row.run_id for row in sealed.runs] == ["first", "last"]
+    sealed.runs[1].plan_snapshot.clear()
+    html = kind.endswith("_html")
+    artifact = module.ArtifactRecord("doc", kind, "doc.html" if html else "doc.json",
+                                     "text/html" if html else "application/json", "later",
+                                     run_id="last", logical_id="doc")
+    guards = []
+
+    def register(current):
+        guards.append(current.runs[1])
+        changes = {"findings": [replace(finding, title="new title")]} if findings else {}
+        if kind != "evaluations":  # Legacy publish only registers on the Run.
+            changes["artifacts"] = [artifact]
+        run = replace(current.runs[1], status=after, artifacts=[artifact])
+        return replace(current, runs=[current.runs[0], run], updated_at="later", **changes)
+
+    expected = full.update(register)
+    result = narrow.update_report_state(register, findings=findings, expected_revision=sealed.revision)
+    assert result.revision == expected.revision == 1
+    assert result.runs == expected.runs
+    guards[-1].plan_snapshot.clear()
+    result.runs[1].artifacts.clear()
+    result.artifacts.clear()
+    result.findings.clear()
+    assert narrow.journal_path.read_bytes() == full.journal_path.read_bytes()
+    assert narrow.load().to_dict() == expected.to_dict()
+    with module._LOCKS_GUARD:
+        module._STATES.pop(narrow.path, None)
+    assert narrow.load().to_dict() == expected.to_dict()
+
+
+@pytest.mark.parametrize("findings", [False, True])
+@pytest.mark.parametrize("damage", ["project_id", "revision", "input", "failure", "edit", "wrong_type"])
+def test_report_update_rejects_edits_outside_the_write_set(tmp_path, findings, damage):
+    store = ManifestStore(tmp_path)
+    source = module.InputRecord("source", "step", "part.stp", "part.stp", 1, "a" * 64, "now",
+                                preflight={"ids": ["original"]})
+    original = replace(project(), inputs=[source],
+                       capabilities={"review_save_failure": {"identity": ["reason"]}},
+                       geometry_edits=[{"edit_id": "edit", "status": "pending"}])
+    store.save(original)
+    checkpoint = store.path.read_bytes()
+    journal = store.journal_path.read_bytes() if store.journal_path.exists() else None
+
+    def change(view):
+        if damage == "project_id":
+            return replace(view, project_id="other")
+        if damage == "revision":
+            return replace(view, revision=42)
+        if damage == "wrong_type":
+            return original
+        if damage == "input":
+            view.inputs[0].preflight["ids"].clear()
+        elif damage == "failure":
+            view.capabilities["review_save_failure"]["identity"].clear()
+        else:
+            view.geometry_edits[0]["status"] = "saved"
+        return replace(view, updated_at="must-not-commit")
+
+    with pytest.raises(DFMError) as exc:
+        store.update_report_state(change, findings=findings)
+    assert exc.value.code == "manifest_invalid"
+    assert store.load().to_dict() == original.to_dict()
+    assert store.path.read_bytes() == checkpoint
+    assert (store.journal_path.read_bytes() if store.journal_path.exists() else None) == journal
+
+
+def test_report_registration_cannot_publish_findings(tmp_path):
+    store = ManifestStore(tmp_path)
+    store.save(project())
+    injected = module.FindingRecord("f", "title", "warning", "open", [], [], [], [], [], [], "recommend")
+    with pytest.raises(DFMError) as exc:
+        store.update_report_state(lambda view: replace(view, findings=[injected]))
+    assert exc.value.code == "manifest_invalid"
+    assert store.load().to_dict() == project().to_dict()
+
+
+@pytest.mark.parametrize("barrier", ["review_save_pending", "review_save_failed"])
+def test_report_view_preserves_save_barrier_and_failed_updates_leave_no_trace(tmp_path, monkeypatch, barrier):
+    store = ManifestStore(tmp_path)
+    run = RunRecord("run", "a", "1", RunStatus.RUNNING, "now", "now", plan_snapshot={"extra": [1]})
+    failure = {"review_save_failure": {"extra": [1]}} if barrier == "review_save_failed" else {}
+    initial = replace(project(), runs=[run], capabilities=failure,
+                      geometry_edits=[{"edit_id": "edit", "status": "pending", "extra": [1]}])
+    store.save(initial)
+    before = store.journal_path.read_bytes() if store.journal_path.exists() else None
+    with pytest.raises(DFMError) as denied:
+        module.require_saved_review(store.load_report_state())
+    assert denied.value.code == barrier
+
+    def guard(view):
+        view.runs[0].plan_snapshot.clear()
+        module.require_saved_review(view)
+        pytest.fail("save barrier ignored")
+
+    with pytest.raises(DFMError) as denied:
+        store.update_report_state(guard)
+    assert denied.value.code == barrier
+    with pytest.raises(DFMError) as stale:
+        store.append_execution(run, updated_at="later", expected_revision=1)
+    assert stale.value.code == "manifest_conflict"
+    with pytest.raises(DFMError) as stale:
+        store.update_report_state(guard, expected_revision=1)
+    assert stale.value.code == "manifest_conflict"
+
+    def fail(*args):
+        raise OSError("disk unavailable")
+
+    monkeypatch.setattr(module.journal, "append", fail)
+    with pytest.raises(ManifestCommitError):
+        store.append_execution(run, updated_at="later")
+    with pytest.raises(ManifestCommitError):
+        store.update_report_state(lambda view: replace(view, runs=[], updated_at="later"))
+    assert store.load().to_dict() == initial.to_dict()
+    after = store.journal_path.read_bytes() if store.journal_path.exists() else None
+    assert after == before
 
 
 def test_review_acceptance_journals_only_status_and_replays_without_losing_geometry(tmp_path, monkeypatch):
