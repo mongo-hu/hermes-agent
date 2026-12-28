@@ -2507,7 +2507,10 @@
     }
 
     reduced.addEventListener("change", () => {
-      if (reduced.matches) stopGroupingMotion();
+      if (reduced.matches) {
+        // Snap any moving checks to their destinations without cancelling label fades.
+        for (const a of groupAnimations) if (a.effect.target.matches(".ovc")) a.finish();
+      }
     }, events);
 
     function placeStatusGroups() {
@@ -2555,12 +2558,12 @@
 
     function switchGrouping(on, animate = true) {
       if (!overviewWrap) return;
-      const motion = animate && !reduced.matches && !printing && overviewWrap.offsetWidth > 0;
+      const motion = animate && !printing && overviewWrap.offsetWidth > 0;
       const labels = () => [...overviewWrap.querySelectorAll(".ovd,.rv-status-heading")];
       // Status headings are rebuilt from the selected checks; key their opacity by state.
       const key = el => el.dataset.statusKey || el;
       // Sample before cancelling so reversing at any point starts at the painted position.
-      const from = motion && cells.map(({node}) => getComputedStyle(node).transform);
+      const from = motion && !reduced.matches && cells.map(({node}) => getComputedStyle(node).transform);
       const opacity = motion && new Map(labels().map(el => {
         const style = getComputedStyle(el);
         return [key(el), style.visibility === "hidden" ? 0 : Number(style.opacity)];
@@ -2595,19 +2598,29 @@
       renderOverview(animate);
       if (!motion) return;
 
-      const fadeOut = 80, move = 280, duration = fadeOut + move + 100;
+      const style = getComputedStyle(overviewWrap);
+      const ms = size => {
+        const value = style.getPropertyValue("--duration-" + size).trim();
+        return parseFloat(value) * (value.endsWith("ms") ? 1 : 1000) || 0;
+      };
+      const fadeOut = ms("xs"), fadeIn = ms("sm"), move = from ? ms("lg") : 0;
+      // Fade labels at the two ends of the move. Without motion the fades run back to back.
+      const duration = Math.max(move, fadeOut + fadeIn);
+      if (!duration) return;
       overviewWrap.classList.add("switching");
-      const to = cells.map(({node}) => getComputedStyle(node).transform);
-      cells.forEach(({node}, i) => {
-        if (from[i] === to[i]) return;
-        groupAnimations.push(node.animate([{transform: from[i]}, {transform: to[i]}],
-          {delay: fadeOut, duration: move, fill: "backwards", easing: "ease-in-out"}));
-      });
+      if (move) {
+        const to = cells.map(({node}) => getComputedStyle(node).transform);
+        cells.forEach(({node}, i) => {
+          if (from[i] === to[i]) return;
+          groupAnimations.push(node.animate([{transform: from[i]}, {transform: to[i]}],
+            {duration: move, easing: "ease-in-out"}));
+        });
+      }
       for (const el of labels()) {
         const show = el.classList.contains("rv-status-heading") === on;
         groupAnimations.push(el.animate([
           {opacity: opacity.get(key(el)) || 0}, {opacity: 0, offset: fadeOut / duration},
-          {opacity: 0, offset: (fadeOut + move) / duration}, {opacity: show ? 1 : 0}
+          {opacity: 0, offset: (duration - fadeIn) / duration}, {opacity: show ? 1 : 0}
         ], {duration, fill: "both"}));
       }
       const last = groupAnimations.at(-1);

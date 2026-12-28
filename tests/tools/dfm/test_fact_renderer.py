@@ -56,7 +56,9 @@ def _assert_overview_motion(stage) -> None:
         switchTo('st');
         const animations = matrix.getAnimations({subtree:true});
         const end = Math.max(...animations.map(a => a.effect.getComputedTiming().endTime));
-        const out = sample(40), middle = sample(220), incoming = sample(410);
+        const moves = animations.filter(a => a.effect.target.matches(".ovc"));
+        const timings = moves.map(a => a.effect.getTiming());
+        const out = sample(60), middle = sample(250), incoming = sample(420);
         const status = sample(end);
         const first = matrix.querySelector('.ovchecks');
         const origin = first.getBoundingClientRect().left;
@@ -68,16 +70,22 @@ def _assert_overview_motion(stage) -> None:
         const final = sample(end);
         switchTo('cat');
         const restored = sample(end);
-        return {start, out, middle, incoming, status, align, back, again, final, restored, end,
+        return {start, out, middle, incoming, status, align, back, again, final, restored, end, timings,
             reused: original.every((n,i) => matrix.querySelectorAll('.ovc')[i] === n)};
     }""")
-    assert samples["reused"] and 0 < samples["end"] <= 500
+    assert samples["reused"] and samples["end"] == 500
+    assert samples["timings"] and all(
+        t["duration"] == 500 and t["delay"] == 0 for t in samples["timings"]
+    )
     assert samples["align"] < 1
-    assert 0 < samples["out"]["cat"] < 1 and samples["out"]["st"] == 0
+    # The previous hover can still be fading. Use its actual opacity at the click.
+    assert samples["start"]["cat"] > 0
+    assert samples["out"]["cat"] == pytest.approx(samples["start"]["cat"] / 2, abs=0.01)
+    assert samples["out"]["st"] == 0
     assert samples["middle"]["st"] == samples["middle"]["cat"] == 0
-    assert 0 < samples["incoming"]["st"] < 1 and samples["incoming"]["cat"] == 0
+    assert samples["incoming"]["st"] == pytest.approx(0.5, abs=0.01) and samples["incoming"]["cat"] == 0
     for key in ("x", "y"):
-        for a, b in [("start", "out"), ("status", "incoming"), ("start", "restored"),
+        for a, b in [("start", "restored"),
                      ("back", "again"), ("status", "final")]:
             assert abs(samples[a][key] - samples[b][key]) < 1
     for key in ("middle", "back"):
@@ -111,8 +119,29 @@ def test_overview_check_rows_reserve_totals_and_page_links(tmp_path: Path) -> No
             page.goto(result["html"].as_uri())
             page.wait_for_function("window.reportRuntime?.interactiveReady")
             stage = page.locator('.stage[data-page-kind=overview]')
-            for mode in ("cat", "st", "cat"):
-                stage.locator(f"#ovView [data-v={mode}]").click()
+            for mode in ("st", "cat"):
+                # Reduced motion places checks immediately but retains both label fades.
+                assert stage.evaluate("""(stage, view) => {
+                    const wrap = stage.querySelector('.ovwrap');
+                    stage.querySelector('#ovView [data-v=' + view + ']').click();
+                    const anims = wrap.getAnimations({subtree:true});
+                    const toggled = view === 'st';
+                    const opacity = heading => {
+                        const n = wrap.querySelector(heading ? '.rv-status-heading' : '.ovlab');
+                        return Number(getComputedStyle(n).opacity);
+                    };
+                    const check = wrap.querySelector('.ovc');
+                    const original = check.getBoundingClientRect();
+                    for (const a of anims) { a.pause(); a.currentTime = 60; }
+                    if (Math.abs(opacity(!toggled) - 0.5) > 0.01 || opacity(toggled) !== 0) return false;
+                    for (const a of anims) a.currentTime = 200;
+                    if (Math.abs(opacity(toggled) - 0.5) > 0.01 || opacity(!toggled) !== 0) return false;
+                    const current = check.getBoundingClientRect();
+                    for (const a of anims) a.finish();
+                    return original.x === current.x && original.y === current.y &&
+                        anims.every(a => !a.effect.getKeyframes().some(k => 'transform' in k));
+                }""", mode)
+                stage.locator(".ovwrap.switching").wait_for(state="detached")
                 assert stage.locator(".ovwrap").get_attribute("data-view") == mode
                 assert stage.locator(".ovc:visible").count() == 33
                 assert not stage.locator(".ovwrap").evaluate(
