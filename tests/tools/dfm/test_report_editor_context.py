@@ -140,3 +140,89 @@ def test_model_tool_dispatches_all_context_pages(monkeypatch):
             break
         args = page['next_call']['arguments']
     assert rebuild(records)['runtime'] == result['runtime']
+
+
+def _overview_result():
+    category = {
+        "number": 2, "name": "拔模", "issue_count": 1200, "absent_check_count": 1,
+        "matrix_checks": [{"display_name": "外壁", "state": "fail"},
+                          {"display_name": "内壁", "state": "incomplete"}],
+        "representative_issues": [
+            {"number": n, "check_name": "外壁", "context": "外观面", "requirement_text": "至少 2°",
+             "measured": [{"value": 1, "unit": "°"}], "condition_groups": ["a" * 8000]}
+            for n in range(1, 4)
+        ],
+        "groups": [{"issue_numbers": list(range(1, 1201))}],
+    }
+    context = {
+        "schema_version": "dfm.report-editor/v2", "instruction": "只解释事实",
+        "report": {"ruleset_label": "test"}, "categories": [category],
+        "counts": {"evaluations": {"fail": 1200}}, "not_applicable_results": [{"number": 1}],
+        "coverage_gaps": [{"category_numbers": [2], "statuses": ["incomplete", "indeterminate"],
+                           "reason": "缺少条件", "next_step": "确认条件", "entry_count": 3}],
+    }
+    return {"ok": True, "ready": True, "project_id": "project-a", "run": {"run_id": "run-a"},
+            "remaining_seconds": 43.5, "interpretation_context": context}
+
+
+def test_overview_has_anchored_examples_and_an_exact_full_detail_route(monkeypatch):
+    from tools import dfm_tool
+
+    result = _overview_result()
+    before = copy.deepcopy(result)
+
+    class Service:
+        def analysis(self, action, **params):
+            assert action == "report_context" and "report_view" not in params
+            return result
+
+    monkeypatch.setattr(dfm_tool, "get_dfm_service", lambda: Service())
+    args = {"action": "report_context", "project_id": "project-a", "run_id": "run-a"}
+    raw = dfm_tool._call("analysis", dict(args, report_view="overview"))
+    assert len(raw) <= REPORT_CONTEXT_MAX_CHARS
+    page = json.loads(raw)
+    assert page["remaining_seconds"] == result["remaining_seconds"]
+    assert page["next_action"] == "render_html" and not page["complete"]
+    assert "context_complete" not in page and "context_records" not in page
+    assert page["detail_call"]["arguments"] == args
+    overview = page["interpretation_overview"]
+    assert overview["counts"] == result["interpretation_context"]["counts"]
+    assert overview["gaps"][0]["statuses"] == ["incomplete", "indeterminate"]
+    assert overview["not_applicable_rows"] == 1
+    category, = overview["categories"]
+    assert category["checks_by_state"] == {"fail": ["外壁"], "incomplete": ["内壁"]}
+    assert category["issue_count"] == 1200 and category["absent_check_count"] == 1
+    assert [example["number"] for example in category["examples"]] == [1, 2, 3]
+    assert category["examples"][0]["measured"] == [{"value": 1, "unit": "°"}]
+    assert result == before
+
+    records = []
+    call = page["detail_call"]
+    while call:
+        detail = json.loads(dfm_tool._call("analysis", call["arguments"]))
+        records.extend(detail["context_records"])
+        call = detail["next_call"]
+    assert rebuild(records)["context"] == before["interpretation_context"]
+
+
+def test_overview_preserves_pagination_when_the_summary_cannot_fit_or_has_an_older_shape():
+    result = _overview_result()
+    category = result["interpretation_context"]["categories"][0]
+    for example in category["representative_issues"]:
+        example["context"] = "外观" * 1000
+    overview = report_editor_context(result, overview=True)["interpretation_overview"]
+    assert 0 < len(overview["categories"][0]["examples"]) < 3
+    assert overview["categories"][0]["examples"][0]["context"] == "外观" * 1000
+    category["name"] = "a" * REPORT_CONTEXT_MAX_CHARS
+    first = report_editor_context(result, overview=True)
+    assert first == report_editor_context(result)
+    cursor = first["report_page"]["next_cursor"]
+    assert report_editor_context(result, cursor=cursor, overview=True) == report_editor_context(result, cursor=cursor)
+    category["name"] = "拔模"
+    del result["interpretation_context"]["coverage_gaps"][0]["statuses"]
+    assert report_editor_context(result, overview=True) == report_editor_context(result)
+
+
+def test_overview_flag_leaves_legacy_and_pending_responses_intact():
+    for result in (result_with({"report": {"issues": []}}), {"ready": False, "next_action": "report_context"}):
+        assert report_editor_context(result, overview=True) == report_editor_context(result)

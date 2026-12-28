@@ -92,7 +92,7 @@ def review_state(manifest, snapshot, groups, clarifications, *, cursor=None,
         next_call = {"tool": "dfm_analysis", "arguments": {
             "action": next_action, "project_id": manifest.project_id, "run_id": run.run_id}}
         if next_action == "report_context":
-            next_call["arguments"]["wait_seconds"] = 180
+            next_call["arguments"].update(wait_seconds=180, report_view="overview")
     else:
         next_action = "plan"
         next_call = {"tool": "dfm_analysis", "arguments": {

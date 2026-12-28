@@ -339,7 +339,7 @@ def _run_tool_summary(result: dict, action: str) -> dict:
             "diagnostics": run.get("diagnostics", {}),
         },
         "next_action": next_action,
-        **({"wait_seconds": 180} if next_action == "report_context" else {}),
+        **({"wait_seconds": 180, "report_view": "overview"} if next_action == "report_context" else {}),
     }
 
 
@@ -447,10 +447,12 @@ def _call(kind: str, args: dict, **context) -> str:
                         "run_id": run.get("run_id"),
                         "status": run.get("status"),
                         "next_action": next_action,
-                        **({"wait_seconds": 180} if next_action == "report_context" else {}),
+                        **({"wait_seconds": 180, "report_view": "overview"} if next_action == "report_context" else {}),
                     },
                 )
         params = {key: value for key, value in args.items() if key != "action"}
+        if kind == "analysis" and args.get("action") == "report_context":
+            params.pop("report_view", None)  # Projection only, never persisted in the Run.
         if kind == "project" and args.get("action") == "add_input":
             from tools.terminal_tool import resolve_task_overrides
 
@@ -495,7 +497,9 @@ def _call(kind: str, args: dict, **context) -> str:
                 result = _discovery_tool_summary(result)
             elif action == "report_context":
                 from tools.dfm.reporting.html.editor_context import report_editor_context
-                result = report_editor_context(result, cursor=args.get("report_cursor"))
+                result = report_editor_context(
+                    result, cursor=args.get("report_cursor"), overview=args.get("report_view") == "overview",
+                )
             elif action == "plan" and "plan" in result:
                 result = _plan_tool_summary(result)
             elif action in {"start", "status", "result"} and "run" in result:
@@ -583,11 +587,15 @@ DFM_ANALYSIS_SCHEMA = {
                 "type": "number",
                 "minimum": 0,
                 "maximum": 180,
-                "description": "For action=report_context, wait up to this many seconds for deterministic analysis to reach report editing. Editorial Runtime records and exact required_issue_ids are inline in bounded context_records pages. Follow next_call until context_complete; never use terminal/read-file to obtain them.",
+                "description": "For action=report_context, wait up to this many seconds for deterministic analysis to reach report editing. If context_records are returned, follow next_call until context_complete; never use terminal/read-file to obtain them.",
+            },
+            "report_view": {
+                "type": "string", "enum": ["overview"],
+                "description": "Use overview on the first report_context request. If interpretation_overview is present, write v2 paragraphs directly or use detail_call for complete records. Omit for full pagination.",
             },
             "report_cursor": {
                 "type": "string",
-                "description": "For report_context only: use the exact report_page.next_cursor through next_call. Read all context_records pages and combine required_issue_ids before render_html. Never read files to bypass pagination.",
+                "description": "For report_context only: use the exact report_page.next_cursor through next_call. For paginated responses read all context_records before render_html. Combine required_issue_ids for v1 only. Never read files to bypass pagination.",
             },
             "input_id": {
                 "type": "string",

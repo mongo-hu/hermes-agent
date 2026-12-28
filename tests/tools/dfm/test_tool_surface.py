@@ -203,6 +203,7 @@ def test_dfm_project_create_cannot_reenter_an_active_session_run(monkeypatch):
                 "status": "running",
                 "next_action": "report_context",
                 "wait_seconds": 180,
+                "report_view": "overview",
             },
         },
     }
@@ -387,6 +388,7 @@ def test_plan_and_start_tool_results_keep_control_data_not_full_snapshots(monkey
     assert json.loads(planned)["next_action"] == "start"
     assert json.loads(started)["run"]["run_id"] == "run_1"
     assert json.loads(started)["next_action"] == "report_context"
+    assert json.loads(started)["report_view"] == "overview"
     assert json.loads(finished)["next_action"] == "complete"
     assert json.loads(finished)["run"]["artifacts"][0]["path"] == "C:/report.html"
     assert "geometry_refs" not in planned

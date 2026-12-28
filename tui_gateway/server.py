@@ -3800,6 +3800,9 @@ def _on_tool_progress(
         event_type in {"background.tool.progress", "background.tool.complete"}
         and name == "dfm_analysis"
         and _kwargs.get("status") == "reporting"
+        # A v2 report goes through queueing, evidence and layout first.
+        # These updates must not consume the run's single editor notification.
+        and _kwargs.get("stage") in (None, "report_editing")
         and _kwargs.get("project_id")
         and _kwargs.get("run_id")
     ):
@@ -3812,6 +3815,7 @@ def _on_tool_progress(
                     pending.add(identity)
                     report_ready_event = {
                         "type": "dfm_report_ready",
+                        "fact_report": bool(_kwargs.get("report_fact_html")),
                         "project_id": identity[0],
                         "run_id": identity[1],
                         "origin_ui_session_id": sid,
@@ -9048,9 +9052,13 @@ def _dfm_report_notification_is_current(evt: dict) -> bool:
         from tools.dfm.contracts import RunStatus
         from tools.dfm.service import get_dfm_service
 
-        run = get_dfm_service().jobs.status(
-            str(evt["project_id"]), str(evt["run_id"])
-        )
+        jobs = get_dfm_service().jobs
+        project_id, run_id = str(evt["project_id"]), str(evt["run_id"])
+        if evt.get("type") == "dfm_report_ready" and evt.get("fact_report"):
+            # Recheck on each queue delivery. An active turn may already have
+            # fetched the facts, or the AI window may have closed since enqueue.
+            return jobs.needs_report_interpretation(project_id, run_id)
+        run = jobs.status(project_id, run_id)
         if evt.get("type") == "dfm_report_ready":
             return run.status is RunStatus.REPORTING and any(
                 artifact.kind == "report_html_runtime" for artifact in run.artifacts

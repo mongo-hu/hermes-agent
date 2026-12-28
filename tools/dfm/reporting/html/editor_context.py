@@ -82,9 +82,13 @@ def _records(path, value):
         raise DFMError("report_context_invalid", "Report data cannot fit a context record.")
 
 
-def report_editor_context(result, *, cursor=None):
+def report_editor_context(result, *, cursor=None, overview=False):
     """Page one immutable report's editorial data, never a truncated JSON string."""
     if result.get("ready") and "interpretation_context" in result:
+        if overview and cursor is None:
+            page = _interpretation_overview(result)
+            if page is not None:
+                return page
         return _interpretation_pages(result, cursor=cursor)
     if not result.get("ready") or "runtime" not in result:
         return result
@@ -145,6 +149,53 @@ def report_editor_context(result, *, cursor=None):
     if end == offset:
         raise DFMError("report_context_invalid", "Report context cannot fit a bounded response.")
     return page
+
+
+def _interpretation_overview(result):
+    """Offer the frozen facts needed for a first reading, with lossless detail on demand."""
+    context = result["interpretation_context"]
+    # Older documents can have individual gap rows without grouping metadata.
+    if any("statuses" not in gap for gap in context["coverage_gaps"]):
+        return None
+    categories = []
+    for category in context["categories"]:
+        checks = {}
+        for check in category["matrix_checks"]:
+            checks.setdefault(check["state"], []).append(check["display_name"])
+        samples = []
+        for issue in category["representative_issues"]:
+            fields = ("number", "check_name", "context", "measured", "requirement_text")
+            samples.append({key: issue[key] for key in fields})
+        categories.append({
+            "number": category["number"], "name": category["name"], "issue_count": category["issue_count"],
+            "absent_check_count": category["absent_check_count"], "checks_by_state": checks,
+            "examples": samples,
+        })
+    gaps = [{key: gap[key] for key in ("category_numbers", "statuses", "reason", "next_step", "entry_count")}
+            for gap in context["coverage_gaps"]]
+    page = {
+        "ok": True, "ready": True, "complete": False, "context_contract": context["schema_version"],
+        "project_id": result["project_id"], "run_id": result["run"]["run_id"],
+        "remaining_seconds": result["remaining_seconds"], "next_action": "render_html",
+        "interpretation_overview": {
+            "report": context["report"], "counts": context["counts"], "categories": categories,
+            "gaps": gaps, "not_applicable_rows": len(context["not_applicable_results"]),
+        },
+        "detail_call": {"tool": "dfm_analysis", "arguments": {
+            "action": "report_context", "project_id": result["project_id"], "run_id": result["run"]["run_id"],
+        }},
+        "instruction": context["instruction"] + " 这是摘要。每类至多列出前三个代表问题，并非排名。"
+            "未出现问题不表示通过。依据所列事实按类别各写一段和一段总评，用render_html一次提交。"
+            "如需逐项条件、依据或缺口明细可调用detail_call读取完整分页。翻页不延长时限。",
+    }
+    # Keep whole examples with their context and units. If even one per affected
+    # category won't fit, use the existing complete paginated protocol instead.
+    for count in (3, 2, 1):
+        for row in categories:
+            del row["examples"][count:]
+        if len(_json(page)) <= REPORT_CONTEXT_MAX_CHARS:
+            return page
+    return None
 
 
 def _interpretation_pages(result, *, cursor=None):

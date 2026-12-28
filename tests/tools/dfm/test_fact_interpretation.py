@@ -116,7 +116,7 @@ def _service(manager):
     return service
 
 
-def _running(managed_case, monkeypatch, *, budget=3, builder=_facts, wait_ready=3):
+def _running(managed_case, monkeypatch, *, budget=3, builder=_facts, wait_ready=3, on_update=None):
     manager, store, manifest, run, sources = managed_case
     frozen = deepcopy(run.plan_snapshot)
     frozen["report_metadata"]["report_catalog"]["checks"].append({"check_id":"check.other",
@@ -131,7 +131,7 @@ def _running(managed_case, monkeypatch, *, budget=3, builder=_facts, wait_ready=
     # Exercise the scheduler's real ownership/future registration. Calling its
     # private executor directly would make report_context appear to need a
     # second recovery job and create a race that production scheduling avoids.
-    manager.start_report(project, run_id)
+    manager.start_report(project, run_id, on_update=on_update)
     key = manager._report_job_key(run_id)
     future, token = manager._futures[key], manager._tokens[key]
     class ReportJob:
@@ -148,6 +148,37 @@ def _running(managed_case, monkeypatch, *, budget=3, builder=_facts, wait_ready=
         time.sleep(.01)
     assert (project, run_id) in manager._report_ai_windows, manager.status(project, run_id).error
     return manager, store, project, run_id, worker, token
+
+
+def test_idle_conversation_receives_one_v2_request_after_fact_registration(managed_case, monkeypatch):
+    from queue import Queue
+
+    from tools.dfm import service as service_module
+    from tools.process_registry import process_registry
+    from tui_gateway import server
+
+    manager, _, manifest, _, _ = managed_case
+    service = _service(manager)
+    notifications = Queue()
+    monkeypatch.setattr(service_module, "get_dfm_service", lambda: service)
+    monkeypatch.setattr(process_registry, "completion_queue", notifications)
+    monkeypatch.setattr(server, "_sessions", {"sid": {"session_key": "conversation-1"}})
+    monkeypatch.setattr(server, "_tool_progress_enabled", lambda _sid: False)
+    listener = service._tool_progress_listener(manifest.project_id, {
+        "_tool_progress_callback": lambda *a, **kw: server._on_tool_progress("sid", *a, **kw),
+    })
+    _, _, project, run_id, worker, _ = _running(managed_case, monkeypatch, on_update=listener)
+    event = notifications.get(timeout=2)
+    assert event["type"] == "dfm_report_ready"
+    assert server._dfm_report_notification_is_current(event)
+    assert notifications.empty()
+    response = service._report_context(project, run_id)
+    assert not server._dfm_report_notification_is_current(event)
+    assert service._render_html(project, run_id, content(response["interpretation_context"]))["accepted"]
+    worker.join(3)
+    assert manager.status(project, run_id).status is RunStatus.SUCCEEDED
+    assert notifications.get(timeout=1)["type"] == "dfm_report_complete"
+    assert notifications.empty()
 
 
 def test_actual_service_chain_accepts_v2_and_commits_before_deadline(managed_case, monkeypatch):
