@@ -29,7 +29,7 @@ import { dispatchNativeNotification } from '@/store/native-notifications'
 import { notify } from '@/store/notifications'
 import { requestDesktopOnboarding } from '@/store/onboarding'
 import { flashPetActivity, markPetUnread, setPetActivity } from '@/store/pet'
-import { registerDfmReport, registerSessionPreview, setSessionPreviewTarget } from '@/store/preview'
+import { pendingDfmReportNotice, registerDfmReport, registerSessionPreview, setSessionPreviewTarget } from '@/store/preview'
 import { recordPreviewArtifact } from '@/store/preview-status'
 import { followActiveSessionCwd } from '@/store/projects'
 import { clearAllPrompts, setApprovalRequest, setSecretRequest, setSudoRequest } from '@/store/prompts'
@@ -396,6 +396,7 @@ export function useGatewayEventHandler(deps: GatewayEventDeps) {
         if (event.type === 'tool.progress') {
           const dfmProgress = dfmReportProgressFromToolEvent(payload)
           if (dfmProgress) {
+            if (dfmProgress.status === 'cancelled') pendingDfmReportNotice(sessionId, dfmProgress)?.('cancelled')
             setDfmReportProgress(sessionId, dfmProgress)
           }
           const factReport = dfmFactReportFromToolProgress(payload)
@@ -452,6 +453,7 @@ export function useGatewayEventHandler(deps: GatewayEventDeps) {
         if (sessionId) {
           const dfmProgress = dfmReportProgressFromToolEvent(payload)
           if (dfmProgress) {
+            if (dfmProgress.status === 'cancelled') pendingDfmReportNotice(sessionId, dfmProgress)?.('cancelled')
             setDfmReportProgress(sessionId, dfmProgress)
           }
         }
@@ -689,6 +691,9 @@ export function useGatewayEventHandler(deps: GatewayEventDeps) {
       } else if (event.type === 'error') {
         const errorMessage = payload?.message || 'DFM reported an analysis error'
         const looksLikeProviderSetup = isProviderSetupErrorMessage(errorMessage)
+        if (sessionId && (looksLikeProviderSetup || /\b(?:model_not_found|model_unavailable|provider_unavailable)\b|模型(?:暂时)?不可用/i.test(errorMessage))) {
+          pendingDfmReportNotice(sessionId)?.('provider')
+        }
 
         // A turn that errors out has also ended — drop any open blocking prompt
         // for this session so an approval/sudo/secret overlay can't linger past

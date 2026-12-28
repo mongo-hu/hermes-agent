@@ -23,6 +23,7 @@ import {
 } from '@/store/composer'
 import { resetSessionBackground } from '@/store/composer-status'
 import { clearNotifications, notify, notifyError } from '@/store/notifications'
+import { pendingDfmReportNotice } from '@/store/preview'
 import { clearPreviewArtifacts } from '@/store/preview-status'
 import { clearAllPrompts } from '@/store/prompts'
 import { $busy, $connection, $messages, setAwaitingResponse, setBusy, setMessages } from '@/store/session'
@@ -609,8 +610,10 @@ export function usePromptActions({
     clearAllPrompts(sessionId)
     clearClarifyRequest(undefined, sessionId)
 
+    const reportNotice = pendingDfmReportNotice(sessionId)
     try {
       await requestGateway('session.interrupt', { session_id: sessionId })
+      reportNotice?.('stopped')
       releaseBusy()
     } catch (err) {
       let stopError = err
@@ -627,6 +630,7 @@ export function usePromptActions({
           if (recoveredId) {
             activeSessionIdRef.current = recoveredId
             await requestGateway('session.interrupt', { session_id: recoveredId })
+            reportNotice?.('stopped')
             releaseBusy()
 
             return

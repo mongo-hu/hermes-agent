@@ -13,6 +13,7 @@ import { titlebarHeaderBaseClass } from '../shell/titlebar'
 
 import { DfmMeasurement, type DfmMeasurementActions } from './dfm-measurement'
 import { DfmViewerPane } from './dfm-viewer-pane'
+import { useReportEdition } from './use-report-edition'
 import { useReportPreview } from './use-report-preview'
 
 const STATUS_COPY: Record<DfmViewerTarget['status'], string> = {
@@ -118,6 +119,8 @@ export function DfmWorkbench({ analysisView, measurementActions, onContinueAnaly
     preview.dfmReport.runId === identity?.runId &&
     preview.url === report.url
   )
+  const edition = useReportEdition(identity)
+  const fallback = !activeProgress && (!target?.failure || identity?.interruption === 'cancelled') && edition.notice
   const [openedReportKey, setOpenedReportKey] = useState('')
   const [reloadRequest, setReloadRequest] = useState(0)
   const [reportSideBySide, setReportSideBySide] = useState(false)
@@ -210,20 +213,26 @@ export function DfmWorkbench({ analysisView, measurementActions, onContinueAnaly
                   ? 'bg-red-500'
                   : activeProgress
                     ? 'bg-sky-500'
-                    : !target || target.status === 'completed'
-                      ? 'bg-emerald-500'
-                      : target.status === 'discovery'
-                        ? 'bg-amber-500'
-                        : 'bg-sky-500'
+                    : fallback
+                      ? 'bg-amber-500'
+                      : !target || target.status === 'completed'
+                        ? 'bg-emerald-500'
+                        : target.status === 'discovery'
+                          ? 'bg-amber-500'
+                          : 'bg-sky-500'
               }`}
             />
             {target?.failure
               ? '分析未完成'
               : activeProgress
                 ? (activeProgress.status === 'reporting' ? '生成报告' : '分析中')
-                : target
-                  ? STATUS_COPY[target.status]
-                  : '报告已生成'}
+                : fallback
+                  ? '事实版报告'
+                  : edition.hasAi
+                    ? 'AI 版报告'
+                    : target
+                      ? STATUS_COPY[target.status]
+                      : '报告已生成'}
           </span>
         </div>
       </header>
@@ -280,7 +289,7 @@ export function DfmWorkbench({ analysisView, measurementActions, onContinueAnaly
             )}
             {report && !showingReport && (
               <button className="ml-auto text-sm text-primary disabled:opacity-50" disabled={disabled} onClick={openReport} type="button">
-                {isFactPreview ? '查看事实版报告' : early?.kind === 'ai' ? '查看 AI 版报告' : '查看报告'}
+                {isFactPreview || fallback ? '查看事实版报告' : early?.kind === 'ai' ? '查看 AI 版报告' : '查看报告'}
               </button>
             )}
             {showingReport && (
@@ -313,7 +322,13 @@ export function DfmWorkbench({ analysisView, measurementActions, onContinueAnaly
                 </span>
               </>
             )}
-            {isFactPreview && (
+            {fallback && (
+              <div className="flex basis-full items-center gap-2 rounded bg-amber-500/10 px-3 py-1.5 text-sm text-foreground" role="status">
+                <Codicon name="info" size="0.95rem" />
+                <span><strong>当前是事实版。</strong>{fallback}</span>
+              </div>
+            )}
+            {isFactPreview && !fallback && (
               <span className="basis-full text-xs text-primary" role="status">
                 事实版已就绪，可先查看。
               </span>
@@ -346,7 +361,7 @@ export function DfmWorkbench({ analysisView, measurementActions, onContinueAnaly
           <div className="relative min-h-0 overflow-hidden">
             <div className="h-full min-h-0" hidden={showingReport}>
               {target && <DfmViewerPane onContinueAnalysis={onContinueAnalysis} showPopout target={target} />}
-              {!target && <p className="p-4 text-sm text-muted-foreground">报告已生成，点击“查看报告”打开。</p>}
+              {!target && <p className="p-4 text-sm text-muted-foreground">{fallback ? '点击“查看事实版报告”打开。' : '报告已生成，点击“查看报告”打开。'}</p>}
             </div>
             {report && (showingReport || openedReportKey === reportKey) && (
               <div className="absolute inset-0" hidden={!showingReport}>
