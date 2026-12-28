@@ -27,6 +27,7 @@ import {
   session,
   shell,
   systemPreferences,
+  WebContentsView,
   webContents
 } from 'electron'
 import nodePty from 'node-pty'
@@ -64,6 +65,8 @@ import {
 } from './desktop-uninstall'
 import { installEmbedReferer } from './embed-referer'
 import { readJsonArtifact, readJsonChunk } from './dfm-json'
+import { guardReportPreviews } from './report-preview'
+import { previewPreferences } from './report-preferences'
 import { exportOpenReportPdf, prepareOpenReportSave } from './report-save'
 import { readDirForIpc } from './fs-read-dir'
 import { probeGatewayWebSocket } from './gateway-ws-probe'
@@ -792,6 +795,13 @@ function registerPreviewFileProtocol() {
     resolveReadableFile: url => resolveReadableFileForIpc(url, { purpose: 'Preview file' })
   })
   previewSession.protocol.handle('file', handler)
+  const preferences = previewPreferences(
+    () => new WebContentsView({
+      webPreferences: { session: previewSession, sandbox: true, contextIsolation: true, nodeIntegration: false }
+    }),
+    path.join(APP_ROOT, DEV_SERVER ? 'public' : 'dist', 'dfm-report-preferences.html')
+  )
+  guardReportPreviews(app, session, preferences, path.join(APP_ROOT, 'dist', 'report-preload.js'))
 }
 
 function registerMediaProtocol() {

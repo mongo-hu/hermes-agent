@@ -1,4 +1,4 @@
-import { act, cleanup, fireEvent, render, screen } from '@testing-library/react'
+import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
 import { $connection } from '@/store/session'
@@ -54,6 +54,7 @@ describe('PreviewPane console state', () => {
     const reloadIgnoringCache = vi.fn()
     Object.assign(webview, { reloadIgnoringCache })
     expect(webview.getAttribute('src')).toBe(url)
+    expect(webview.getAttribute('partition')).toBe('persist:hermes-preview')
     expect(webview.getAttribute('webpreferences')).toBe('contextIsolation=yes,nodeIntegration=no,sandbox=yes')
     expect(readFileText).not.toHaveBeenCalled()
     act(() => webview.dispatchEvent(Object.assign(new Event('did-fail-load'), {
@@ -65,6 +66,51 @@ describe('PreviewPane console state', () => {
     expect(screen.queryByText('ERR_FILE_NOT_FOUND')).toBeNull()
     expect(container.querySelector('webview')).toBe(webview)
     expect(readFileText).not.toHaveBeenCalled()
+  })
+
+  it('keeps normal local HTML watch, debounced reload, save and cleanup in the shared preview', async () => {
+    const url = 'file:///D:/docs/test.html'
+    let notify!: (event: { id: string; url: string }) => void
+    const unsubscribe = vi.fn()
+    const watchPreviewFile = vi.fn(async () => ({ id: 'watch-1', path: 'D:/docs/test.html' }))
+    const stopPreviewFileWatch = vi.fn()
+    const savePreviewFile = vi.fn(async () => true)
+    const setTitlebarToolGroup = vi.fn()
+    vi.stubGlobal('window', {
+      ...window,
+      hermesDesktop: {
+        onPreviewFileChanged(handler: typeof notify) { notify = handler; return unsubscribe },
+        watchPreviewFile, stopPreviewFileWatch, savePreviewFile
+      }
+    })
+    const { container, unmount } = render(
+      <PreviewPane
+        setTitlebarToolGroup={setTitlebarToolGroup}
+        target={{
+          kind: 'file', label: 'test.html', path: 'D:/docs/test.html', previewKind: 'html',
+          renderMode: 'preview', source: 'D:/docs/test.html', url
+        }}
+      />
+    )
+    const webview = container.querySelector('webview')!
+    const reloadIgnoringCache = vi.fn()
+    Object.assign(webview, { reloadIgnoringCache })
+    expect(webview.getAttribute('partition')).toBe('persist:hermes-preview')
+    expect(watchPreviewFile).toHaveBeenCalledWith(url)
+    await act(async () => { await Promise.resolve() })
+    act(() => {
+      notify({ id: 'unrelated', url })
+      notify({ id: 'watch-1', url })
+      notify({ id: 'watch-1', url })
+    })
+    await waitFor(() => expect(reloadIgnoringCache).toHaveBeenCalledTimes(1), { container })
+    const group = setTitlebarToolGroup.mock.calls.at(-1)![1]
+    act(() => { group.find((tool: { id: string }) => tool.id === 'preview-save').onSelect() })
+    expect(savePreviewFile).toHaveBeenCalledWith('D:/docs/test.html')
+    expect(container.querySelector('webview')).toBe(webview)
+    unmount()
+    expect(unsubscribe).toHaveBeenCalled()
+    expect(stopPreviewFileWatch).toHaveBeenCalledWith('watch-1')
   })
 
   it('does not watch backend-only remote filesystem previews locally', () => {
@@ -158,6 +204,9 @@ describe('PreviewPane console state', () => {
       </I18nProvider>
     )
     const webview = container.querySelector('webview')!
+    expect(webview.getAttribute('partition')).toMatch(/^dfm-report-[\da-f-]{36}$/)
+    expect(webview.getAttribute('src')).toBe(url)
+    expect(webview.getAttribute('webpreferences')).toBe('contextIsolation=yes,nodeIntegration=no,sandbox=yes')
     act(() =>
       webview.dispatchEvent(
         Object.assign(new Event('did-fail-load'), {

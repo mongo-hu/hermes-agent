@@ -71,4 +71,15 @@ await build({
   define,
   logLevel: 'info',
 })
+
+// Report pages must never receive the desktop bridge.
+await build({
+  entryPoints: [resolve(root, 'electron/report-preload.ts')],
+  bundle: true,
+  platform: 'node',
+  format: 'cjs',
+  target: 'node20',
+  outfile: resolve(distDir, 'report-preload.js'),
+  external
+})
 console.log(`bundled ${preloadOut}${isDev ? ' (dev)' : ''}`)
