@@ -19,22 +19,30 @@ def _path(project_dir: Path, run_id: str) -> Path:
 
 
 def overlay_progress(project_dir: Path, run: RunRecord) -> RunRecord:
-    if run.status not in _ACTIVE:
+    evidence = run.status is RunStatus.REPORTING and run.stage == "report_evidence"
+    if run.status not in _ACTIVE and not evidence:
         return run
     try:
         payload = json.loads(_path(project_dir, run.run_id).read_text(encoding="utf-8"))
         if (payload.get("run_id") != run.run_id or payload.get("runtime_id") != run.runtime_id
             or payload.get("plan_id") != run.plan_id or payload.get("base_updated_at") != run.updated_at):
             return run
-        values = {key: payload[key] for key in _FIELDS}
         detail = payload.get("progress_detail")
+        if evidence:
+            timestamp = payload.get("updated_at")
+            if (payload.get("stage") != run.stage or payload.get("progress_percent") != run.progress_percent
+                    or not isinstance(detail, str) or not isinstance(timestamp, str)):
+                return run
+            # Only cosmetic counters and their observation time can be overlaid.
+            return replace(run, progress_detail=detail, heartbeat_at=timestamp, updated_at=timestamp)
+        values = {key: payload[key] for key in _FIELDS}
         values["progress_detail"] = detail if isinstance(detail, str) else None
         if (type(values["progress_percent"]) is not int or not 0 <= values["progress_percent"] <= 100
             or not isinstance(values["stage"], (str, type(None)))
             or not isinstance(values["updated_at"], str)):
             return run
         return replace(run, **values)
-    except (OSError, ValueError, KeyError, TypeError):
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
         # A missing/corrupt cosmetic update cannot change the business lifecycle.
         return run
 
@@ -55,7 +63,23 @@ def record_progress(project_dir: Path, run: RunRecord, event: WorkerEvent, now: 
     payload = {"run_id": run.run_id, "runtime_id": run.runtime_id, "plan_id": run.plan_id,
                "progress_detail": updated.progress_detail,
                "base_updated_at": run.updated_at, **{key: getattr(updated, key) for key in _FIELDS}}
-    path = _path(project_dir, run.run_id)
+    _write_progress(project_dir, run.run_id, payload)
+    return updated
+
+
+def record_evidence_detail(project_dir: Path, run: RunRecord, detail: str, now: str) -> RunRecord:
+    """Keep repeated counts out of the journal. Stage and percentage changes remain durable."""
+    if run.status is not RunStatus.REPORTING or run.stage != "report_evidence":
+        return run
+    _write_progress(project_dir, run.run_id, {
+        "run_id": run.run_id, "runtime_id": run.runtime_id, "plan_id": run.plan_id,
+        "base_updated_at": run.updated_at, "updated_at": now, "stage": run.stage,
+        "progress_percent": run.progress_percent, "progress_detail": detail,
+    })
+    return replace(run, progress_detail=detail, heartbeat_at=now, updated_at=now)
+
+
+def _write_progress(project_dir: Path, run_id: str, payload: dict) -> None:
+    path = _path(project_dir, run_id)
     path.parent.mkdir(parents=True, exist_ok=True)
     ManifestStore._write_atomic(path, (json.dumps(payload, ensure_ascii=False, allow_nan=False) + "\n").encode("utf-8"))
-    return updated

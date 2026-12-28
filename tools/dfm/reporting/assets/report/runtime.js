@@ -1354,7 +1354,7 @@
     for(const b of blocks)right.append(checkBlock(b.check||c.checks[b.index],c.number,b.index,b.texts));const notes=E('div','v g12'+(wide?' mt-a':''));notes.dataset.categoryNotes='true';const ci=cats.findIndex(x=>x.number===c.number);notes.append(interpretation(c.interpretation,true,['categories',ci,'interpretation','text']));if(c.manual_note)append(notes,E('div','b7 f13','本类人工备注'),editable(paragraph(c.manual_note),['categories',ci,'manual_note'],0,c.manual_note.length,'本类人工备注'));else if(ci>=0)notes.append(addEdit(['categories',ci,'manual_note'],'添加本类人工备注'));if(c.suppress_narrative)notes.replaceChildren();(wide?right:left).append(notes);if(other.length)(wide?notes:right).append(otherChecks(other,compactOther));return body;
   }
 
-  function splitCheck(source, category, index, width=WIDTH * 0.64 - 32, overrideTexts=null) {
+  function splitCheck(source, index, measureFragment, overrideTexts=null) {
     const base = { ...source },
       texts = [],
       dist = { ...(source.distribution || {}) },
@@ -1396,16 +1396,7 @@
       },
       texts: ts,
     });
-    const fits = (rs, ts) => {
-      const b = descriptor(rs, ts);
-      return (
-        measureElement(
-          checkBlock(b.check, category, index, b.texts),
-          width,
-        ) <=
-        BODY - 12
-      );
-    };
+    const fits = (rs, ts) => measureFragment(descriptor(rs, ts), out.length === 0) <= BODY - 12;
     const flush = () => {
       out.push(descriptor());
       currentRows = [];
@@ -1436,6 +1427,7 @@
           fits(currentRows, [...currentTexts, { label: t.label, text }]),
         );
         if (!part) {
+          if (!currentRows.length && !currentTexts.length) throw Error("检查块无法容纳正文");
           flush();
           continue;
         }
@@ -1547,12 +1539,10 @@
     // Continuation pages drop the whole-part image and narrative, packing check blocks
     // across TWO equal columns with "（续）" in the page header.
     const colWidth = (WIDTH - 28) / 2;
-    const measureCol = (colBlocks, colOther = [], compactOther=false) => {
-      const box = E('div', 'v ckcol g8');
-      for (const b of colBlocks) box.append(checkBlock(b.check || c.checks[b.index], c.number, b.index, b.texts));
-      if (colOther.length) box.append(otherChecks(colOther,compactOther));
-      return measureElement(box, colWidth);
-    };
+    // Measure the real grid, including the narrower chart and reference columns.
+    const measureCol = (items, other = [], compact = false) =>
+      measureElement(categoryContent(c, items, other, false, true, compact, items[0]?.col), WIDTH);
+    const measureContinuation = block => measureCol([block]);
     const firstBlocks = [];
     let spilled = [];
     for (let bi = 0; bi < blocks.length; bi++) {
@@ -1564,7 +1554,11 @@
           spilled = blocks.slice(bi);
           break;
         }
-        const frags = splitCheck(c.checks[b.index], c.number, b.index);
+        // Only the first fragment gets the model-page column. Fit all remaining
+        // rows and text directly in the two-column grid, before consuming them.
+        const frags = splitCheck(c.checks[b.index], b.index, (part, first) => first
+          ? measureElement(checkBlock(part.check, c.number, part.index, part.texts), WIDTH * 0.64 - 32)
+          : measureContinuation(part));
         firstBlocks.push(frags[0]);
         for (const f of frags.slice(1)) spilled.push(f);
         spilled.push(...blocks.slice(bi + 1));
@@ -1596,9 +1590,9 @@
       const expanded = [];
       for (const b of spilled) {
         if (b.check) { expanded.push(b); continue; }
-        const bh = measureElement(checkBlock(c.checks[b.index], c.number, b.index), colWidth);
+        const bh = measureContinuation(b);
         if (bh > BODY) {
-          expanded.push(...splitCheck(c.checks[b.index], c.number, b.index,colWidth));
+          expanded.push(...splitCheck(c.checks[b.index], b.index, measureContinuation));
         } else {
           expanded.push(b);
         }
@@ -1616,20 +1610,18 @@
         col0 = []; col1 = []; curCol = 0;
       };
       for (const b of expanded) {
+        const column = curCol === 0 ? col0 : col1;
+        if (measureCol([...column, b]) <= BODY) {
+          column.push(b);
+          continue;
+        }
+        if (!column.length || measureContinuation(b) > BODY) throw Error("检查块超出续页栏高");
         if (curCol === 0) {
-          if (measureCol([...col0, b]) <= BODY || !col0.length) {
-            col0.push(b);
-          } else {
-            curCol = 1;
-            col1.push(b);
-          }
+          curCol = 1;
+          col1.push(b);
         } else {
-          if (measureCol([...col1, b]) <= BODY || !col1.length) {
-            col1.push(b);
-          } else {
-            flushCont();
-            col0.push(b);
-          }
+          flushCont();
+          col0.push(b);
         }
       }
       if (col0.length || col1.length) flushCont();
@@ -1658,7 +1650,7 @@
         if(moved){
           if(last.continued&&!last.blocks.length)out.pop();
           pushNewCont();
-          const fragments=measureCol([moved])<=BODY?[moved]:splitCheck(moved.check||c.checks[moved.index],c.number,moved.index,colWidth,moved.texts);
+          const fragments=measureContinuation(moved)<=BODY?[moved]:splitCheck(moved.check||c.checks[moved.index],moved.index,measureContinuation,moved.texts);
           for(const fragment of fragments){
             if(last.blocks.length&&measureCol([...last.blocks,fragment])>BODY)pushNewCont();
             last.blocks.push({...fragment,col:0});
@@ -1716,7 +1708,14 @@
         wide,
       };
     }
-    out.forEach((descriptor,i)=>descriptor.narrative=i?{interpretation:{},manual_note:'',suppress_narrative:true}:{interpretation:c.interpretation,manual_note:c.manual_note});
+    out.forEach((descriptor,i)=>{
+      descriptor.narrative=i?{interpretation:{},manual_note:'',suppress_narrative:true}:{interpretation:c.interpretation,manual_note:c.manual_note};
+      // The next block may be in the other column on the very same page.
+      // Only the last piece on a page can promise a link to a later page.
+      descriptor.blocks.forEach((block,j)=>{
+        if (block.check && descriptor.blocks[j+1]?.index === block.index) block.check.continues_on_next_page = false;
+      });
+    });
     return out.concat(extra);
   }
   function gapTable(rows){const table=E('table','tbl gap-table'),cols=E('colgroup'),thead=E('thead'),h=E('tr');[11,21,18,30,20].forEach(width=>{const col=E('col');col.style.width=width+'%';cols.append(col);});table.append(cols);['类型','检查','部位','原因','下一步'].forEach(t=>h.append(E('th','',t)));thead.append(h);table.append(thead);const body=E('tbody');rows.forEach(r=>{const tr=E('tr');if(r.number!==undefined)tr.dataset.gapGroup=r.number;tr.append(append(E('td'),E('span','st ind',r.kind_label||labelState(r.status))));[r.check_name,r.part_name||'整件',r.reason,r.next_step].forEach(t=>tr.append(E('td','',t||'—')));body.append(tr);});table.append(body);return table;}

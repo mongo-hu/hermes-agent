@@ -437,3 +437,35 @@ def test_start_report_inherits_run_listener_and_attaches_late_listener(managed_c
         assert owner._listeners.get(owner._report_job_key(run_id)) is late_cb
     finally:
         owner.shutdown()
+
+
+@pytest.mark.parametrize("recovering", [False, True])
+def test_fact_evidence_detail_updates_without_moving_percentage_and_clears(managed_case, monkeypatch, recovering):
+    manager, store, project, run_id = _ready(managed_case)
+    if recovering:
+        manager._advance_stage(project, run_id, "report_layout", 96)
+    seen = []
+
+    def build(project_dir, run, source, **kw):
+        kw["on_progress"]("report_evidence", 94)
+        before = store.load().revision
+        for page in range(1, 41):
+            kw["on_evidence_detail"]("report_evidence", 94, f"定位页 {page} 页")
+            state = manager.progress(project, run_id)
+            assert state.progress_detail == f"定位页 {page} 页"
+            if page in (1, 2):
+                seen.append((state.stage, state.progress_percent, state.progress_detail))
+        assert manager.status(project, run_id).progress_detail == "定位页 40 页"
+        assert store.load().revision == before
+        kw["on_evidence_detail"]("report_evidence", 95, "定位完成")
+        assert store.load().revision == before + (0 if recovering else 1)
+        assert manager.status(project, run_id).progress_detail == "定位完成"
+        kw["on_progress"]("report_layout", 96)
+        assert manager.status(project, run_id).progress_detail is None
+        return _candidate(project_dir, run, source)
+
+    monkeypatch.setattr("tools.dfm.runtime.jobs.generate_fact_candidate", build)
+    manager._execute_report(project, run_id, None, CancellationToken(), recovering=recovering)
+    assert manager.status(project, run_id).status is RunStatus.SUCCEEDED
+    floor = 96 if recovering else 94
+    assert seen == [("report_evidence", floor, "定位页 1 页"), ("report_evidence", floor, "定位页 2 页")]

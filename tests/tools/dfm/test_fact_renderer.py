@@ -2,12 +2,77 @@
 from __future__ import annotations
 
 from copy import deepcopy
+import hashlib
 import json
 from pathlib import Path
 
 import pytest
 
 from tools.dfm.reporting.fact_renderer import _validate_public_document, render_fact_document
+
+
+def test_offline_report_transfer_and_audit_are_scoped_to_one_page(tmp_path, monkeypatch):
+    from playwright.sync_api import Download, Locator, sync_playwright
+    from tools.dfm.reporting.fact_renderer import _delivery_bytes, _load_composed, VISIBLE_TEXT_SCRIPT
+
+    html = """<!doctype html><meta charset="utf-8"><style>
+        .dark .group {visibility:hidden} .dark .restore {visibility:visible}
+        .hidden {opacity:0}
+        </style><div id="reportPages"><div class="stage">
+        <details><summary>标题<b>摘要</b></summary><span>折叠正文</span></details>
+        <div class="hidden"><b>透明</b></div>
+        <div class="group">浅色<b class="restore">始终显示</b></div></div>
+        <div class="stage">第二页</div></div><script>window.loaded=true;</script>"""
+    transfer = tmp_path / "private"
+    transfer.mkdir()
+    data = "中文\r\n🙂" * 1024
+    digest = hashlib.sha256(data.encode()).hexdigest()
+
+    def unavailable(*args, **kwargs):
+        raise PermissionError("Restricted browser profile")
+
+    def stage(page, expected=digest):
+        page.evaluate("""([text, digest]) => {
+            window.__dfmDelivery=text;
+            window.reportRuntime={editor:{digest:async () => digest}};
+        }""", [data, expected])
+
+    with sync_playwright() as p:
+        browser = p.chromium.launch(headless=True, downloads_path=transfer)
+        try:
+            context = browser.new_context(service_workers="block", offline=True)
+            context.add_init_script("window.__DFM_HEADLESS_RENDER__ = true;")
+            context.route("**/*", lambda route: route.abort())
+            page = context.new_page()
+            _load_composed(page, html.encode(), transfer)
+            assert page.url == "https://dfm-report.invalid/"
+            assert page.evaluate("window.isSecureContext && !!crypto.subtle && !navigator.onLine")
+            assert page.evaluate("window.loaded && window.__DFM_HEADLESS_RENDER__ && !document.querySelector('input')")
+            assert not (transfer / "input.tmp").exists()
+            light = page.evaluate(VISIBLE_TEXT_SCRIPT)
+            assert "标题" in light["text"] and "摘要" in light["text"] and "浅色" in light["text"]
+            assert "透明" not in light["text"] and "折叠正文" not in light["text"]
+            assert light["blocks"][-1]["page"] == 2
+            page.evaluate("document.body.className='dark'")
+            dark = page.evaluate(VISIBLE_TEXT_SCRIPT)
+            assert "浅色" not in dark["text"] and "始终显示" in dark["text"]
+
+            stage(page)
+            assert _delivery_bytes(page, transfer) == data.encode()
+            assert page.evaluate("!window.__dfmURL && !window.__dfmDelivery")
+            stage(page, "0" * 64)
+            with pytest.raises(ValueError, match="bytes changed"):
+                _delivery_bytes(page, transfer)
+
+            # Unavailable temp files may use the original in-memory path.
+            monkeypatch.setattr(Locator, "set_input_files", unavailable)
+            monkeypatch.setattr(Download, "path", unavailable)
+            _load_composed(page, html.encode(), transfer)
+            assert page.evaluate(VISIBLE_TEXT_SCRIPT) == light
+            stage(page)
+            assert _delivery_bytes(page, transfer) == data.encode()
+        finally:
+            browser.close()
 
 
 def public_document(count: int = 1) -> dict:
@@ -686,6 +751,48 @@ def test_script_like_public_text_stays_text_after_reopen(tmp_path: Path) -> None
             assert page.evaluate("window.printThemeSeen") == "dark"
             assert page.locator("html").get_attribute("data-theme") == "light"
             assert page.locator("#readiness").inner_text() == before_status
+        finally:
+            browser.close()
+
+
+def test_category_check_reflows_after_the_wide_first_column(tmp_path: Path) -> None:
+    """Long first checks move from 64% width into narrower two-column pages."""
+    from playwright.sync_api import sync_playwright
+
+    doc = public_document()
+    category = doc["categories"][0]
+    category["other_checks"] = []
+    check = category["checks"][0]
+    check["rule_explanation"] = "孔壁过薄会影响充填和强度，请结合局部壁厚及开孔方向调整结构。" * 96
+    check["rule_advice"] = "建议加厚开孔周边，保持壁厚平缓过渡。" * 32
+    result = render_fact_document(doc, tmp_path / "column-flow")
+    layout = json.loads((result["html"].parent / "render-verification.json").read_bytes())["layout_audit"]
+    plan = json.loads(result["page_plan"].read_bytes())
+    pages = [(i, p) for i, p in enumerate(plan["pages"], 1) if p["kind"] == "category" and p["category"] == 0]
+    assert len(pages) >= 2 and not pages[0][1]["continued"]
+    assert all(p["continued"] for _, p in pages[1:])
+    assert any(b["col"] == 1 for _, p in pages[1:] for b in p["blocks"])
+    fragments = [row for _, p in pages for b in p["blocks"] for row in b["texts"]]
+    for label, field in [("规则说明", "rule_explanation"), ("规则建议", "rule_advice")]:
+        assert "".join(row["text"] for row in fragments if row["label"] == label) == check[field]
+    for n, _ in pages:
+        audits = [row for row in layout if row["page"] == n]
+        assert {row["theme"] for row in audits} == {"light", "dark"}
+        assert all(not row["overflow"] and not row["small"] for row in audits)
+    with sync_playwright() as pw:
+        browser = pw.chromium.launch(headless=True)
+        try:
+            page = browser.new_page(viewport={"width": 1280, "height": 900})
+            page.goto(result["html"].as_uri())
+            page.wait_for_function("window.reportRuntime?.ready")
+            for i, (n, _) in enumerate(pages):
+                links = page.locator(f"#report-page-{n} .check-continuation")
+                if i + 1 == len(pages):
+                    assert links.count() == 0
+                else:
+                    assert links.count() == 1
+                    assert links.get_attribute("href") == f"#report-page-{pages[i+1][0]}"
+                    assert links.evaluate("a => a.closest('.ck') === [...a.closest('.stage').querySelectorAll('.ck')].at(-1)")
         finally:
             browser.close()
 

@@ -248,9 +248,10 @@ def test_completed_report_is_presented_from_artifacts_without_llm_turn(tmp_path,
 @pytest.mark.parametrize("code,message", [
     ("geometry_operation_timeout", "几何测量等待超时（时限 900 秒）。"),
     ("report_fact_timeout", "事实报告构建超时（时限 37 秒）。"),
+    ("invalid_brep", "Private model diagnostics must not be promoted."),
     ("geometry_protocol_invalid", "Internal diagnostics must not be promoted."),
 ])
-def test_only_dfm_timeouts_reach_viewer_message(tmp_path, monkeypatch, server, code, message):
+def test_only_known_dfm_failures_reach_viewer_message(tmp_path, monkeypatch, server, code, message):
     from tools.dfm.contracts import RunRecord, RunStatus
     from tools.dfm.project.workspace import DFMWorkspace
     from tools.dfm.service import DFMService
@@ -272,9 +273,14 @@ def test_only_dfm_timeouts_reach_viewer_message(tmp_path, monkeypatch, server, c
         assert (event, sid, payload["status"], payload["is_error"]) == ("tool.complete", "sid", "failed", True)
         assert payload["project_id"] == project.project_id and payload["run_id"] == "run-timeout"
         assert "dfm_timeout_code" not in payload
+        assert "dfm_failure_code" not in payload
         if code == "geometry_protocol_invalid":
             assert "message" not in payload and message not in str(payload)
             assert payload["preview"].startswith("DFM failed:")
+        elif code == "invalid_brep":
+            assert message not in str(payload)
+            assert payload["message"] == payload["preview"] == payload["text"]
+            assert "CAD" in payload["message"] and "STEP" in payload["message"]
         else:
             assert payload["message"] == payload["preview"] == payload["text"] == message
     finally:

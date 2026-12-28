@@ -88,32 +88,39 @@ def scan_visible_text(text: str, *, allowed_public_labels: Iterable[str] = ()) -
 # count; payload scripts, hidden controls and password values do not. Local SVG
 # references are followed only from a displayed <use>, never by scanning defs.
 VISIBLE_TEXT_SCRIPT = r"""() => {
+  // Snapshot only this scan. Themes, edits and print mode can all change visibility.
+  const blockedState = new WeakMap();
+  const firstSummary = details => [...details.children].find(child=>child.tagName==='SUMMARY');
   const blocked = element => {
-    if (!element || element.closest('script,style,template,noscript')) return true;
-    for (let node=element; node && node.nodeType===1; node=node.parentElement) {
-      const style=getComputedStyle(node);
-      if (style.display==='none' || Number(style.opacity)===0 || style.contentVisibility==='hidden') return true;
-      if (node.tagName==='DETAILS' && !node.open) {
-        const summary=[...node.children].find(child=>child.tagName==='SUMMARY');
-        if (!summary || (element!==node && !summary.contains(element))) return true;
-      }
+    if (!element) return true;
+    if (blockedState.has(element)) return blockedState.get(element);
+    const parent=element.parentElement;
+    let hidden=element.matches('script,style,template,noscript') ||
+      Boolean(parent && blocked(parent)) ||
+      Boolean(parent && parent.tagName==='DETAILS' && !parent.open && firstSummary(parent)!==element) ||
+      Boolean(element.tagName==='DETAILS' && !element.open && !firstSummary(element));
+    if (!hidden) {
+      const style=getComputedStyle(element);
+      hidden=style.display==='none' || Number(style.opacity)===0 || style.contentVisibility==='hidden';
     }
-    return false;
+    blockedState.set(element,hidden);
+    return hidden;
   };
   const visible = element => {
-    if (blocked(element) || !element.getClientRects().length) return false;
+    if (!element.getClientRects().length) return false;
     // Visibility is inherited but a child can explicitly restore visibility.
     const style=getComputedStyle(element);
     return style.visibility!=='hidden' && style.visibility!=='collapse';
   };
   const blocks=[];
+  const stageNumbers = new Map([...document.querySelectorAll('#reportPages>.stage')].map((e,i)=>[e,i+1]));
   const record = (element,text,tag) => {
     if (text===undefined || text===null) return;
     text=String(text);
     if (!text || !text.trim()) return;
     const stage=element.closest('[data-page-kind],.stage');
     blocks.push({text, page:stage?.dataset.pageNumber ||
-      (stage ? [...document.querySelectorAll('#reportPages>.stage')].indexOf(stage)+1 : 0),
+      (stageNumbers.get(stage) || 0),
       tag:tag || element.tagName.toLowerCase()});
   };
   const pseudoText = (element,pseudo) => {

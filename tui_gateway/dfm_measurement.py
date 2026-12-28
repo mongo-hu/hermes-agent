@@ -98,7 +98,7 @@ def measurement(session, sessions, params, *, cancel, session_current):
             run = overlay_progress(service.workspace.project_dir(project_id), summary)
             result["progress"] = {
                 "status": run.status.value, "stage": run.stage, "percent": run.progress_percent,
-                "progress_detail": run.progress_detail if run.status is RunStatus.RUNNING else None,
+                "progress_detail": run.progress_detail if run.status in (RunStatus.RUNNING, RunStatus.REPORTING) else None,
                 "run_created_at": run.created_at, "run_updated_at": run.updated_at,
             }
         with session["history_lock"]:

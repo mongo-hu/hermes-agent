@@ -177,8 +177,10 @@ describe('DFM workbench', () => {
     expect(screen.getByText('本次运行 0分45秒')).toBeTruthy()
     act(() => { vi.advanceTimersByTime(20000) })
     expect(screen.getByText('本次运行 1分05秒')).toBeTruthy()
-    act(() => $dfmReportProgressMap.set({ 'stored-1': { ...progress, status: 'reporting', stage: 'report_evidence', percent: 93 } }))
+    act(() => $dfmReportProgressMap.set({ 'stored-1': { ...progress, status: 'reporting', stage: 'report_evidence', percent: 93,
+      detail: '证据图 86 张 · 定位页 31 页 · 悬浮层 418 个 · 本组第 3/7 页' } }))
     expect(screen.getByText(/渲染定位证据图/)).toBeTruthy()
+    expect(screen.getByText(/定位页 31 页 · 悬浮层 418 个/)).toBeTruthy()
     expect(screen.getByRole('progressbar').getAttribute('value')).toBe('93')
     expect(screen.getByText('本次运行 1分05秒')).toBeTruthy()
     act(() => $dfmReportProgressMap.set({}))

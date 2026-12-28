@@ -17,7 +17,7 @@ from uuid import uuid4
 from ..contracts import ArtifactRecord, RunRecord
 from ..errors import DFMError
 from .bounded_process import BoundedProcessCancelled, run_bounded
-from .report_input import read_report_input
+from .report_input import ValidatedReportInput, read_report_input, recheck_render_input
 
 
 FACT_KINDS = {"html": "report_fact_html", "pdf": "report_fact_pdf", "page_plan": "dfm_report_pages"}
@@ -32,7 +32,11 @@ SOURCE_FAILURE_CODES = frozenset({"report_input_invalid", "report_candidate_inva
 _MEDIA = {"html": "text/html", "pdf": "application/pdf", "page_plan": "application/json"}
 _CHILD_BOOTSTRAP = """import contextlib,json,sys
 r=json.load(sys.stdin)
-sys.path[:0]=r.pop('python_path')
+# -I starts with the interpreter's own paths. Keep its standard library
+# ahead of application dependencies, even when a launcher prepends helpers.
+paths=r.pop('python_path')
+site=next((i for i,p in enumerate(sys.path) if p.endswith(('site-packages','dist-packages'))),len(sys.path))
+sys.path[site:site]=[p for p in paths if p not in sys.path]
 # Optional geometry/PDF dependencies may print import diagnostics. Keep them
 # out of the single JSON control message, without ignoring malformed output.
 with contextlib.redirect_stdout(sys.stderr):
@@ -45,6 +49,17 @@ with contextlib.redirect_stdout(sys.stderr):
         result={'error': {'code': getattr(exc,'code','report_fact_failed')}}
 print(json.dumps(result,ensure_ascii=True))
 """
+
+
+def _renderer_paths() -> list[str]:
+    """Retain explicit package roots, never the implicit launch directory."""
+    root = Path(__file__).resolve().parents[3]
+    cwd = Path.cwd().resolve()
+    paths = [str(root)]
+    for entry in sys.path:
+        if entry and Path(entry).is_absolute() and Path(entry).resolve() not in (cwd, root):
+            paths.append(entry)
+    return paths
 
 
 def input_identity(artifact: ArtifactRecord) -> str:
@@ -102,13 +117,13 @@ def build_in_process(request: dict) -> dict:
     if progress_file is not None and not progress_file.is_relative_to(allowed.resolve()):
         progress_file = None
 
-    def report_progress(stage: str, percent: int) -> None:
+    def report_progress(stage: str, percent: int, detail: str = "") -> None:
         if progress_file is None:
             return
         try:
             progress_file.parent.mkdir(parents=True, exist_ok=True)
             tmp = progress_file.with_suffix(".tmp")
-            tmp.write_text(json.dumps({"stage": stage, "percent": int(percent)}), encoding="utf-8")
+            tmp.write_text(json.dumps({"stage": stage, "percent": int(percent), "detail": detail}), encoding="utf-8")
             tmp.replace(progress_file)
         except OSError:
             pass
@@ -124,7 +139,13 @@ def build_in_process(request: dict) -> dict:
             raise DFMError("report_candidate_invalid", "AI解读的事实来源已损坏。")
         return json.loads(raw)
 
-    payload = read_report_input(project_dir, artifact)
+    if request.get("validated_input") == artifact.sha256 and artifact.sha256:
+        payload = recheck_render_input(
+            project_dir, artifact,
+            need_payload=request.get("interpretation") is None and request.get("fallback_status") not in FALLBACK_KINDS,
+        )
+    else:
+        payload = read_report_input(project_dir, artifact)
     output_dir.mkdir(parents=True, exist_ok=False)
     include_black_pdf = bool(request.get("include_black_pdf", False))
     fallback_status = request.get("fallback_status")
@@ -150,6 +171,7 @@ def build_in_process(request: dict) -> dict:
         document, evidence_files = populate_fact_evidence(
             project_dir, payload, projection, output_dir, include_viewer=True,
             progress_callback=report_progress,
+            on_detail=lambda pct, message: report_progress("report_evidence", pct, message),
         )
         document_path = output_dir / "report_document.json"
         document_path.write_text(json.dumps(document, ensure_ascii=False, allow_nan=False), encoding="utf-8")
@@ -175,16 +197,21 @@ def generate_fact_candidate(project_dir: Path, run: RunRecord, input_artifact: A
                             interpretation: dict | None = None,
                             base_document: ArtifactRecord | None = None,
                             fallback_status: str | None = None,
-                            on_progress=None) -> list[ArtifactRecord]:
+                            validated: ValidatedReportInput | None = None,
+                            on_progress=None, on_evidence_detail=None) -> list[ArtifactRecord]:
     """Validate fixed inputs and build facts; no AI or mutable report state file."""
-    read_report_input(project_dir, input_artifact, run=run)
+    if validated is None:
+        read_report_input(project_dir, input_artifact, run=run)
+    else:
+        validated.recheck(project_dir, input_artifact, run)
     cancellation.raise_if_cancelled()
     remaining = deadline - time.monotonic()
     if remaining <= 0:
         raise DFMError("report_fact_timeout", "事实报告构建超出运行时限。")
     output_dir = project_dir / "runs" / run.run_id / "artifacts" / "report_candidates" / uuid4().hex
     request = {"project_dir": str(project_dir.resolve()), "output_dir": str(output_dir.resolve()),
-               "input": input_artifact.to_dict(), "python_path": sys.path, "ai_enabled": ai_enabled}
+               "input": input_artifact.to_dict(), "python_path": _renderer_paths(), "ai_enabled": ai_enabled}
+    request["validated_input"] = input_artifact.sha256
     # Private renderer process option only. Do not persist it in the report input or run.
     if geometry_executable:
         request["geometry_executable"] = geometry_executable
@@ -210,9 +237,15 @@ def generate_fact_candidate(project_dir: Path, run: RunRecord, input_artifact: A
                 data = json.loads(progress_file.read_text(encoding="utf-8"))
                 stage = data.get("stage")
                 percent = data.get("percent")
-                if isinstance(stage, str) and isinstance(percent, int) and (stage, percent) != last_sent[0]:
-                    last_sent[0] = (stage, percent)
-                    on_progress(stage, percent)
+                detail = data.get("detail")
+                if not isinstance(detail, str) or stage != "report_evidence" or on_evidence_detail is None:
+                    detail = ""
+                if isinstance(stage, str) and isinstance(percent, int) and (stage, percent, detail) != last_sent[0]:
+                    last_sent[0] = (stage, percent, detail)
+                    if detail:
+                        on_evidence_detail(stage, percent, detail)
+                    else:
+                        on_progress(stage, percent)
             except (OSError, ValueError, TypeError):
                 pass
 
@@ -220,7 +253,7 @@ def generate_fact_candidate(project_dir: Path, run: RunRecord, input_artifact: A
     # Waiting for stdin is deliberate: Windows Job membership is installed
     # before this worker can start font tools or any browser descendants.
     try:
-        result = run_bounded([sys.executable, "-c", _CHILD_BOOTSTRAP],
+        result = run_bounded([sys.executable, "-I", "-c", _CHILD_BOOTSTRAP],
                              input=json.dumps(request, ensure_ascii=True), timeout=remaining,
                              cancelled=lambda: cancellation.is_cancelled, **run_kwargs)
     except subprocess.TimeoutExpired as exc:

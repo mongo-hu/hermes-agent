@@ -51,6 +51,19 @@ _RECOVERABLE_SNAPSHOT_METHODS = frozenset({
 _ASYNC_SNAPSHOT_METHODS = frozenset({"features.discover", "forming_scopes.analyze"})
 
 
+INVALID_BREP_GUIDANCE = (
+    "无法打开模型，分析需要一个有效的封闭实体。"
+    "请在 CAD 中检查并修复开口、自交或无效面。若有多个实体，请只保留待分析的零件，"
+    "重新导出单个实体的 STEP 文件后再试。"
+)
+
+
+def _geometry_failure(code: str, message: str, details: dict) -> DFMError:
+    if code == "invalid_brep":
+        message = INVALID_BREP_GUIDANCE
+    return DFMError(code, message, details)
+
+
 def validate_geometry_backend(capability: Mapping[str, Any]) -> None:
     """Reject incompatible Worker builds before accepting or replaying snapshots."""
     if capability.get("schema_bundle_version") != SESSION_SCHEMA_BUNDLE_VERSION:
@@ -439,7 +452,7 @@ class GeometrySession:
         if isinstance(error, Mapping):
             data = error.get("data")
             details = dict(data) if isinstance(data, Mapping) else {}
-            raise DFMError(
+            raise _geometry_failure(
                 str(details.pop("code", "geometry_worker_error")),
                 str(
                     details.pop(
@@ -575,7 +588,7 @@ class GeometrySession:
                     error = status.get("error")
                     if state == "cancelled":
                         raise DFMError("run_cancelled", "The DFM run was cancelled.")
-                    raise DFMError(
+                    raise _geometry_failure(
                         str(
                             error.get("code")
                             if isinstance(error, Mapping)

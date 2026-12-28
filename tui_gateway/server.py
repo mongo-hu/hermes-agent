@@ -3910,7 +3910,8 @@ def _on_tool_progress(
         # promote arbitrary tool previews or internal diagnostics into it.
         if (event_type == "background.tool.complete" and name == "dfm_analysis"
                 and payload.get("status") == "failed"
-                and _kwargs.get("dfm_timeout_code") in ("geometry_operation_timeout", "report_fact_timeout")):
+                and (_kwargs.get("dfm_timeout_code") in ("geometry_operation_timeout", "report_fact_timeout")
+                     or _kwargs.get("dfm_failure_code") == "invalid_brep")):
             payload["message"] = payload["preview"]
         _emit(
             "tool.complete" if event_type == "background.tool.complete" else "tool.progress",
