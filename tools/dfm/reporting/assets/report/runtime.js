@@ -128,6 +128,12 @@
     else append(x,h,paragraph(category?'本类未生成 AI 解读':data?.status==='failed'?'本报告不含 AI 解读（生成失败）':data?.status==='timeout'?'本报告不含 AI 解读（未在时限内生成）':'本报告不含 AI 解读（未启用）','f12 i2'));return x;
   }
 
+  function pageIdentity() {
+    const identity=append(E('span'),document.createTextNode(R.display_name+'　'),E('span','num',R.public_id));
+    if(R.local_revision)append(identity,document.createTextNode('　本地修订\u00a0'),E('span','num',R.local_revision));
+    return identity;
+  }
+
   function page(kind,heading,eyebrow,content,meta={}) {
     const stage=E('section','stage'),rp=E('div','rp'+(kind==='category'?' catp'+(meta.wide?' wide':''):''));stage.dataset.pageKind=kind;stage.append(rp);
     if(kind==='cover')rp.append(content);else{
@@ -136,7 +142,7 @@
       if(kind==='overview'){const seg=E('span','seg');seg.id='ovView';seg.setAttribute('role','group');seg.setAttribute('aria-label','检查矩阵分组方式');for(const[v,label]of[['cat','按风险类别'],['st','按判定状态']]){const opt=E('span',v==='cat'?'on':'',label);opt.dataset.v=v;opt.setAttribute('role','button');opt.tabIndex=0;opt.setAttribute('aria-pressed',v==='cat'?'true':'false');seg.append(opt);}rh.append(append(E('div','h g8 ac ctl'),seg));}
       if(kind==='issues'){const b=E('button','btn ctl','卡片环');b.type='button';b.dataset.deckEntry='page';b.disabled=true;b.title='下一阶段提供';b.setAttribute('aria-label','卡片环，下一阶段提供');rh.append(append(E('span','h ac g8 ctl'),b,E('span','f11 i3','下一阶段提供')));}
       content.classList.add('bd','report-body');
-      const identity=append(E('span'),document.createTextNode(R.display_name+'　'),E('span','num',R.public_id));if(R.local_revision)append(identity,document.createTextNode('　本地修订\u00a0'),E('span','num',R.local_revision));
+      const identity=pageIdentity();
       append(rp,rh,content,append(E('div','rf'),identity,E('span','pgn','')));
     }return stage;
   }
@@ -162,7 +168,7 @@
   function finite(x) {
     return typeof x === "number" && Number.isFinite(x);
   }
-  function syncCharts(root) {
+  function normalizeQuantities(root) {
     const quantities=document.createTreeWalker(root,NodeFilter.SHOW_TEXT);
     while(quantities.nextNode()){
       const n=quantities.currentNode;
@@ -170,6 +176,9 @@
       const text=n.data.replace(/(\d)[ \u00a0]*(?=处|项|个|条|次|页|张)/gu,'$1\u00a0');
       if(text!==n.data)n.data=text;
     }
+  }
+  function syncCharts(root) {
+    normalizeQuantities(root);
     for(const head of root.querySelectorAll('.card-head')){
       const name=head.querySelector('.card-check-name');if(!name)continue;
       const style=getComputedStyle(name),line=parseFloat(style.lineHeight)||parseFloat(style.fontSize)*1.55,
@@ -2235,6 +2244,7 @@
     );
     plan.gap_group_pages=Object.fromEntries([...byGap].map(([n,p])=>[n,p+1]));
   }
+  const imageStats={attempted:0,retried:0,bitmapChecks:0};
   let imageTask, generation=0;
   // Hidden tabs may suspend frames. Bound each yield, not the decode itself.
   const painted=()=>new Promise(done=>{
@@ -2249,6 +2259,7 @@
       if(i && !printing && images.length>40)await painted();
       if(owner!==generation)return;
       const batch=images.slice(i,i+size);
+      imageStats.attempted+=batch.length;
       const results=await Promise.allSettled(batch.map(async img=>img.decode()));
       for(const [j,result] of results.entries()){
         if(result.status==='fulfilled')continue;
@@ -2256,11 +2267,13 @@
         await painted();
         if(owner!==generation)return;
         const img=batch[j];
+        imageStats.retried++;
         try{await img.decode();}
         catch{
           if(owner!==generation)return;
           // A hidden tab may not release compositor bitmaps. Decode the same
           // image independently and immediately release the temporary bitmap.
+          imageStats.bitmapChecks++;
           try{(await createImageBitmap(img)).close();}
           catch{
             if(owner!==generation)return;
@@ -2311,13 +2324,31 @@
       if (button && id==='print') button.textContent='无法导出 PDF';
     }
   }
+  // Pagination measures each candidate in both themes. Hide the existing pages
+  // for this synchronous pass so those theme switches only lay out the probes.
+  function measurePlan(calculate) {
+    const style=host.getAttribute('style'), theme=document.documentElement.dataset.theme;
+    const spacer=document.createElement('div'), left=host.scrollLeft;
+    spacer.style.height=host.getBoundingClientRect().height+'px';
+    host.before(spacer);
+    host.style.setProperty('display','none','important');
+    try { return calculate(); }
+    finally {
+      if(style===null)host.removeAttribute('style');
+      else host.setAttribute('style',style);
+      if(theme===undefined)delete document.documentElement.dataset.theme;
+      else document.documentElement.dataset.theme=theme;
+      spacer.remove();
+      if(left)host.scrollLeft=left;
+    }
+  }
   async function ready(reflow=false,onMounted=null) {
     const previousTheme=document.documentElement.dataset.theme;
     window.reportRuntime.ready=false;
     if(reflow)warnings.length=0;
     await Promise.all([...document.fonts].map((f) => f.load()));
     await document.fonts.ready;
-    plan = (!reflow && supplied) || buildPlan();
+    plan = reflow ? measurePlan(buildPlan) : supplied || buildPlan();
     pages = plan.pages.map(renderPage);
     host.replaceChildren(...pages);
     // Match white after CSSOM normalizes #fff.
@@ -2358,6 +2389,53 @@
     if(window.reportRuntime.cardRing)window.reportRuntime.cardRing.refresh();
     if(window.reportRuntime.viewer)window.reportRuntime.viewer.refresh();
     if(window.reportRuntime.editor?.locked&&printEl){printEl.disabled=true;printEl.textContent="导出 PDF";}
+  }
+
+  // Only the editor calls this after flushing all text. Revision metadata
+  // participates in cover fitting and summary pagination, never card layout.
+  // Reuse a plan only if those measured descriptors still match exactly.
+  function refreshRevision() {
+    const coverPage=pages[0], column=coverPage?.querySelector('.cover-column');
+    if(!column || !plan.cover || !window.reportRuntime.ready || pages.length!==plan.pages.length)return false;
+    const revisionCover=cover();
+    const summary=plan.pages.filter(p=>p.kind==='summary');
+    const matches=measurePlan(()=>JSON.stringify(fitCover(revisionCover))===JSON.stringify(plan.cover)
+      && JSON.stringify(summaryPages())===JSON.stringify(summary));
+    if(!matches)return false;
+    const updates=[];
+    for(const [index,stage] of pages.entries()){
+      const descriptor=plan.pages[index];
+      if(descriptor.kind==='cover')continue;
+      const identity=stage.querySelector('.rf > span:first-child');
+      if(!identity)return false;
+      if(descriptor.kind==='issue-map'){
+        // Issue maps use a plain-text suffix, unlike numbered page footers.
+        const copy=identity.cloneNode(true);
+        const number=copy.querySelector('.num');
+        if(!number)return false;
+        while(number.nextSibling)number.nextSibling.remove();
+        if(R.local_revision)copy.append(document.createTextNode('　本地修订 '+R.local_revision));
+        updates.push([identity,copy]);
+      }else updates.push([identity,pageIdentity()]);
+      if(descriptor.kind==='summary'){
+        const old=stage.querySelector('[data-summary-record]');
+        const next=summaryContent(descriptor.content).querySelector('[data-summary-record]');
+        if(!old||!next)return false;
+        updates.push([old,next]);
+      }
+    }
+    const fields=column.querySelector('.cover-fields');
+    const next=revisionCover.querySelector('.cover-fields')?.nextElementSibling;
+    const previous=fields?.nextElementSibling;
+    if(!fields||fields.parentElement!==column||!!R.local_revision!==!!next)return false;
+    if(previous&&(!previous.matches('div.f12.i2')||previous.nextElementSibling))return false;
+    for(const [old,replacement] of updates){
+      normalizeQuantities(replacement);
+      old.replaceWith(replacement);
+    }
+    previous?.remove();
+    if(next){normalizeQuantities(next);fields.after(next);}
+    return true;
   }
 
   function scrollToPageNumber(n) {
@@ -2484,10 +2562,11 @@
     ready: false,
     error: null,
     document:D,host,
-    createCardBack,
+    createCardBack,refreshRevision,
     scrollToPage: scrollToPageNumber,
     jumpToIssue,
     repaginate:onMounted=>ready(true,onMounted),
+    get imageStats(){return {...imageStats};},
     setTheme: (dark,mounting=false) => {
       dark = dark === true || dark === 'dark' || dark === 'black';
       document.documentElement.dataset.theme = dark ? "dark" : "light";

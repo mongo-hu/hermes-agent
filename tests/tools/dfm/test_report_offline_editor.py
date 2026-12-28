@@ -96,6 +96,8 @@ def test_retries_a_transient_decode_failure_before_unlocking_delivery(offline_pa
 def test_bitmap_fallback_validates_the_same_image_and_releases_it(offline_page):
     page = offline_page
     page.evaluate("""async () => {
+        await reportRuntime.waitForImages();
+        window.statsBefore = reportRuntime.imageStats;
         const bitmap = window.createImageBitmap;
         window.checks = [];
         await reportRuntime.repaginate(() => {
@@ -114,6 +116,11 @@ def test_bitmap_fallback_validates_the_same_image_and_releases_it(offline_page):
         window.createImageBitmap = bitmap;
     }""")
     assert page.evaluate("window.checks") == ["decode", "decode", 60, 40, 0]
+    assert page.evaluate("""() => {
+        const {attempted, retried, bitmapChecks} = reportRuntime.imageStats;
+        return attempted > statsBefore.attempted && retried === statsBefore.retried + 1 &&
+            bitmapChecks === statsBefore.bitmapChecks + 1;
+    }""")
     assert page.evaluate("reportRuntime.ready && !reportRuntime.error")
     assert page.locator("#print").is_enabled()
 
@@ -168,6 +175,124 @@ def test_new_theme_waits_for_its_own_images(offline_page):
     page.evaluate("reportRuntime.preparePrint(true)")
     assert "图片无法读取" in page.evaluate("reportRuntime.waitForImages().then(() => '', e => e.message)")
     assert page.locator("#print").is_disabled()
+
+
+def test_revision_only_save_matches_full_pagination(offline_page):
+    page = offline_page
+    # Include a location map, whose footer uses a plain text revision suffix.
+    page.evaluate("""async () => {
+        const rt = reportRuntime, doc = rt.document;
+        doc.report.display_name = '12个孔支架';
+        doc.report.ruleset_label = '第2次检查';
+        doc.evidence.push({...doc.evidence[0], location_kind:'issue_map', issue_numbers:[1]});
+        doc.issues[0].image_index = doc.evidence.length - 1;
+        await rt.repaginate();
+        rt.setTheme(true);
+    }""")
+    page.locator('[data-edit-label="人工备注"]').first.fill("保留所有文字。")
+    page.evaluate("reportRuntime.editor.flush()")
+    result = page.evaluate("""async () => {
+        const rt = reportRuntime, stages = () => [...rt.host.querySelectorAll('.stage')];
+        const before = stages(), stats = rt.imageStats, saved = await rt.editor.prepareSave();
+        const html = new DOMParser().parseFromString(saved.html, 'text/html');
+        const content = id => JSON.parse(html.getElementById(id).textContent);
+        const sameNodes = before.every((node,i) => node === stages()[i]);
+        const decoded = rt.imageStats.attempted - stats.attempted;
+        await rt.editor.finishSave(saved.token, true);
+        const collect = () => stages().map(stage => ({
+            kind:stage.dataset.pageKind,
+            text:stage.textContent,
+            revisionDOM:[...stage.querySelectorAll('.cover-column,.rf,[data-summary-record]')]
+                .map(n => n.outerHTML)
+        }));
+        const fast = collect(), doc = JSON.stringify(rt.document), plan = JSON.stringify(rt.pagePlan);
+        await rt.repaginate();
+        return {
+            sameNodes, decoded, rebuilt:before.every(n => !n.isConnected),
+            sameDOM:JSON.stringify(fast) === JSON.stringify(collect()),
+            sameDoc:doc === JSON.stringify(rt.document) && doc === JSON.stringify(content('reportDocument')),
+            samePlan:plan === JSON.stringify(rt.pagePlan) && plan === JSON.stringify(content('pagePlan')),
+            clean:!html.querySelector('#reportPages > *, #measure > *'),
+            theme:document.documentElement.dataset.theme
+        };
+    }""")
+    assert result == {
+        "sameNodes": True, "decoded": 0, "rebuilt": True, "sameDOM": True,
+        "sameDoc": True, "samePlan": True, "clean": True, "theme": "dark",
+    }
+    assert page.locator('[data-page-kind="issue-map"] .rf').count() == 1
+    assert "本地修订 1" in page.locator('[data-page-kind="issue-map"] .rf').inner_text()
+
+
+@pytest.mark.parametrize("cancel", [True, False], ids=["cancel", "serialization-error"])
+def test_aborted_revision_restores_complete_document_and_allows_retry(offline_page, cancel):
+    page = offline_page
+    page.locator('[data-edit-label="人工备注"]').first.fill("取消或保存失败后继续。")
+    page.evaluate("reportRuntime.editor.flush()")
+    result = page.evaluate("""async cancel => {
+        const rt = reportRuntime, editor = rt.editor;
+        // Exercise the byte-count stabilization loop even on small test reports.
+        rt.document.report.resource_grade = {
+            ...rt.document.report.resource_grade, delivery_bytes:1,
+            over_soft_limit:false, large_file:false
+        };
+        const snapshot = () => JSON.stringify([rt.document, rt.pagePlan,
+            [...rt.host.querySelectorAll('.cover-column,.rf,[data-summary-record]')].map(n => n.outerHTML)]);
+        const before = snapshot();
+        let failure = null;
+        if (cancel) {
+            const saved = await editor.prepareSave();
+            if (!await editor.finishSave(saved.token, false)) throw Error('cancel rejected');
+        } else {
+            const encode = TextEncoder.prototype.encode;
+            TextEncoder.prototype.encode = function(text) {
+                if (rt.document.report.resource_grade.delivery_bytes !== 1) throw Error('serialization stopped');
+                return encode.call(this, text);
+            };
+            try { await editor.prepareSave(); }
+            catch (e) { failure = e.message; }
+            finally { TextEncoder.prototype.encode = encode; }
+        }
+        return {restored:snapshot() === before, failure, dirty:editor.dirty, saving:editor.saving};
+    }""", cancel)
+    assert result == {
+        "restored": True, "failure": None if cancel else "serialization stopped",
+        "dirty": True, "saving": False,
+    }
+    assert page.locator("#saveHtml").is_enabled()
+    note = page.locator('[data-edit-label="人工备注"]').first
+    assert note.is_editable()
+    assert note.inner_text() == "取消或保存失败后继续。"
+    page.evaluate("""async () => {
+        const editor = reportRuntime.editor;
+        const saved = await editor.prepareSave();
+        await editor.finishSave(saved.token, true);
+    }""")
+    assert page.evaluate("reportRuntime.document.report.local_revision") == 1
+    assert not page.evaluate("reportRuntime.editor.dirty")
+
+
+def test_save_flushes_long_text_and_rebuilds_when_revision_targets_are_missing(offline_page):
+    page = offline_page
+    summaries = page.locator('[data-page-kind="summary"]')
+    total = summaries.count()
+    note = "整段内容应保留。\n" * 95 + "结束。"
+    page.locator('[data-edit-label="人工备注"]').first.fill(note)
+    page.evaluate("reportRuntime.editor.flush()")
+    assert summaries.count() > total
+    # A missing target on the last page must trigger full layout, never a partial update.
+    rebuilt = page.evaluate("""async () => {
+        const rt = reportRuntime, nodes = [...rt.host.querySelectorAll('.stage')];
+        [...rt.host.querySelectorAll('[data-summary-record]')].at(-1).remove();
+        const saved = await rt.editor.prepareSave();
+        await rt.editor.finishSave(saved.token, true);
+        return nodes.every(n => !n.isConnected);
+    }""")
+    assert rebuilt
+    assert page.locator("[data-summary-record]").count() == summaries.count()
+    assert "".join(page.locator('[data-edit-label="人工备注"]').all_text_contents()) == note
+    assert page.evaluate("reportRuntime.document.summary.manual_note") == note
+    assert page.evaluate("reportRuntime.pagePlan.pages.length") == page.locator("#reportPages > .stage").count()
 
 
 def test_two_rounds_keep_edits_only_and_reuse_revision_on_unchanged_download(offline_page,tmp_path):
@@ -354,6 +479,37 @@ def test_simultaneous_save_only_one_transaction_can_advance_revision(offline_pag
     page.evaluate('token=>reportRuntime.editor.finishSave(token,false)',token)
     assert page.evaluate('reportRuntime.document.report.local_revision')==0
     assert page.evaluate('reportRuntime.editor.dirty')
+
+
+def test_save_drains_edits_made_while_images_decode(offline_page, tmp_path):
+    page = offline_page
+    page.evaluate("""() => {
+        const proto = HTMLImageElement.prototype, decode = proto.decode;
+        proto.decode = async function() {
+            if (this.closest('#reportPages') && !window.resumeDecode) {
+                proto.decode = decode;
+                await new Promise(resolve => { window.resumeDecode = resolve; });
+            }
+            return decode.call(this);
+        };
+    }""")
+    note = page.locator('[data-edit-label="本类人工备注"]').first
+    note.fill("第一次修改。")
+    page.evaluate("() => {window.pendingSave = reportRuntime.editor.prepareSave()}")
+    page.wait_for_function("window.resumeDecode && !reportRuntime.ready")
+    note.fill("保存中补充的第二次修改。")
+    page.evaluate("window.resumeDecode()")
+    output = tmp_path / "edited.html"
+    output.write_text(page.evaluate("""async () => {
+        const result = await window.pendingSave;
+        await reportRuntime.editor.finishSave(result.token, true);
+        return result.html;
+    }"""), encoding="utf-8")
+    page.goto(output.as_uri())
+    page.wait_for_function("reportRuntime.interactiveReady || reportRuntime.error")
+    assert page.evaluate("reportRuntime.document.categories[0].manual_note") == "保存中补充的第二次修改。"
+    assert page.evaluate("reportRuntime.pagePlan.pages.find(p => p.narrative).narrative.manual_note") == "保存中补充的第二次修改。"
+    assert note.inner_text() == "保存中补充的第二次修改。"
 
 
 def test_typing_while_images_decode_does_not_fall_outside_editor(offline_page):

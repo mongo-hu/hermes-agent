@@ -1,6 +1,7 @@
 """Large embedded evidence must decode in the actual Desktop report webview."""
 
 import base64
+import json
 from io import BytesIO
 import os
 
@@ -86,6 +87,7 @@ def test_large_report_decodes_every_evidence_image_in_desktop(tmp_path, monkeypa
                         ready: rt.ready && rt.interactiveReady && !rt.error,
                         editable: !rt.editor.locked,
                         printable: !document.getElementById('print').disabled,
+                        imageStats: rt.imageStats,
                         distinct: new Set(images.map(img => img.currentSrc)).size,
                         indices: images.map(img => Number(img.dataset.evidence)),
                         broken: images.filter(img => !img.complete || img.naturalWidth !== 1600
@@ -98,5 +100,10 @@ def test_large_report_decodes_every_evidence_image_in_desktop(tmp_path, monkeypa
             assert result["distinct"] == 177
             assert sorted(result["indices"]) == list(range(177))
             assert result["broken"] == []
+            stats = result["imageStats"]
+            (tmp_path / "image-stats.json").write_text(json.dumps(stats), encoding="utf-8")
+            assert all(type(stats[k]) is int for k in ("attempted", "retried", "bitmapChecks"))
+            assert stats["attempted"] >= len(result["indices"])
+            assert 0 <= stats["bitmapChecks"] <= stats["retried"] <= stats["attempted"]
     finally:
         service.close()
