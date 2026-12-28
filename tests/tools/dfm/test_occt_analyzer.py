@@ -754,7 +754,47 @@ def test_metric_progress_distinguishes_phase_from_whole_batch():
     assert "已处理面 138/4366" in occt_module._metric_detail(
         {"details": {"processed_faces": 138, "total_faces": 4366}}, 10, 1)
     detail = occt_module._metric_detail({"percent": 32, "details": {"completed_work": 336409}}, 9, 33)
-    assert "当前步骤 32%" in detail and "累计工作量 336,409" in detail
+    assert "当前步骤 32%" not in detail and "累计工作量 336,409" in detail
+    assert "当前步骤 32%" in occt_module._metric_detail({"percent": 32}, 9, 33)
+
+
+def test_long_step_uses_observed_clock_and_only_real_denominators(tmp_path, monkeypatch):
+    now = [100.0]
+    monkeypatch.setattr(occt_module.time, "monotonic", lambda: now[0])
+    events = []
+
+    class Pool:
+        def call(self, project_id, method, params):
+            return {"job_id": "job"}
+
+        def wait_job(self, project_id, job_id, *, cancellation, on_progress):
+            def emit(stage, seconds, **details):
+                now[0] += seconds
+                on_progress({"progress": {"stage": stage, "percent": 32, "details": details}})
+
+            emit("hole_core.width_sections", 5, section_count=0, level_count=64, completed_work=944)
+            emit("hole_core.width_sections", 121, section_count=5, level_count=64, completed_work=944,
+                 curve_distance_queries=890, feature_id="feature-first")
+            emit("hole_core.width_sections", 2, section_count=2, level_count=0, completed_work=944)
+            emit("measure_hole_edge_spacing", 1, feature_id="feature-first", completed_work=0)
+            emit("measure_hole_edge_spacing", 720, feature_id="feature-next", completed_work=336409)
+            emit("measure_hole_edge_spacing", 1, phase="support", completed_work=336410)
+            return {}
+
+    OcctAnalyzer(None, session_pool=Pool())._compute_batch(
+        AnalyzerContext("project", tmp_path, None, [], event_sink=events.append),
+        CancellationToken(), "snapshot", [{"feature_id": "feature-first", "geometric_ids": ["G_HOLE_SPACING_MIN"]}],
+        include_scan=False, progress_range=(1, 20),
+    )
+    assert all(event.percent == 1 for event in events)
+    assert "当前特征已生成截面 0/64" in events[1].message
+    assert "当前特征已生成截面 5/64" in events[2].message and "曲线距离查询 890 次" in events[2].message
+    assert "本步骤用时 2分01秒" in events[2].message and "本批用时 2分06秒" in events[2].message
+    assert "已生成截面" not in events[3].message
+    assert "本步骤用时 0分00秒" in events[4].message and "累计工作量 0" in events[4].message
+    assert "本步骤用时 12分00秒" in events[5].message and "累计工作量 336,409" in events[5].message
+    assert "本步骤用时 0分00秒" in events[6].message
+    assert all("%" not in event.message for event in events[1:])
 
 
 def test_scalar_field_accepts_only_feature_g_context_identity():

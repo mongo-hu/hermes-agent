@@ -165,3 +165,23 @@ def test_repeated_validation_detects_same_size_same_mtime_change(managed_case, c
         with pytest.raises(DFMError) as child:
             fact_runtime.recheck_render_input(project, source, need_payload=need_payload)
         assert child.value.code == "report_input_invalid"
+
+
+def test_progress_poller_deduplicates_complete_evidence_detail(managed_case, monkeypatch):
+    project, run, source = ready(managed_case)
+    received = []
+
+    def simulate(argv, *, input, on_tick, **kw):
+        progress = Path(json.loads(input)["progress_file"])
+        progress.parent.mkdir(parents=True, exist_ok=True)
+        for detail in ("证据图 1 张", "证据图 1 张", "证据图 2 张"):
+            progress.write_text(json.dumps({"stage": "report_evidence", "percent": 94, "detail": detail}))
+            on_tick()
+        return child_result(argv, input=input, **kw)
+
+    monkeypatch.setattr(fact_runtime, "run_bounded", simulate)
+    fact_runtime.generate_fact_candidate(
+        project, run, source, deadline=time.monotonic() + 20, cancellation=CancellationToken(),
+        on_progress=lambda *args: pytest.fail("unexpected stage"), on_evidence_detail=lambda *args: received.append(args),
+    )
+    assert received == [("report_evidence", 94, "证据图 1 张"), ("report_evidence", 94, "证据图 2 张")]

@@ -117,13 +117,13 @@ def build_in_process(request: dict) -> dict:
     if progress_file is not None and not progress_file.is_relative_to(allowed.resolve()):
         progress_file = None
 
-    def report_progress(stage: str, percent: int) -> None:
+    def report_progress(stage: str, percent: int, detail: str = "") -> None:
         if progress_file is None:
             return
         try:
             progress_file.parent.mkdir(parents=True, exist_ok=True)
             tmp = progress_file.with_suffix(".tmp")
-            tmp.write_text(json.dumps({"stage": stage, "percent": int(percent)}), encoding="utf-8")
+            tmp.write_text(json.dumps({"stage": stage, "percent": int(percent), "detail": detail}), encoding="utf-8")
             tmp.replace(progress_file)
         except OSError:
             pass
@@ -171,6 +171,7 @@ def build_in_process(request: dict) -> dict:
         document, evidence_files = populate_fact_evidence(
             project_dir, payload, projection, output_dir, include_viewer=True,
             progress_callback=report_progress,
+            on_detail=lambda pct, message: report_progress("report_evidence", pct, message),
         )
         document_path = output_dir / "report_document.json"
         document_path.write_text(json.dumps(document, ensure_ascii=False, allow_nan=False), encoding="utf-8")
@@ -197,7 +198,7 @@ def generate_fact_candidate(project_dir: Path, run: RunRecord, input_artifact: A
                             base_document: ArtifactRecord | None = None,
                             fallback_status: str | None = None,
                             validated: ValidatedReportInput | None = None,
-                            on_progress=None) -> list[ArtifactRecord]:
+                            on_progress=None, on_evidence_detail=None) -> list[ArtifactRecord]:
     """Validate fixed inputs and build facts; no AI or mutable report state file."""
     if validated is None:
         read_report_input(project_dir, input_artifact, run=run)
@@ -236,9 +237,15 @@ def generate_fact_candidate(project_dir: Path, run: RunRecord, input_artifact: A
                 data = json.loads(progress_file.read_text(encoding="utf-8"))
                 stage = data.get("stage")
                 percent = data.get("percent")
-                if isinstance(stage, str) and isinstance(percent, int) and (stage, percent) != last_sent[0]:
-                    last_sent[0] = (stage, percent)
-                    on_progress(stage, percent)
+                detail = data.get("detail")
+                if not isinstance(detail, str) or stage != "report_evidence" or on_evidence_detail is None:
+                    detail = ""
+                if isinstance(stage, str) and isinstance(percent, int) and (stage, percent, detail) != last_sent[0]:
+                    last_sent[0] = (stage, percent, detail)
+                    if detail:
+                        on_evidence_detail(stage, percent, detail)
+                    else:
+                        on_progress(stage, percent)
             except (OSError, ValueError, TypeError):
                 pass
 

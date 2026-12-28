@@ -78,7 +78,7 @@ _LEGACY_JSON_KEY = re.compile(
 )
 
 
-def _metric_detail(raw: Mapping, requests: int, elapsed: float) -> str:
+def _metric_detail(raw: Mapping, requests: int, elapsed: float, *, step_elapsed: float | None = None) -> str:
     """Worker percentages restart per operation. Label only concrete local work."""
     details = raw.get("details")
     details = details if isinstance(details, Mapping) else {}
@@ -100,7 +100,10 @@ def _metric_detail(raw: Mapping, requests: int, elapsed: float) -> str:
         value = details.get(key)
         if isinstance(value, str) and value:
             parts.append(value[:80])
+    work = details.get("completed_work")
+    has_work = type(work) is int and work >= 0
     for done, total, label in (
+        ("section_count", "level_count", "已生成截面"),
         ("pair_index", "candidate_pairs", "候选面对"),
         ("completed_candidates", "candidate_count", "候选区域"),
         ("boundary_processed_cells", "sampled_cells", "边界单元"),
@@ -109,6 +112,16 @@ def _metric_detail(raw: Mapping, requests: int, elapsed: float) -> str:
     ):
         n, count = details.get(done), details.get(total)
         if type(n) is int and type(count) is int and 0 <= n <= count and count > 0:
+            if done == "section_count":
+                if raw.get("stage") != "hole_core.width_sections":
+                    continue
+                # A section is generated before its boundary pairs are checked.
+                # This count is per feature, not the completion of the whole step.
+                parts.append(f"当前特征{label} {n}/{count}")
+                queries = details.get("curve_distance_queries")
+                if type(queries) is int and queries > 0:
+                    parts.append(f"曲线距离查询 {queries:,} 次")
+                break
             if done == "boundary_processed_cells" and phase != "boundary_exclusion":
                 continue
             parts.append(f"{label} {n}/{count}（{100*n//count}%）")
@@ -119,11 +132,12 @@ def _metric_detail(raw: Mapping, requests: int, elapsed: float) -> str:
             break
     else:
         percent = raw.get("percent")
-        if type(percent) is int and 0 < percent <= 100 and raw.get("stage") != "completed":
+        if not has_work and type(percent) is int and 0 < percent <= 100 and raw.get("stage") != "completed":
             parts.append(f"当前步骤 {percent}%")
-        work = details.get("completed_work")
-        if type(work) is int and work > 0:
-            parts.append(f"累计工作量 {work:,}")
+    if has_work:
+        parts.append(f"累计工作量 {work:,}")
+    if step_elapsed is not None and raw.get("stage") not in ("completed", "geometrics.compute.group_done"):
+        parts.append(f"本步骤用时 {int(step_elapsed)//60}分{int(step_elapsed)%60:02d}秒")
     parts.append(f"本批用时 {int(elapsed)//60}分{int(elapsed)%60:02d}秒")
     return " · ".join(parts)
 
@@ -527,10 +541,13 @@ class OcctAnalyzer:
         # Deduplicate repeats, including the same G in different contexts.
         submitted_metrics = {(item["feature_id"], gid) for item in items for gid in item["geometric_ids"]}
         finished_metrics: set[tuple[str, str]] = set()
+        observed_step = None
+        step_start = 0.0
         log.info("DFM metric batch submitted project=%s features=%s requests=%s model_scan=%s finalize_phase=%s",
                  context.project_id, len(items), request_count, include_scan, finalize_phase)
 
         def progress(status: dict[str, Any]) -> None:
+            nonlocal observed_step, step_start
             if context.event_sink is None:
                 return
             raw = status.get("progress")
@@ -539,6 +556,11 @@ class OcctAnalyzer:
             elapsed = time.monotonic() - started
             stage = raw.get("stage")
             details = raw.get("details")
+            # A long step may visit many features. Only a change in the displayed
+            # stage or phase resets its clock. Start at the first observed event.
+            step = (stage, details.get("phase") if isinstance(details, Mapping) else None)
+            if step != observed_step:
+                observed_step, step_start = step, elapsed
             if stage == "geometrics.compute.group_done" and isinstance(details, Mapping):
                 feature, metrics = details.get("feature_id"), details.get("geometric_ids")
                 if (details.get("feature_count") == 1 and not details.get("failed")
@@ -560,7 +582,7 @@ class OcctAnalyzer:
                     stage="geometrics.batch.completed" if raw.get("stage") == "completed" else str(raw.get("stage") or "geometrics.compute"),
                     percent=percent,
                     elapsed_seconds=elapsed,
-                    message=_metric_detail(raw, request_count, elapsed),
+                    message=_metric_detail(raw, request_count, elapsed, step_elapsed=elapsed - step_start),
                     external_job_id=external_job_id,
                 )
             )

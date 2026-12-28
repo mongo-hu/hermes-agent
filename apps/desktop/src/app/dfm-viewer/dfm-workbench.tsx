@@ -53,7 +53,7 @@ function RunProgress({ progress }: { progress: DfmReportProgress }) {
         {createdAt !== undefined && <RunElapsed started={createdAt} />}
         {updatedAt !== undefined && <span className="ml-auto tabular-nums">更新于 {new Date(updatedAt).toLocaleTimeString('zh-CN', { hour12: false })}</span>}
       </div>
-      {visibleDetail && !reporting && <div className="break-all tabular-nums" title={detail}>{visibleDetail}</div>}
+      {visibleDetail && <div className="break-all tabular-nums" title={detail}>{visibleDetail}</div>}
       <progress aria-label="DFM 分析总进度" className="block h-1 w-full accent-primary" max={100} value={percent} />
     </div>
   )

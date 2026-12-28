@@ -880,3 +880,30 @@ def test_occluded_internal_feature_uses_full_concentration_xray_and_note(tmp_pat
     assert sat_vis > sat_occ > 0.25, f"Visible highlight must be stronger than occluded: vis={vis_px} occ={occ_px}"
     assert 41.0 <= h_occ * 360 <= 46.5, f"Occluded yellow hue drifted to amber/orange: {h_occ*360:.1f}deg rgb={occ_px}"
     assert 41.0 <= h_vis * 360 <= 46.5, f"Visible yellow hue drifted: {h_vis*360:.1f}deg rgb={vis_px}"
+
+
+def test_evidence_counts_are_a_side_channel_only(evidence_case):
+    root, output, payload, projection, docs, patch, seal = evidence_case
+    counts = []
+    doc, _ = populate_fact_evidence(root, seal(), projection, output,
+                                    on_detail=lambda pct, text: counts.append((pct, text)))
+    assert counts[0][0] == 92 and "局部图 1/" in counts[0][1]
+    assert any(pct == 94 and "整件视图" in text for pct, text in counts)
+    assert counts[-1][0] == 95
+    assert f"证据图 {len(doc['evidence'])} 张" in counts[-1][1]
+    assert "定位页 0 页" in counts[-1][1]
+    assert "定位图已完成" not in json.dumps(doc, ensure_ascii=False)
+
+
+def test_map_layout_start_is_visible_even_after_a_recent_update(evidence_case, monkeypatch):
+    from types import SimpleNamespace
+    from tools.dfm.reporting import fact_evidence
+
+    root, output, _, projection, _, _, seal = evidence_case
+    counts = []
+    monkeypatch.setattr(fact_evidence, "time", SimpleNamespace(monotonic=lambda: 10.0))
+    monkeypatch.setattr(fact_evidence, "eligible_issue_map_blocks", lambda doc: [
+        {"issue_numbers": [doc["issues"][0]["number"]], "category_index": 0, "check_index": 0, "check_name": "test"},
+    ])
+    populate_fact_evidence(root, seal(), projection, output, on_detail=lambda pct, text: counts.append((pct, text)))
+    assert any(pct == 94 and "排列本组 1 个标记" in text for pct, text in counts)

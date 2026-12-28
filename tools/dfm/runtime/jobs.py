@@ -59,7 +59,7 @@ from .objective_cache import ObjectiveOperationCache
 from .geometric_batches import PublicationWindow
 from .plan_wait import plan_wait_details
 from .result_documents import read_result_document
-from .run_progress import overlay_progress, record_progress
+from .run_progress import overlay_progress, record_evidence_detail, record_progress
 
 
 logger = logging.getLogger(__name__)
@@ -767,10 +767,30 @@ class JobManager:
             self._advance_stage(project_id, run_id, "report_projecting", 91,
                                 listener_key=job_key)
 
-            def on_fact_progress(stage: str, percent: int) -> None:
+            def on_fact_progress(stage: str, percent: int, detail: str | None = None) -> None:
                 if not token.is_cancelled and not self._closed:
                     try:
-                        self._advance_stage(project_id, run_id, stage, percent, listener_key=job_key)
+                        if detail and stage == "report_evidence":
+                            listener = self._listeners.get(job_key)
+                            store = self._store(project_id)
+                            links = None
+                            if isinstance(listener, ToolProgressListener):
+                                current, links = store.tool_progress(run_id)
+                            else:
+                                current = store.progress_run(run_id, notify=listener is not None)
+                            if current.status is not RunStatus.REPORTING:
+                                return
+                            # Recovery can restart evidence at 92% after layout reached
+                            # 96%. Match the monotonic floor used by _advance_stage.
+                            if current.stage == stage and current.progress_percent >= percent:
+                                try:
+                                    updated = record_evidence_detail(project_dir, current, detail, _utc_now())
+                                except OSError:
+                                    # A transient failure to display a counter cannot invalidate the report.
+                                    return
+                                self._notify(job_key, updated, links)
+                                return
+                        self._advance_stage(project_id, run_id, stage, percent, listener_key=job_key, detail=detail)
                     except DFMError:
                         pass
 
@@ -779,7 +799,8 @@ class JobManager:
                                                   geometry_executable=self.config.geometry_executable,
                                                   validated=validated,
                                                   ai_enabled=ai_enabled,
-                                                  on_progress=on_fact_progress)
+                                                  on_progress=on_fact_progress,
+                                                  on_evidence_detail=on_fact_progress)
             candidates = self._validate_fact_candidates(project_dir, run_id, input_artifact, candidates)
 
             def register(current):
@@ -997,7 +1018,9 @@ class JobManager:
         def update(run: RunRecord) -> RunRecord:
             current = overlay_progress(self.workspace.project_dir(project_id), run)
             selected = transform(current)
-            if selected.stage != current.stage or selected.status != current.status:
+            if selected.status != current.status or (
+                selected.stage != current.stage and selected.progress_detail == current.progress_detail
+            ):
                 selected = replace(selected, progress_detail=None)
             if selected.status is not run.status:
                 ensure_run_transition(run.status, selected.status)
@@ -1731,6 +1754,7 @@ class JobManager:
         percent: int,
         *,
         listener_key: str | None = None,
+        detail: str | None = None,
     ) -> None:
         now = _utc_now()
         updated = self._replace_run(
@@ -1739,6 +1763,7 @@ class JobManager:
             lambda run: run if run.status not in {RunStatus.QUEUED, RunStatus.RUNNING, RunStatus.REPORTING} else replace(
                 run,
                 stage=stage,
+                progress_detail=detail,
                 progress_percent=max(run.progress_percent, percent),
                 heartbeat_at=now,
                 updated_at=now,

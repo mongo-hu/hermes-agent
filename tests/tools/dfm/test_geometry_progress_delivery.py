@@ -6,7 +6,25 @@ from types import SimpleNamespace
 
 import pytest
 
+from tools.dfm.errors import DFMError
 from tools.dfm.runtime.process import GeometrySession, SESSION_CONTRACT
+
+
+@pytest.mark.parametrize("code", ["invalid_brep", "unsupported_shape_structure"])
+def test_geometry_failure_gives_repair_steps_only_for_invalid_brep(code):
+    session = object.__new__(GeometrySession)
+    session._job_event_lock = threading.Lock()
+    session._job_events = {}
+    session.call = lambda *_: {
+        "status": "failed", "error": {"code": code, "detail": "a valid single solid is required"},
+    }
+    with pytest.raises(DFMError) as exc:
+        session.wait_job("job", timeout_seconds=3, poll_interval_seconds=0)
+    assert exc.value.code == code and exc.value.details["job_id"] == "job"
+    if code == "invalid_brep":
+        assert all(word in exc.value.message for word in ("CAD", "修复", "单个实体", "STEP"))
+    else:
+        assert exc.value.message == "a valid single solid is required"
 
 
 def test_reader_coalesces_progress_without_executing_application_callbacks():

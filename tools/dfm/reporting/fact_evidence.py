@@ -9,7 +9,7 @@ from __future__ import annotations
 import base64
 from array import array
 from collections import OrderedDict, defaultdict
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from copy import deepcopy
 import hashlib
 from io import BytesIO
@@ -18,6 +18,7 @@ import math
 import os
 import re
 import threading
+import time
 from pathlib import Path
 from typing import Any, Callable
 
@@ -1882,7 +1883,8 @@ def _compute_local_anchor_uv(prepared, view, patches, number, frame_triangles, s
 
 def populate_fact_evidence(project_dir: Path, payload: dict, projection, output_dir: Path, *,
                            include_viewer: bool = False,
-                           progress_callback: Callable[[str, int], None] | None = None):
+                           progress_callback: Callable[[str, int], None] | None = None,
+                           on_detail: Callable[[int, str], None] | None = None):
     """Return public document plus separately registered private derivatives."""
     def _emit_progress(stage: str, percent: int) -> None:
         if progress_callback is not None:
@@ -1891,6 +1893,20 @@ def populate_fact_evidence(project_dir: Path, payload: dict, projection, output_
     _emit_progress("report_evidence", 92)
     document = deepcopy(projection.document)
     document["evidence"] = []
+    pages_done = layers_done = 0
+    last_detail_at = float("-inf")
+
+    def detail(percent: int, action: str, *, local_done: int = 0, force: bool = False) -> None:
+        nonlocal last_detail_at
+        if on_detail is None:
+            return
+        now = time.monotonic()
+        if not force and now - last_detail_at < 0.5:
+            return
+        last_detail_at = now
+        count = len(document["evidence"]) + local_done
+        on_detail(percent, f"证据图 {count} 张 · 定位页 {pages_done} 页 · 悬浮层 {layers_done} 个 · {action}")
+
     sources = {row["artifact_id"]: ArtifactRecord.from_dict(row) for row in payload["sources"]}
     documents = {}
 
@@ -2405,14 +2421,16 @@ def populate_fact_evidence(project_dir: Path, payload: dict, projection, output_
 
         ordered_slots = sorted(enumerate(flat_tasks), key=_frame_group_key)
         with ThreadPoolExecutor(max_workers=max_workers) as pool:
-            futures = [(slot, pool.submit(_render_local, slot, task)) for slot, (_si, _ti, task) in ordered_slots]
-            for slot, fut in futures:
-                rendered_results[slot] = fut.result()
+            futures = {pool.submit(_render_local, slot, task): slot for slot, (_, _, task) in ordered_slots}
+            # Count real completions, retaining stable slots for the final report.
+            for fut in as_completed(futures):
+                rendered_results[futures[fut]] = fut.result()
                 done_count += 1
                 pct = 92 + min(2, int(2 * done_count / max(1, total_tasks)))
                 if pct > last_pct:
                     last_pct = pct
                     _emit_progress("report_evidence", pct)
+                detail(pct, f"局部图 {done_count}/{total_tasks}", local_done=done_count)
         for slot, res in enumerate(rendered_results):
             assert res is not None
             scene_ref, ev_entry, viewer_view, resource, prov = res
@@ -2432,11 +2450,14 @@ def populate_fact_evidence(project_dir: Path, payload: dict, projection, output_
             issue["location"] = {"kind": "exact" if all_exact else "range",
                                  "text": ("准确位置" if all_exact else "准确位置与所在范围" if any_exact else "所在范围") + suffix}
     else:
+        done_count = 0
         for issue, all_exact, any_exact, vtasks in local_issue_specs:
             indices = []
             for prepared, view, selected, scene_ref, numbers, caption, location_kind, frame_tris in vtasks:
                 indices.append(add(prepared, view, selected, scene_ref=scene_ref, numbers=numbers,
                                    caption=caption, location_kind=location_kind, frame_triangles=frame_tris))
+                done_count += 1
+                detail(92, f"局部图 {done_count}/{len(flat_tasks)}")
             issue["image_index"] = indices[0]
             issue["supplementary_image_indices"] = indices[1:]
             local_xray = document["evidence"][indices[0]].get("display_note") == "穿透显示"
@@ -2445,6 +2466,7 @@ def populate_fact_evidence(project_dir: Path, payload: dict, projection, output_
                                  "text": ("准确位置" if all_exact else "准确位置与所在范围" if any_exact else "所在范围") + suffix}
 
     _emit_progress("report_evidence", 94)
+    detail(94, "生成整件视图", force=True)
 
     # Whole-model views share geometry and camera, but each highlight set is
     # scoped to its page. Never reuse the all-issues image on a category page.
@@ -2504,6 +2526,8 @@ def populate_fact_evidence(project_dir: Path, payload: dict, projection, output_
                 )
                 if hover_layers and hover_layers.get("items"):
                     document["evidence"][index]["hover_layers"] = hover_layers
+                    layers_done += len(hover_layers["items"])
+                detail(94, "生成分类视图")
 
         # Spec Rev-10 §3.4: render whole-model issue-map pages for eligible check blocks (>12 single-numeric fails).
         whole_cache_key = (id(prepared), *iso_view_key)
@@ -2527,6 +2551,9 @@ def populate_fact_evidence(project_dir: Path, payload: dict, projection, output_
                 })
             if not located_entries:
                 continue
+            # Layout can take minutes with no further callback. Never coalesce
+            # this transition with the previous group's last completed page.
+            detail(94, f"排列本组 {len(located_entries)} 个标记", force=True)
             partitioned = partition_issue_map_block(located_entries)
             for page_idx_in_blk, (page_entries, laid_out_markers, layout_audit) in enumerate(partitioned):
                 page_nums = sorted(int(e["number"]) for e in page_entries)
@@ -2567,6 +2594,9 @@ def populate_fact_evidence(project_dir: Path, payload: dict, projection, output_
                 )
                 if hover_layers and hover_layers.get("items"):
                     document["evidence"][map_idx]["hover_layers"] = hover_layers
+                    layers_done += len(hover_layers["items"])
+                pages_done += 1
+                detail(94, f"本组第 {page_idx_in_blk + 1}/{len(partitioned)} 页")
                 suffix = "（穿透显示）" if map_uses_xray else ""
                 for n in page_nums:
                     m = map_issue_meta.get(n)
@@ -2611,4 +2641,5 @@ def populate_fact_evidence(project_dir: Path, payload: dict, projection, output_
                                 "images": provenance}, ensure_ascii=False, indent=2), encoding="utf-8")
     resources.append({"path": str(path), "kind": "report_evidence_metadata", "media": "application/json"})
     _emit_progress("report_evidence", 95)
+    detail(95, "定位图已完成", force=True)
     return document, resources

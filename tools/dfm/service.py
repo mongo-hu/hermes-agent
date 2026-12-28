@@ -86,7 +86,7 @@ from .reporting.html import render_html_report
 from .reporting.html.template import ContractError, normalize_editorial_content
 from .reference_dependencies import resolve_reference_dependencies
 from .runtime.jobs import JobManager, ToolProgressListener
-from .runtime.process import GeometrySessionPool, geometry_capability_identity
+from .runtime.process import INVALID_BREP_GUIDANCE, GeometrySessionPool, geometry_capability_identity
 from .review import (annotation_review_groups, forming_scope_review_content, forming_scope_review_groups,
                      structure_review_groups)
 from .geometry.artifact_metadata import inspect_geometry_file
@@ -4492,17 +4492,22 @@ class DFMService:
                 f"DFM {updated.status.value}: {updated.stage or 'working'} "
                 f"({updated.progress_percent}%, {links.count} artifacts{latest_text})"
             )
-            detail = updated.progress_detail if updated.status is RunStatus.RUNNING else None
+            detail = updated.progress_detail if updated.status in (RunStatus.RUNNING, RunStatus.REPORTING) else None
             if detail:
                 preview += f" · {detail}"
-            timeout = {}
+            failure_context = {}
             if updated.status is RunStatus.FAILED and updated.error:
                 code = updated.error.get("code")
                 message = updated.error.get("message")
                 if (code in ("geometry_operation_timeout", "report_fact_timeout")
                         and isinstance(message, str) and message.strip()):
                     preview = message
-                    timeout = {"dfm_timeout_code": code}
+                    failure_context = {"dfm_timeout_code": code}
+                elif code == "invalid_brep":
+                    # Older runs can carry raw Worker diagnostics. Only expose
+                    # the same fixed repair advice as a synchronous failure.
+                    preview = INVALID_BREP_GUIDANCE
+                    failure_context = {"dfm_failure_code": code}
             try:
                 progress_callback(
                     "background.tool.complete"
@@ -4554,7 +4559,7 @@ class DFMService:
                         else None
                     ),
                     is_error=updated.status in {RunStatus.FAILED, RunStatus.BLOCKED},
-                    **timeout,
+                    **failure_context,
                 )
             except Exception:
                 return
