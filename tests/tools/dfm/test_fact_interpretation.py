@@ -383,3 +383,60 @@ def test_ai_result_that_misses_manifest_deadline_uses_timeout_facts(managed_case
     assert run.status is RunStatus.SUCCEEDED
     output = next(row for row in run.artifacts if row.kind == "report_html")
     assert (store.project_dir / output.relative_path).read_text() == "<html>timeout</html>"
+
+
+def test_each_check_keeps_its_own_largest_deviation_per_criterion_and_unit():
+    from tools.dfm.reporting.fact_interpretation import check_examples
+
+    def issue(*criteria):
+        return {"condition_groups": [{"conditions": [
+            {"label": "尺寸", "state": state, "operator": op, "unit": unit,
+             "actual": value, "expected": bound}
+            for state, op, unit, value, bound in criteria
+        ]}]}
+
+    category = {"matrix_checks": [
+        {"display_name": "相同名称", "issue_numbers": [1, 2, 3, 4]},
+        {"display_name": "相同名称", "issue_numbers": [5, 6]},
+        {"display_name": "枚举检查", "issue_numbers": [7, 8]},
+        {"display_name": "严格下界", "issue_numbers": [9, 10]},
+        {"display_name": "无问题", "issue_numbers": []},
+    ]}
+    issues = {
+        1: issue(("fail", ">=", "mm", 0.3002, 1)),
+        2: issue(("fail", "GTE", "mm", 0.3001, 1), ("fail", "<", "°", 11, 10)),
+        3: issue(("fail", "<=", "°", 16, 10), ("pass", ">", "mm", 200, 1)),
+        4: issue(("fail", "LT", "mm", 1.6999, 1)),  # Equal distance to 2.
+        5: issue(("fail", "between", "mm", 0, [1, 2])),
+        6: issue(("fail", "BETWEEN", "mm", 5, {"lower": 1, "upper": 2})),
+        7: issue(("fail", "==", "", False, True)),
+        8: issue(("fail", "==", "", "a", "b")),
+        9: issue(("fail", ">", "°", None, 0)),
+        10: issue(("fail", ">", "°", 0, 0)),
+    }
+    selected = check_examples(category, issues)
+    assert list(selected) == [2, 3, 6, 7, 10]
+    assert selected[7] == []
+    assert [c["unit"] for c in selected[2]] == ["mm"]
+
+
+def test_expanded_references_keep_previous_replays_and_do_not_allow_unknown_issues(fact_input):
+    doc = project_fact_document(fact_input).document
+    category = doc["categories"][0]
+    category["issue_numbers"] = [1, 2, 3, 4, 5]
+    category["matrix_checks"] = [{"issue_numbers": [1, 2, 3, 4, 5]}]
+    doc["issues"] = [
+        {**doc["issues"][0], "number": number, "condition_groups": [{"conditions": [
+            {"state": "fail", "label": "偏差", "unit": "mm", "operator": "==",
+             "actual": actual, "expected": 1}
+        ]}]} for number, actual in enumerate([2, 3, 4, 6, 5], 1)
+    ]
+    before = deepcopy(doc)
+    ctx = interpretation_context(doc)
+    assert before == doc
+    assert [r["number"] for r in ctx["categories"][0]["representative_issues"]] == [1, 2, 3, 4]
+    proposed = content(ctx)
+    rows = proposed["categories"][0]["paragraphs"]
+    rows[0]["evidence_issue_numbers"] = [1, 2, 3]
+    rows.extend({"text": "应复核偏差。", "evidence_issue_numbers": [n]} for n in [4, 5])
+    assert validate_interpretation(proposed, ctx)["categories"][0]["paragraphs"] == rows[:2]

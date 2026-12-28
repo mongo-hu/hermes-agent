@@ -36,17 +36,80 @@ def _criterion_summaries(graph: dict, label: str = "") -> list[dict]:
              "note": "仅归纳同判据同单位的有效实测；缺口、不适用和无有效实测者不补零。"}]
 
 
-def interpretation_context(document: dict) -> dict:
-    """All coverage/statistics, context-separated groups, at most three samples.
+def _finite_decimal(value):
+    if type(value) in (int, float):
+        number = Decimal(str(value))
+        if number.is_finite():
+            return number
+    return None
 
-    Public issue order is fixed before pictures/page numbers. Sampling that order
-    is reproducible and never ranks measurements with incompatible dimensions.
+
+def _excess(criterion):
+    """Use unrounded values for selection, never to change a published state."""
+    if criterion.get("state") != "fail":
+        return None
+    actual = _finite_decimal(criterion.get("actual"))
+    if actual is None:
+        return None
+    op, expected = criterion.get("operator"), criterion.get("expected")
+    if op in ("between", "BETWEEN"):
+        if isinstance(expected, dict):
+            expected = [expected.get("lower"), expected.get("upper")]
+        if isinstance(expected, list) and len(expected) == 2:
+            lower, upper = map(_finite_decimal, expected)
+            if lower is not None and upper is not None and lower <= upper:
+                return max(lower - actual, actual - upper, Decimal(0))
+        return None
+    bound = _finite_decimal(expected)
+    if bound is None:
+        return None
+    if op in (">", ">=", "GT", "GTE"):
+        return max(bound - actual, Decimal(0))
+    if op in ("<", "<=", "LT", "LTE"):
+        return max(actual - bound, Decimal(0))
+    if op in ("==", "EQ"):
+        return abs(actual - bound)
+    return None
+
+
+def check_examples(category: dict, issues: dict) -> dict:
+    """Keep each check distinct, including two checks with the same display name.
+
+    Compare only within the same criterion and unit. Ties keep the first
+    published issue. A non-numeric failure still gets a real example.
     """
+    examples = {}
+    for check in category.get("matrix_checks", []):
+        numbers = [n for n in check.get("issue_numbers", []) if n in issues]
+        if not numbers:
+            continue
+        winners = {}
+        for number in numbers:
+            for group in issues[number].get("condition_groups") or ():
+                for criterion in group["conditions"]:
+                    distance = _excess(criterion)
+                    if distance is None:
+                        continue
+                    key = (criterion.get("label"), criterion.get("unit"))
+                    if key not in winners or distance > winners[key][0]:
+                        winners[key] = (distance, number, criterion)
+        for _, number, criterion in winners.values():
+            examples.setdefault(number, []).append(criterion)
+        if not winners:
+            examples.setdefault(numbers[0], [])
+    return examples
+
+
+def interpretation_context(document: dict) -> dict:
+    """Retain the original reference set and add each failed check's examples."""
     issues = {row["number"]: row for row in document["issues"]}
     categories = []
     for category in document["categories"]:
         samples = []
-        for number in category["issue_numbers"][:3]:
+        # Previously accepted references must remain valid on replay.
+        numbers = dict.fromkeys(category["issue_numbers"][:3])
+        numbers.update(check_examples(category, issues))
+        for number in numbers:
             issue = issues[number]
             samples.append({key: deepcopy(issue.get(key)) for key in (
                 "number", "check_name", "part_name", "context", "applicability",
@@ -66,11 +129,13 @@ def interpretation_context(document: dict) -> dict:
             "number": category["number"], "name": category["name"],
             "configured_check_count": category.get("configured_check_count", category["check_count"]),
             "absent_check_count": category.get("absent_check_count", 0),
+            **({"unconfirmed_check_count": category["unconfirmed_check_count"]}
+               if category.get("unconfirmed_check_count") else {}),
             "matrix_checks": deepcopy(category.get("matrix_checks", [])),
             "other_checks": deepcopy(category.get("other_checks", [])),
             "groups": groups, "issue_count": len(category["issue_numbers"]),
             "representative_issues": samples,
-            "sample_note": "代表问题是按固定问题顺序抽取的样本，最多3个；不是全部问题或严重度排名。",
+            "sample_note": "保留原顺序前3例，补入各检查的代表问题。样例不代表全部问题或严重度排名。",
         })
     gaps = deepcopy(document.get("gap_groups", document.get("gaps", [])))
     for gap in gaps:

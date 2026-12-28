@@ -226,3 +226,38 @@ def test_overview_preserves_pagination_when_the_summary_cannot_fit_or_has_an_old
 def test_overview_flag_leaves_legacy_and_pending_responses_intact():
     for result in (result_with({"report": {"issues": []}}), {"ready": False, "next_action": "report_context"}):
         assert report_editor_context(result, overview=True) == report_editor_context(result)
+
+
+def test_compact_examples_keep_every_check_and_verbatim_measured_requirements():
+    result = _overview_result()
+    category = result["interpretation_context"]["categories"][0]
+    category.update(unconfirmed_check_count=4, issue_count=17, matrix_checks=[], representative_issues=[])
+    for n in range(1, 18):
+        check = f"检查{n}"
+        category["matrix_checks"].append({"display_name": check, "state": "fail", "issue_numbers": [n]})
+        criterion = {"label": "角度", "state": "fail", "unit": "°", "operator": ">=",
+                     "actual": 0.12, "expected": 1, "measured_text": "0.12°", "requirement_text": "至少 1°"}
+        category["representative_issues"].append({
+            "number": n, "check_name": check, "context": "外壁", "measured": [{"value": 0.12}],
+            "requirement_text": "完整规则" * 250, "condition_groups": [{"conditions": [criterion]}],
+        })
+    before = copy.deepcopy(result)
+    page = report_editor_context(result, overview=True)
+    assert len(json.dumps(page, ensure_ascii=False)) <= REPORT_CONTEXT_MAX_CHARS
+    assert page["next_action"] == "render_html" and page["detail_call"]["arguments"]["action"] == "report_context"
+    c, = page["interpretation_overview"]["categories"]
+    assert c["unconfirmed_check_count"] == 4 and c["example_rows"]
+    numbers = [x["number"] for x in c["examples"]]
+    for n, name, context, criteria in c["example_rows"]:
+        assert (name, context, criteria) == (f"检查{n}", "外壁", [["角度", "0.12°", "至少 1°"]])
+        numbers.append(n)
+    assert sorted(numbers) == list(range(1, 18))
+    assert result == before
+    assert rebuild(collect(result)[1])["context"] == before["interpretation_context"]
+
+    # If even a compact overview cannot fit, or a cached context lacks
+    # examples for a check, return the existing lossless pages.
+    category["representative_issues"][0]["context"] = "长" * REPORT_CONTEXT_MAX_CHARS
+    assert report_editor_context(result, overview=True) == report_editor_context(result)
+    category["representative_issues"].pop(0)
+    assert report_editor_context(result, overview=True) == report_editor_context(result)
