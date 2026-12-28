@@ -11,6 +11,33 @@ import pytest
 from tools.dfm.reporting.fact_renderer import _validate_public_document, render_fact_document
 
 
+@pytest.mark.parametrize("changed", [False, True])
+def test_offline_transfer_verifies_the_tail_without_file_digest(tmp_path, monkeypatch, changed):
+    from unittest.mock import Mock
+    from tools.dfm.reporting.fact_renderer import _load_composed
+
+    monkeypatch.delattr(hashlib, "file_digest", raising=False)
+    raw = b"<!doctype html><html>" + b" " * (1024 * 1024) + b"</html>"
+    page = Mock()
+
+    def transfer(source, **kwargs):
+        assert source.read_bytes() == raw
+        if changed:
+            source.write_bytes(raw[:-1] + b"X")
+
+    page.locator.return_value.set_input_files.side_effect = transfer
+    page.evaluate.side_effect = [None, len(raw), None]
+    if changed:
+        with pytest.raises(ValueError, match="Report input changed"):
+            _load_composed(page, raw, tmp_path)
+        page.wait_for_load_state.assert_not_called()
+    else:
+        _load_composed(page, raw, tmp_path)
+        page.wait_for_load_state.assert_called_once()
+        assert not (tmp_path / "input.tmp").exists()
+    page.set_content.assert_not_called()
+
+
 def test_offline_report_transfer_and_audit_are_scoped_to_one_page(tmp_path, monkeypatch):
     from playwright.sync_api import Download, Locator, sync_playwright
     from tools.dfm.reporting.fact_renderer import _delivery_bytes, _load_composed, VISIBLE_TEXT_SCRIPT
@@ -293,7 +320,19 @@ def test_card_range_combines_only_colliding_labels_above_the_band(tmp_path: Path
 def test_real_layout_preserves_every_issue_and_embeds_fonts(tmp_path: Path, count: int) -> None:
     doc = public_document(count)
     before = deepcopy(doc)
-    result = render_fact_document(doc, tmp_path / "render")
+    delivered = []
+
+    def preview(html, plan):
+        directory = plan.parent
+        audits = json.loads((directory / "visible-text-audit.json").read_bytes())
+        assert [row["theme"] for row in audits] == ["light", "dark"]
+        assert not any(row["findings"] for row in audits)
+        assert not (directory / "report.pdf").exists()
+        assert not (directory / "report-black.pdf").exists()
+        delivered.append((html, plan.read_bytes()))
+
+    result = render_fact_document(doc, tmp_path / "render", preview_callback=preview)
+    assert delivered == [(result["html"].read_bytes(), result["page_plan"].read_bytes())]
     assert doc == before
     plan = json.loads(result["page_plan"].read_text(encoding="utf-8"))
     audit = json.loads((result["html"].parent / "render-verification.json").read_text(encoding="utf-8"))["layout_audit"]
@@ -549,7 +588,7 @@ def test_visible_rule_provenance_is_rejected_before_delivery(tmp_path: Path) -> 
     doc = public_document()
     doc["categories"][0]["checks"][0]["rule_explanation"] = "要求主体壁厚均匀。来源：规则表.xlsx；rule_id=internal-01"
     with pytest.raises(DFMError) as error:
-        render_fact_document(doc, tmp_path / "leak")
+        render_fact_document(doc, tmp_path / "leak", preview_callback=lambda *_: pytest.fail("Unsafe preview"))
     assert "internal provenance" in str(error.value.__cause__)
     assert not (tmp_path / "leak" / "report.html").exists()
     assert not (tmp_path / "leak" / "report.pdf").exists()

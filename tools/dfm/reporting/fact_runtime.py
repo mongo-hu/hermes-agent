@@ -8,6 +8,7 @@ from __future__ import annotations
 from datetime import datetime, timezone
 import hashlib
 import json
+import secrets
 from pathlib import Path
 import subprocess
 import sys
@@ -18,6 +19,7 @@ from ..contracts import ArtifactRecord, RunRecord
 from ..errors import DFMError
 from .bounded_process import BoundedProcessCancelled, run_bounded
 from .report_input import ValidatedReportInput, read_report_input, recheck_render_input
+from . import report_preview
 
 
 FACT_KINDS = {"html": "report_fact_html", "pdf": "report_fact_pdf", "page_plan": "dfm_report_pages"}
@@ -149,13 +151,23 @@ def build_in_process(request: dict) -> dict:
     output_dir.mkdir(parents=True, exist_ok=False)
     include_black_pdf = bool(request.get("include_black_pdf", False))
     fallback_status = request.get("fallback_status")
+    def checked_preview(html_bytes, plan_path):
+        try:
+            report_preview.emit(project_dir, output_dir, artifact,
+                "ai" if request.get("interpretation") is not None else "fact",
+                request["preview_key"], html_bytes, plan_path, evidence_files, RESOURCE_KINDS)
+        except (DFMError, OSError, ValueError, TypeError, KeyError):
+            # Optional handoff failure never bypasses or invalidates final checks.
+            return
+
+    options = {"preview_callback": checked_preview} if request.get("preview_key") else {}
     if request.get("interpretation") is not None:
         report_progress("report_finalizing", 99)
         document = apply_interpretation(_load_base_document(), status="generated", content=request["interpretation"])
         content_path = output_dir / "interpretation.json"
         content_path.write_text(json.dumps(request["interpretation"], ensure_ascii=False), encoding="utf-8")
         evidence_files = [{"path": str(content_path), "kind": "report_ai_content", "media": "application/json"}]
-        rendered = render_fact_document(document, output_dir, include_black_pdf=include_black_pdf)
+        rendered = render_fact_document(document, output_dir, include_black_pdf=include_black_pdf, **options)
     elif fallback_status in FALLBACK_KINDS:
         report_progress("report_finalizing", 99)
         document = apply_interpretation(_load_base_document(), status=fallback_status)
@@ -178,7 +190,7 @@ def build_in_process(request: dict) -> dict:
         evidence_files.append({"path": str(document_path), "kind": "report_fact_document", "media": "application/json"})
         rendered = render_fact_document(
             document, output_dir, include_black_pdf=include_black_pdf,
-            progress_callback=report_progress,
+            progress_callback=report_progress, **options,
         )
         if request.get("pre_render_fallbacks"):
             for status, kinds in FALLBACK_KINDS.items():
@@ -198,7 +210,7 @@ def generate_fact_candidate(project_dir: Path, run: RunRecord, input_artifact: A
                             base_document: ArtifactRecord | None = None,
                             fallback_status: str | None = None,
                             validated: ValidatedReportInput | None = None,
-                            on_progress=None, on_evidence_detail=None) -> list[ArtifactRecord]:
+                            on_progress=None, on_evidence_detail=None, on_preview=None) -> list[ArtifactRecord]:
     """Validate fixed inputs and build facts; no AI or mutable report state file."""
     if validated is None:
         read_report_input(project_dir, input_artifact, run=run)
@@ -250,6 +262,34 @@ def generate_fact_candidate(project_dir: Path, run: RunRecord, input_artifact: A
                 pass
 
         run_kwargs["on_tick"] = _poll_progress
+    preview = None
+    marker = output_dir / report_preview.MARKER
+    if on_preview is not None and fallback_status is None:
+        request["preview_key"] = secrets.token_hex(32)
+        poll = run_kwargs.get("on_tick")
+        attempted = False
+
+        def poll_preview():
+            nonlocal preview, attempted
+            if poll is not None:
+                poll()
+            if attempted or not marker.is_file():
+                return
+            attempted = True
+            try:
+                row = report_preview.receive(project_dir, output_dir, input_artifact,
+                    "ai" if interpretation is not None else "fact", request["preview_key"])
+                if on_preview(row):
+                    preview = row
+            except (DFMError, OSError, TypeError, ValueError, KeyError, AttributeError):
+                pass  # The final candidate still requires independent validation.
+
+        run_kwargs["on_tick"] = poll_preview
+
+    def export_error():
+        return DFMError("report_export_failed", "报告已可查看，PDF 生成失败，可重试。",
+                        {"preview": vars(preview).copy()})
+
     # Waiting for stdin is deliberate: Windows Job membership is installed
     # before this worker can start font tools or any browser descendants.
     try:
@@ -257,12 +297,19 @@ def generate_fact_candidate(project_dir: Path, run: RunRecord, input_artifact: A
                              input=json.dumps(request, ensure_ascii=True), timeout=remaining,
                              cancelled=lambda: cancellation.is_cancelled, **run_kwargs)
     except subprocess.TimeoutExpired as exc:
-        raise DFMError("report_fact_timeout", "事实报告构建超出运行时限。") from exc
+        details = {"preview": vars(preview).copy()} if preview is not None else None
+        raise DFMError("report_fact_timeout", "事实报告构建超出运行时限。", details) from exc
     except BoundedProcessCancelled as exc:
         raise DFMError("run_cancelled", "事实报告构建已停止。") from exc
     except OSError as exc:
         raise DFMError("report_renderer_unavailable", "无法启动受控报告渲染进程。") from exc
     finally:
+        if on_preview is not None:
+            try:
+                if marker.parent.resolve() == marker.parent.absolute():
+                    marker.unlink(missing_ok=True)
+            except OSError:
+                pass
         if progress_file is not None:
             try:
                 progress_file.unlink(missing_ok=True)
@@ -273,6 +320,8 @@ def generate_fact_candidate(project_dir: Path, run: RunRecord, input_artifact: A
         output_dir.mkdir(parents=True, exist_ok=True)
         (output_dir / "render.stderr.log").write_text(result.stderr, encoding="utf-8")
     if result.returncode:
+        if preview is not None:
+            raise export_error()
         raise DFMError("report_fact_failed", "事实报告生成失败，工程诊断已保留。")
     try:
         files = json.loads(result.stdout)
@@ -280,6 +329,8 @@ def generate_fact_candidate(project_dir: Path, run: RunRecord, input_artifact: A
             code = files["error"].get("code")
             if code in SOURCE_FAILURE_CODES:
                 raise DFMError(code, "报告固定来源校验失败；诊断保留在工程目录。")
+            if preview is not None and code == "report_generation_failed":
+                raise export_error()
             raise DFMError("report_fact_failed", "报告生成失败；工程诊断已保留。")
         if not isinstance(files, dict) or set(files) != {*FACT_KINDS, "resources"}:
             raise ValueError("Incomplete candidate")
@@ -294,12 +345,17 @@ def generate_fact_candidate(project_dir: Path, run: RunRecord, input_artifact: A
         for record in records:
             path = Path(record["path"]).resolve()
             kind, key = record["kind"], record.get("role")
+            if (key == "pdf" and preview is not None and path == output_dir.resolve() / "report.pdf"
+                    and not path.is_file()):
+                raise export_error()
             if not path.is_relative_to(output_dir.resolve()) or not path.is_file():
                 raise ValueError("Foreign candidate file")
             if path in seen:
                 raise ValueError("Duplicate candidate path")
             seen.add(path)
             raw = path.read_bytes()
+            if key == "pdf" and preview is not None and not raw.startswith(b"%PDF-"):
+                raise export_error()
             if not raw:
                 raise ValueError("Empty candidate file")
             if (key == "pdf" or kind.endswith("_pdf")) and not raw.startswith(b"%PDF-"):
@@ -312,6 +368,13 @@ def generate_fact_candidate(project_dir: Path, run: RunRecord, input_artifact: A
                 run_id=run.run_id, logical_id=input_identity(input_artifact),
                 size_bytes=len(raw), sha256=hashlib.sha256(raw).hexdigest(),
             ))
+        if preview is not None:
+            expected = {"html": ("report.html", preview.html_sha256),
+                        "page_plan": ("page_plan.json", preview.plan_sha256)}
+            for role, (name, digest) in expected.items():
+                artifact, = [item for item in artifacts if item.kind == FACT_KINDS[role]]
+                if artifact.sha256 != digest or project_dir.resolve() / artifact.relative_path != output_dir.resolve() / name:
+                    raise ValueError("Final report differs from checked preview")
         return artifacts
     except (OSError, ValueError, TypeError, KeyError) as exc:
         raise DFMError("report_candidate_invalid", "报告候选文件不完整或来源不符。") from exc

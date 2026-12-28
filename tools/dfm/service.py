@@ -4117,6 +4117,13 @@ class DFMService:
             },
         )
 
+    def report_preview(self, project_id: str, run_id: str, *, verify: bool = True) -> dict | None:
+        """A status poll may omit file hashes. Opening a preview must verify them."""
+        return self.jobs.report_preview(project_id, run_id, verify=verify)
+
+    def retry_report_preview(self, project_id: str, run_id: str, generation: str) -> dict | None:
+        return self.jobs.retry_report_preview(project_id, run_id, generation)
+
     def _report_context(
         self,
         project_id: str,

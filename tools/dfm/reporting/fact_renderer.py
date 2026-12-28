@@ -18,6 +18,7 @@ from time import monotonic
 from ..errors import DFMError
 from .fact_fonts import build_font_css
 from .report_text_audit import VISIBLE_TEXT_SCRIPT, scan_visible_text
+from .report_preview import html_sha256
 from .report_resources import choose_resource_tier, IMAGE_KEYS
 from .report_viewer_geometry import validate_public_viewer
 
@@ -181,7 +182,7 @@ def _load_composed(page, raw: bytes, transfer: Path) -> None:
             return file.size;
         }""")
         with source.open("rb") as stream:
-            if length != len(raw) or hashlib.file_digest(stream, "sha256").digest() != hashlib.sha256(raw).digest():
+            if length != len(raw) or html_sha256(stream) != hashlib.sha256(raw).hexdigest():
                 raise ValueError("Report input changed during local transfer")
         source.unlink()
     except (OSError, PlaywrightError):
@@ -240,7 +241,7 @@ def _delivery_bytes(page, transfer: Path) -> bytes:
 
 def render_fact_document(document: dict, output_dir: Path, *, page_plan: dict | None = None,
                          include_black_pdf: bool = True,
-                         progress_callback=None) -> dict[str, Path]:
+                         progress_callback=None, preview_callback=None) -> dict[str, Path]:
     """Use one plan measured with both final themes, then print the same DOM."""
     document = _public_document(document)
     _validate_public_document(document)
@@ -434,6 +435,11 @@ def render_fact_document(document: dict, output_dir: Path, *, page_plan: dict | 
                 # present in the measured UTF-8 document.
                 html_path.write_bytes(html_bytes)
                 plan_path.write_text(json.dumps(plan, ensure_ascii=False, indent=2, allow_nan=False) + "\n", encoding="utf-8")
+                # Both themes use this exact delivery. Publish only after the
+                # page plan, bytes, image, text and resource checks have passed.
+                if preview_callback is not None and not errors and not requests:
+                    if not page.evaluate("window.reportRuntime.error"):
+                        preview_callback(html_bytes, plan_path)
                 layout_seconds = monotonic() - started - fonts_seconds
                 page.emulate_media(media="print")
                 print_session = context.new_cdp_session(page)

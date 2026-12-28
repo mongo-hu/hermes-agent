@@ -34,6 +34,7 @@ type PreviewWebview = HTMLElement & {
 
 interface PreviewPaneProps {
   embedded?: boolean
+  verifyBeforeRead?: () => Promise<boolean>
   onRestartServer?: (url: string, context?: string) => Promise<string>
   reloadRequest?: number
   setTitlebarToolGroup?: SetTitlebarToolGroup
@@ -173,6 +174,7 @@ const TITLEBAR_GROUP_ID = 'preview'
 
 export function PreviewPane({
   embedded = false,
+  verifyBeforeRead,
   onRestartServer,
   reloadRequest = 0,
   setTitlebarToolGroup,
@@ -517,6 +519,7 @@ export function PreviewPane({
 
   useEffect(() => {
     if (
+      verifyBeforeRead ||
       target.kind !== 'file' ||
       isDesktopFsRemoteMode() ||
       !window.hermesDesktop?.watchPreviewFile ||
@@ -601,7 +604,7 @@ export function PreviewPane({
         void window.hermesDesktop?.stopPreviewFileWatch?.(watchId)
       }
     }
-  }, [appendConsoleEntry, copy, reloadPreview, target.kind, target.url])
+  }, [appendConsoleEntry, copy, reloadPreview, target.kind, target.url, verifyBeforeRead])
 
   useEffect(() => {
     const host = hostRef.current
@@ -752,18 +755,21 @@ export function PreviewPane({
               error={loadError}
               onOpenInBrowser={
                 target.dfmReport
-                  ? () => {
+                  ? async () => {
+                      if (verifyBeforeRead && !(await verifyBeforeRead())) return
                       const bridge = window.hermesDesktop?.openPreviewInBrowser
                       if (bridge) {
-                        void bridge(loadError.url)
+                        void bridge(verifyBeforeRead ? target.url : loadError.url)
                       } else {
-                        void window.hermesDesktop?.openExternal?.(loadError.url)
+                        void window.hermesDesktop?.openExternal?.(verifyBeforeRead ? target.url : loadError.url)
                       }
                     }
                   : undefined
               }
               onRestartServer={target.kind === 'url' && onRestartServer ? () => void restartServer() : undefined}
-              onRetry={reloadPreview}
+              onRetry={verifyBeforeRead
+                ? () => void verifyBeforeRead().then(ok => { if (ok) reloadPreview() })
+                : reloadPreview}
               restarting={restartingServer}
             />
           )}

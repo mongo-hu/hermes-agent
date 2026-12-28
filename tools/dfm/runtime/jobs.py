@@ -52,8 +52,11 @@ from ..report_catalog import REPORT_FORMAT_VERSION, require_report_header, requi
 from ..reporting.fact_runtime import CANDIDATE_KINDS, FACT_KINDS, FALLBACK_KINDS, SOURCE_FAILURE_CODES, choose_fact_fallback, generate_fact_candidate, input_identity
 from ..reporting.fact_interpretation import interpretation_context, validate_interpretation
 from ..reporting.html import materialize_html_runtime
+from ..reporting.report_preview import (
+    Preview, claim_with_receipt, clear_receipt, prior_preview, unique_run,
+)
 from ..reporting.result_assembler import materialize_result_reports
-from ..reporting.report_input import REPORT_INPUT_KIND, ValidatedReportInput, materialize_report_input
+from ..reporting.report_input import REPORT_INPUT_KIND, ValidatedReportInput, materialize_report_input, read_report_input
 from ..viewer import materialize_viewer_manifest
 from .objective_cache import ObjectiveOperationCache
 from .geometric_batches import PublicationWindow
@@ -111,6 +114,8 @@ class JobManager:
         self._tokens: dict[str, CancellationToken] = {}
         self._listeners: dict[str, Callable[[RunRecord], None]] = {}
         self._report_ai_windows: dict[tuple[str, str], dict] = {}
+        self._report_previews: dict[tuple[str, str], tuple[Preview, str]] = {}
+        self._retry_receipts: set[tuple[str, str]] = set()
         self._lock = RLock()
         self._closed = False
         self.runtime_id = f"runtime_{uuid4().hex[:16]}"
@@ -325,7 +330,15 @@ class JobManager:
         with self._lock:
             if self._futures.get(key) is future:
                 self._futures.pop(key, None)
-                self._owners.pop(key, None)
+                owner = self._owners.pop(key, None)
+                if self._closed and future.cancelled() and owner is not None:
+                    # Queue shutdown can cancel a report before _execute_report
+                    # runs. Drop only local references. The next runtime still
+                    # needs the durable receipt to recover an interrupted retry.
+                    self._tokens.pop(key, None)
+                    self._listeners.pop(key, None)
+                    self._report_previews.pop(owner, None)
+                    self._retry_receipts.discard(owner)
 
     def active_run_ids(self) -> list[tuple[str, str]]:
         """All live executions, including queued and rendering reports."""
@@ -487,6 +500,151 @@ class JobManager:
     def _report_job_key(run_id: str) -> str:
         return f"{run_id}{_REPORT_JOB_SUFFIX}"
 
+    def _show_preview(self, project_id, original, source, deadline, token, preview, *, window=None):
+        """A preview has no authority to commit the Run or extend the AI window."""
+        key = (project_id, original.run_id)
+
+        def owned(manifest):
+            # The full original was validated before starting the renderer.
+            # Compare the complete current plan and sealed input with it under
+            # the project lock. Only the decision leaves this read projection.
+            current = unique_run(manifest, original.run_id)
+            self._check_fact_identity(current, original, source, deadline, token)
+            plan = current.plan_snapshot or {}
+            metadata = plan.get("report_metadata")
+            if not isinstance(metadata, dict):
+                return False
+            require_report_header(metadata, plan.get("ontology_snapshot_id", ""),
+                                  plan.get("ontology_snapshot_sha256", ""),
+                                  supported_formats=self.SUPPORTED_REPORT_FORMATS)
+            return (manifest.project_id == project_id and current.runtime_id == self.runtime_id
+                    and current.runtime_id == original.runtime_id and current.owner_pid == original.owner_pid
+                    and current.owner_pid == os.getpid())
+
+        if (preview.run_id != original.run_id or preview.input_sha256 != source.sha256
+                or preview.kind != ("fact" if window is None else "ai")
+                or not self._store(project_id)._read_projection(owned)):
+            return False
+        with self._lock:
+            if self._closed or token.is_cancelled or time.monotonic() >= deadline:
+                return False
+            if window is not None:
+                if self._report_ai_windows.get(key) is not window or window["closed"]:
+                    return False
+            elif key in self._report_ai_windows:
+                return False
+            self._report_previews[key] = (preview, "generating")
+        return True
+
+    def report_preview(self, project_id, run_id, *, verify=True):
+        key = (project_id, run_id)
+        with self._lock:
+            if self._closed:
+                return None
+            active = self._report_previews.get(key)
+        store = self._store(project_id)
+
+        def select(current):
+            run = unique_run(current, run_id)
+            if current.project_id != project_id or run.status not in (RunStatus.REPORTING, RunStatus.FAILED):
+                return None
+            source = self._fixed_report_input(run)
+            restored = active is None or run.status is RunStatus.FAILED
+            if run.status is RunStatus.FAILED:
+                preview, state = prior_preview(current, run, source), "failed"
+            elif run.runtime_id == self.runtime_id and run.owner_pid == os.getpid():
+                preview, state = active or (prior_preview(current, run, source), "generating")
+            else:
+                return None
+            if preview is None:
+                return None
+            if preview.kind == "fact" and any(
+                item.kind == "report_fact_html" and item.sha256 == preview.html_sha256
+                and item.logical_id == input_identity(source) and item.run_id == run_id
+                and item.relative_path == f"runs/{run_id}/artifacts/report_candidates/{preview.generation}/report.html"
+                for item in run.artifacts
+            ):
+                state = "ready"
+            return preview, state, source, run.status, run.runtime_id, run.plan_id, restored
+
+        try:
+            selection = store._read_projection(select)
+            if not selection:
+                return None
+            preview, state, source, status, _, _, restored = selection
+            directory = self.workspace.project_dir(project_id)
+            if verify:
+                # Opening is separate from cheap status polls. Check the
+                # immutable input before handing out a verified document.
+                if restored:
+                    run = store.load_run(run_id)
+                    self.require_report_support(run)
+                    if not self._is_fact_report(run) or self._fixed_report_input(run) != source:
+                        return None
+                    if read_report_input(directory, source, run=run).get("project_id") != project_id:
+                        return None
+                else:
+                    self._validate_artifact(directory, source)
+            result = preview.response(directory, source, state, verify=verify)
+            if verify and store._read_projection(select) != selection:
+                return None
+            if status is RunStatus.REPORTING:
+                with self._lock:
+                    if self._closed or self._report_previews.get(key) != active:
+                        return None
+                    if preview.kind == "ai":
+                        window = self._report_ai_windows.get(key)
+                        if not window or window["closed"] or time.monotonic() >= window["deadline"]:
+                            return None
+            return result
+        except (DFMError, OSError, TypeError, AttributeError, ValueError):
+            return None
+
+    def retry_report_preview(self, project_id, run_id, generation):
+        key = (project_id, run_id)
+        response = self.report_preview(project_id, run_id)
+        if not response or not response["retryable"] or generation != response["generation"]:
+            raise DFMError("report_preview_stale", "该次导出已结束或正在重试，请刷新报告状态。")
+        if response["kind"] == "ai":
+            with self._lock:
+                window = self._report_ai_windows.get(key)
+                value = self._report_previews.get(key)
+                if (self._closed or not window or window["closed"] or time.monotonic() >= window["deadline"]
+                        or not value or value[0].generation != generation or value[1] != "failed"):
+                    raise DFMError("report_preview_stale", "本次 AI 解读已结束或正在重试。")
+                self._report_previews[key] = (value[0], "generating")
+                window["retry"] = True
+                window["wake"].set()
+        else:
+            store = self._store(project_id)
+            run = store.load_run(run_id)
+            source = self._fixed_report_input(run)
+            previous = store._read_projection(
+                lambda current: prior_preview(current, unique_run(current, run_id), source))
+            if previous is None or previous.generation != generation:
+                raise DFMError("report_preview_stale", "报告代次已变，请刷新报告状态。")
+            # Rebuild only the report from the sealed input. A recovered
+            # process cannot open a new model window.
+            self.start_report(project_id, run_id, recovering=run.runtime_id != self.runtime_id,
+                              _retry_preview=previous)
+        return self.report_preview(project_id, run_id, verify=False)
+
+    def _finish_retry_receipt(self, project_id, run_id):
+        # A stale receipt can never be used on a terminal run. Cleanup is
+        # opportunistic and cannot turn a committed success into a failure.
+        with self._lock:
+            key = (project_id, run_id)
+            if key not in self._retry_receipts:
+                return
+            self._retry_receipts.discard(key)
+        try:
+            store = self._store(project_id)
+            status = store._read_projection(lambda current: unique_run(current, run_id).status)
+            if status in (RunStatus.SUCCEEDED, RunStatus.CANCELLED):
+                store.update(lambda current: clear_receipt(current, run_id))
+        except (DFMError, OSError, TypeError, ValueError):
+            logger.warning("Could not clear obsolete preview recovery receipt.")
+
     def start_report(
         self,
         project_id: str,
@@ -497,6 +655,7 @@ class JobManager:
         *,
         on_update: Callable[[RunRecord], None] | None = None,
         recovering: bool = False,
+        _retry_preview: Preview | None = None,
     ) -> RunRecord:
         """Queue final report rendering without blocking the caller."""
 
@@ -514,7 +673,12 @@ class JobManager:
                 raise DFMError("report_pipeline_managed", "新版报告由固定输入自动生成，不能使用旧版渲染回调。")
             if not self._is_fact_report(run) and render is None:
                 raise DFMError("report_content_invalid", "Legacy reports require their existing render callback.")
-            retryable_report = (
+            if _retry_preview is not None and (
+                run.status is not RunStatus.FAILED or not self._is_fact_report(run)
+                or self._fixed_report_input(run).sha256 != _retry_preview.input_sha256
+            ):
+                raise DFMError("report_preview_stale", "本次报告已不能重试。")
+            retryable_report = _retry_preview is not None or (
                 run.status is RunStatus.FAILED
                 and any(
                     item.kind == "report_html_runtime" for item in run.artifacts
@@ -546,9 +710,14 @@ class JobManager:
                 if self._is_fact_report(run):
                     # Each manager has a private scheduling lock. Ownership
                     # must also be checked under the shared manifest lock.
-                    if item.status is not RunStatus.REPORTING:
+                    if _retry_preview is not None:
+                        if (item.status is not RunStatus.FAILED
+                                or self._fixed_report_input(item) != self._fixed_report_input(run)
+                                or item.plan_id != run.plan_id or item.plan_snapshot != run.plan_snapshot):
+                            raise DFMError("report_preview_stale", "本次报告已不能重试。")
+                    elif item.status is not RunStatus.REPORTING:
                         return item
-                    if (item.runtime_id != self.runtime_id
+                    if (_retry_preview is None and item.runtime_id != self.runtime_id
                             and self._pid_is_alive(item.owner_pid)):
                         return item
                     if item.plan_snapshot != run.plan_snapshot:
@@ -558,11 +727,19 @@ class JobManager:
                                heartbeat_at=_utc_now(), stage=STAGE_REPORT_QUEUED,
                                error=None, owner_pid=os.getpid(), runtime_id=self.runtime_id)
 
-            queued = self._replace_run(
-                project_id,
-                run_id,
-                claim,
-            )
+            if _retry_preview is not None:
+                store = self._store(project_id)
+                source = self._fixed_report_input(run)
+                saved = store.update(lambda current: claim_with_receipt(
+                    current, project_id, run_id, source, _retry_preview, claim))
+                queued = unique_run(saved, run_id)
+                self._retry_receipts.add((project_id, run_id))
+            else:
+                queued = self._replace_run(project_id, run_id, claim)
+                if claimed and recovering and self._is_fact_report(queued):
+                    if self._store(project_id)._read_projection(
+                        lambda current: run_id in (current.capabilities.get("report_preview_recovery_v1") or {})):
+                        self._retry_receipts.add((project_id, run_id))
             if not claimed:
                 return queued
             token = CancellationToken()
@@ -580,6 +757,8 @@ class JobManager:
                 )
             except Exception:
                 self._tokens.pop(job_key, None)
+                self._report_previews.pop((project_id, run_id), None)
+                self._retry_receipts.discard((project_id, run_id))
                 self._mark_failure(
                     project_id,
                     run_id,
@@ -683,6 +862,8 @@ class JobManager:
             with self._lock:
                 self._tokens.pop(job_key, None)
                 self._listeners.pop(job_key, None)
+                self._report_previews.pop((project_id, run_id), None)
+            self._finish_retry_receipt(project_id, run_id)
 
     @staticmethod
     def _fixed_report_input(run: RunRecord) -> ArtifactRecord:
@@ -693,6 +874,9 @@ class JobManager:
 
     def _check_fact_commit(self, run, original, input_artifact, deadline, token) -> None:
         self.require_report_support(run)
+        self._check_fact_identity(run, original, input_artifact, deadline, token)
+
+    def _check_fact_identity(self, run, original, input_artifact, deadline, token) -> None:
         if self._closed:
             raise DFMError("report_runtime_stopped", "报告运行进程已停止，保留数据供恢复。")
         token.raise_if_cancelled()
@@ -800,7 +984,9 @@ class JobManager:
                                                   validated=validated,
                                                   ai_enabled=ai_enabled,
                                                   on_progress=on_fact_progress,
-                                                  on_evidence_detail=on_fact_progress)
+                                                  on_evidence_detail=on_fact_progress,
+                                                  on_preview=lambda row: self._show_preview(
+                                                      project_id, original, input_artifact, deadline, token, row))
             candidates = self._validate_fact_candidates(project_dir, run_id, input_artifact, candidates)
 
             def register(current):
@@ -936,11 +1122,17 @@ class JobManager:
         self._advance_stage(project_id, run_id, STAGE_REPORT_EDITING, 98,
                             listener_key=job_key)
         started = False
+
+        def on_ai_preview(row):
+            token.raise_if_cancelled()
+            return self._show_preview(project_id, original, source, deadline, child_token, row, window=window)
+
         def render():
             try:
                 rows = generate_fact_candidate(self.workspace.project_dir(project_id), original, source,
                     deadline=deadline, cancellation=child_token, validated=validated,
-                    interpretation=window["submission"], base_document=window["document"])
+                    interpretation=window["submission"], base_document=window["document"],
+                    on_preview=on_ai_preview)
                 rows = self._validate_fact_candidates(self.workspace.project_dir(project_id), run_id, source, rows)
                 with self._lock:
                     if not window["closed"] and time.monotonic() < deadline:
@@ -948,8 +1140,14 @@ class JobManager:
             except DFMError as exc:
                 with self._lock:
                     if not window["closed"]:
+                        active = self._report_previews.get(key)
                         if exc.code in SOURCE_FAILURE_CODES:
                             window["fatal"] = exc
+                        elif (exc.code == "report_export_failed" and active and active[0].kind == "ai"
+                              and active[1] == "generating" and vars(active[0]) == exc.details.get("preview")):
+                            # Only a PDF failure after a checked AI document can
+                            # retry the same submission, inside this deadline.
+                            self._report_previews[key] = (active[0], "failed")
                         else:
                             window["failed"] = True
             except Exception:
@@ -975,6 +1173,8 @@ class JobManager:
                         break
                     if window.get("result") is not None:
                         return window["result"], deadline
+                    if window.pop("retry", False):
+                        started = False
                     if window["submission"] is not None and not started:
                         started = True
                         # A private thread only waits on its owned, killable
@@ -2093,6 +2293,9 @@ class JobManager:
                     # No _execute_report finally block will run for a queued job.
                     self._tokens.pop(report_key, None)
                     self._listeners.pop(report_key, None)
+                self._report_previews.pop((project_id, run_id), None)
+                if report_future and report_future.cancelled():
+                    self._finish_retry_receipt(project_id, run_id)
                 return cancelled
             if run.status is RunStatus.REPORTING:
                 job_key = self._report_job_key(run_id)

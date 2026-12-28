@@ -13,6 +13,7 @@ import { titlebarHeaderBaseClass } from '../shell/titlebar'
 
 import { DfmMeasurement, type DfmMeasurementActions } from './dfm-measurement'
 import { DfmViewerPane } from './dfm-viewer-pane'
+import { useReportPreview } from './use-report-preview'
 
 const STATUS_COPY: Record<DfmViewerTarget['status'], string> = {
   completed: '分析完成',
@@ -37,9 +38,16 @@ function RunElapsed({ started }: { started: number }) {
   return <span className="tabular-nums">本次运行 {Math.floor(seconds / 60)}分{String(seconds % 60).padStart(2, '0')}秒</span>
 }
 
-function RunProgress({ progress }: { progress: DfmReportProgress }) {
-  const { stage, status, createdAt, updatedAt, detail, percent } = progress
+function RunProgress({ progress, exporting }: { progress: DfmReportProgress; exporting?: boolean }) {
+  const { stage, status, createdAt, updatedAt, detail, percent: value } = progress
   const reporting = status === 'reporting'
+  const interpretation = reporting && stage === 'report_editing'
+  const arranging = reporting && stage === 'report_finalizing'
+  const percent = interpretation || arranging || exporting ? undefined : value
+  const step = interpretation ? '等待 AI 解读'
+    : exporting ? '正在生成 PDF'
+      : arranging ? '正在编排解读版报告'
+        : formatDfmReportStage(stage || (reporting ? 'report_queued' : 'starting'))
   // Keep raw feature identities available on hover without pushing the
   // changing counts offscreen, especially in a narrow workbench.
   const visibleDetail = detail?.split(' · ').filter(part => !/^(feature-|G_)/.test(part)).join(' · ') || detail
@@ -47,7 +55,7 @@ function RunProgress({ progress }: { progress: DfmReportProgress }) {
     <div className="basis-full space-y-1 text-xs text-muted-foreground">
       <div className="flex flex-wrap items-center gap-x-3 gap-y-1">
         <span className="font-medium text-foreground" role="status">
-          {reporting ? '报告生成中 · ' : ''}{formatDfmReportStage(stage || (reporting ? 'report_queued' : 'starting'))}
+          {reporting ? '报告生成中 · ' : ''}{step}
         </span>
         {percent !== undefined && <span className="tabular-nums">总进度 {percent}%</span>}
         {createdAt !== undefined && <RunElapsed started={createdAt} />}
@@ -63,12 +71,34 @@ export function DfmWorkbench({ analysisView, measurementActions, onContinueAnaly
   const record = useStore($dfmReportRecord)
   const preview = useStore($previewTarget)
   const reportProgress = useStore($dfmReportProgress)
-  const identity = record?.normalized.dfmReport
-  const report =
-    identity &&
-    (!target || (target.projectId === identity.projectId && (!target.runId || target.runId === identity.runId)))
-      ? record.normalized
-      : null
+  const candidate = useReportPreview(target, reportProgress)
+  const saved = record?.normalized.dfmReport
+  const available = saved && (!target || (target.projectId === saved.projectId && (!target.runId || target.runId === saved.runId)))
+    ? record.normalized : null
+  const [reading, setReading] = useState<typeof preview>(null)
+  useEffect(() => {
+    if (preview?.dfmReport && preview.url === available?.url && !saved?.isFactPreview) setReading(preview)
+    else if (!preview) setReading(null)
+  }, [available?.url, preview, saved?.isFactPreview])
+  const next = candidate.current?.target ?? available
+  const readingPrevious = preview === reading && preview?.dfmReport && next?.dfmReport &&
+    preview.dfmReport.sessionId === next.dfmReport.sessionId &&
+    preview.dfmReport.projectId === next.dfmReport.projectId &&
+    preview.dfmReport.runId !== next.dfmReport.runId
+  const early = readingPrevious || (available && !saved?.isFactPreview && saved?.runId === candidate.current?.target.dfmReport?.runId)
+    ? undefined : candidate.current
+  const report = readingPrevious ? preview : early?.target ?? available
+  const identity = report?.dfmReport
+  const waitingPdf = Boolean(early && early.state !== 'ready')
+  const disabled = waitingPdf && (!candidate.connected || candidate.pending)
+  const openReport = () => {
+    candidate.manual()
+    if (waitingPdf) void candidate.open()
+    else if (report) setPreviewTarget(report)
+  }
+  const reloadReport = async () => {
+    if (!waitingPdf || await candidate.reload()) setReloadRequest(value => value + 1)
+  }
   const isFactPreview = Boolean(report?.dfmReport?.isFactPreview)
   const activeProgress =
     reportProgress &&
@@ -100,7 +130,7 @@ export function DfmWorkbench({ analysisView, measurementActions, onContinueAnaly
   }, [reportKey, showingReport])
 
   async function openReportExternally() {
-    if (!report) return
+    if (!report || (waitingPdf && !(await candidate.reload()))) return
 
     try {
       if (!window.hermesDesktop?.openPreviewInBrowser) throw new Error('桌面浏览器入口不可用。')
@@ -126,7 +156,7 @@ export function DfmWorkbench({ analysisView, measurementActions, onContinueAnaly
   }
 
   async function exportReportPdf(dark: boolean) {
-    if (!report || exportingPdf) return
+    if (!report || waitingPdf || exportingPdf) return
     setExportingPdf(dark ? 'black' : 'white')
     try {
       if (!window.hermesDesktop?.exportReportPdf) throw new Error('桌面 PDF 导出入口不可用。')
@@ -213,7 +243,7 @@ export function DfmWorkbench({ analysisView, measurementActions, onContinueAnaly
                 className="rounded px-3 py-1 text-sm aria-selected:bg-primary/12 aria-selected:text-primary disabled:opacity-50"
                 aria-selected={!showingReport}
                 disabled={!target}
-                onClick={() => setPreviewTarget(null)}
+                onClick={() => { candidate.manual(); setPreviewTarget(null) }}
                 role="tab"
                 type="button"
               >
@@ -222,8 +252,8 @@ export function DfmWorkbench({ analysisView, measurementActions, onContinueAnaly
               <button
                 className="rounded px-3 py-1 text-sm aria-selected:bg-primary/12 aria-selected:text-primary disabled:opacity-50"
                 aria-selected={showingReport}
-                disabled={!report}
-                onClick={() => report && setPreviewTarget(report)}
+                disabled={!report || disabled}
+                onClick={openReport}
                 role="tab"
                 type="button"
               >
@@ -247,8 +277,8 @@ export function DfmWorkbench({ analysisView, measurementActions, onContinueAnaly
               </div>
             )}
             {report && !showingReport && (
-              <button className="ml-auto text-sm text-primary" onClick={() => setPreviewTarget(report)} type="button">
-                {isFactPreview ? '查看事实版报告' : '查看报告'}
+              <button className="ml-auto text-sm text-primary disabled:opacity-50" disabled={disabled} onClick={openReport} type="button">
+                {isFactPreview ? '查看事实版报告' : early?.kind === 'ai' ? '查看 AI 版报告' : '查看报告'}
               </button>
             )}
             {showingReport && (
@@ -261,16 +291,16 @@ export function DfmWorkbench({ analysisView, measurementActions, onContinueAnaly
                 >
                   {expandedReading ? '并排查看' : '展开阅读'}
                 </button>
-                <button className="text-sm" onClick={() => setReloadRequest(value => value + 1)} type="button">
+                <button className="text-sm" disabled={disabled} onClick={() => void reloadReport()} type="button">
                   重新加载报告
                 </button>
                 <button className="text-sm disabled:opacity-50" disabled={savingReport} onClick={() => void saveReport()} type="button">
                   {savingReport ? '正在另存…' : '另存报告'}
                 </button>
-                <button className="text-sm disabled:opacity-50" disabled={exportingPdf !== null} onClick={() => void exportReportPdf(false)} type="button">
+                <button className="text-sm disabled:opacity-50" disabled={waitingPdf || exportingPdf !== null} onClick={() => void exportReportPdf(false)} type="button">
                   {exportingPdf === 'white' ? '导出中…' : '导出白色 PDF'}
                 </button>
-                <button className="text-sm disabled:opacity-50" disabled={exportingPdf !== null} onClick={() => void exportReportPdf(true)} type="button">
+                <button className="text-sm disabled:opacity-50" disabled={waitingPdf || exportingPdf !== null} onClick={() => void exportReportPdf(true)} type="button">
                   {exportingPdf === 'black' ? '导出中…' : '导出黑色 PDF'}
                 </button>
                 <button className="text-sm" onClick={() => void openReportExternally()} type="button">
@@ -286,7 +316,30 @@ export function DfmWorkbench({ analysisView, measurementActions, onContinueAnaly
                 事实版已就绪，可先查看。
               </span>
             )}
-            {activeProgress && !target?.failure && <RunProgress key={activeProgress.runId} progress={activeProgress} />}
+            {readingPrevious && (
+              <button type="button" className="text-sm text-primary" disabled={Boolean(candidate.current && (candidate.pending || !candidate.connected))}
+                onClick={() => candidate.current ? void candidate.open() : setPreviewTarget(available)}>查看本次报告</button>
+            )}
+            {early?.kind === 'ai' && <span className="basis-full text-xs text-primary" role="status">AI 版已就绪，可先查看。</span>}
+            {waitingPdf && (
+              <div className="flex basis-full items-center gap-2 text-xs" role={early?.state === 'failed' ? 'alert' : 'status'}>
+                {early?.state === 'failed' ? (
+                  <>
+                    <span>PDF 生成失败，仍可阅读和另存 HTML 报告。</span>
+                    {early.retryable && (
+                      <button className="text-primary underline disabled:opacity-50" disabled={disabled}
+                        onClick={() => void candidate.retry()} type="button">
+                        {candidate.pending ? '正在核对…' : '重试生成 PDF'}
+                      </button>
+                    )}
+                  </>
+                ) : 'PDF 生成中，完成后可导出白色或黑色 PDF。'}
+                {!candidate.connected && <span>正在等待重新连接。</span>}
+              </div>
+            )}
+            {early && candidate.error && <span className="basis-full text-xs" role="alert">{candidate.error}</span>}
+            {activeProgress && !target?.failure && <RunProgress key={activeProgress.runId} progress={activeProgress}
+              exporting={early?.state === 'generating'} />}
           </div>
           <div className="relative min-h-0 overflow-hidden">
             <div className="h-full min-h-0" hidden={showingReport}>
@@ -295,7 +348,8 @@ export function DfmWorkbench({ analysisView, measurementActions, onContinueAnaly
             </div>
             {report && (showingReport || openedReportKey === reportKey) && (
               <div className="absolute inset-0" hidden={!showingReport}>
-                <PreviewPane embedded reloadRequest={reloadRequest} target={report} />
+                <PreviewPane embedded reloadRequest={reloadRequest} target={report}
+                  verifyBeforeRead={waitingPdf ? candidate.reload : undefined} />
               </div>
             )}
           </div>

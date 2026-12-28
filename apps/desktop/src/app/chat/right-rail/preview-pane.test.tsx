@@ -113,6 +113,25 @@ describe('PreviewPane console state', () => {
     expect(stopPreviewFileWatch).toHaveBeenCalledWith('watch-1')
   })
 
+  it('requires verification before reading an unpublished HTML again and preserves the live pane at handoff', () => {
+    const watchPreviewFile = vi.fn(async () => ({ id: 'watch-1', path: '/reports/report.html' }))
+    const onPreviewFileChanged = vi.fn(() => vi.fn())
+    vi.stubGlobal('hermesDesktop', { watchPreviewFile, onPreviewFileChanged })
+    const path = '/reports/report.html'
+    const target = {
+      kind: 'file' as const, label: 'report.html', path, previewKind: 'html' as const,
+      renderMode: 'preview' as const, source: path, url: 'file://' + path,
+      dfmReport: { sessionId: 's', projectId: 'p', runId: 'r', path }
+    }
+    const { container, rerender } = render(<PreviewPane embedded target={target} verifyBeforeRead={async () => false} />)
+    const webview = container.querySelector('webview')
+    expect(webview).toBeTruthy()
+    expect(watchPreviewFile).not.toHaveBeenCalled()
+    rerender(<PreviewPane embedded target={target} />)
+    expect(container.querySelector('webview')).toBe(webview)
+    expect(watchPreviewFile).toHaveBeenCalledTimes(1)
+  })
+
   it('does not watch backend-only remote filesystem previews locally', () => {
     const watchPreviewFile = vi.fn(async () => ({ id: 'watch-1', path: '/remote/file.txt' }))
     const onPreviewFileChanged = vi.fn(() => vi.fn())
