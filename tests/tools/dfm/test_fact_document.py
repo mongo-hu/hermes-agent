@@ -154,7 +154,22 @@ def test_v14_source_row_reference_becomes_explicit_alternative_condition(rule_id
     assert "与下一行外观盲孔厚度要求为OR" not in shown
 
 
-def test_absence_requires_fixed_structure_scope_and_is_not_incomplete_or_a_gap(fact_input):
+def _set_recognition_coverage(fact_input, report_case, kind, *statuses):
+    from tests.tools.dfm.test_report_input import _freeze_sources
+    from tools.dfm.reporting.report_sources import discovery_snapshot_content_hash
+
+    _, manifest, run, _ = report_case
+    snapshot = replace(manifest.discovery_snapshots[0],
+                       coverage=[{"feature_kind": kind, "status": status} for status in statuses])
+    digest = discovery_snapshot_content_hash(snapshot, features=manifest.features, regions=[])
+    manifest = replace(manifest, discovery_snapshots=[replace(snapshot, content_sha256=digest)])
+    _, frozen = _freeze_sources(manifest, replace(run, plan_snapshot=fact_input["plan_snapshot"]))
+    fact_input["plan_snapshot"] = frozen.plan_snapshot
+    fact_input["discovery"] = deepcopy(frozen.plan_snapshot["report_metadata"]["discovery_sources"])
+
+
+def test_absence_requires_fixed_structure_scope_and_is_not_incomplete_or_a_gap(fact_input, report_case):
+    _set_recognition_coverage(fact_input, report_case, "rib", "complete")
     catalog = fact_input["plan_snapshot"]["report_metadata"]["report_catalog"]
     catalog["feature_types"].append({"feature_type_id":"feature.rib", "feature_kind":"rib", "name":"加强筋/肋"})
     catalog["checks"][1]["feature_type_ids"] = ["feature.rib"]
@@ -172,12 +187,54 @@ def test_absence_requires_fixed_structure_scope_and_is_not_incomplete_or_a_gap(f
     # Missing feature-type scope is unknown, never silently absence.
     catalog["checks"][1]["feature_type_ids"] = []
     unknown = project_fact_document(_seal(fact_input)).document
-    assert unknown["counts"]["checks"]["status_counts"]["incomplete"] == 1
+    assert unknown["counts"]["checks"]["status_counts"]["unconfirmed"] == 1
+    assert unknown["categories"][-1]["matrix_checks"] == []
+    assert any(row["status"] == "unconfirmed" and row["check_name"] == "其他检查" for row in unknown["gaps"])
+
+
+@pytest.mark.parametrize("statuses", [(), ("partial",), ("complete", "failed")])
+def test_unverified_coverage_cannot_establish_absence(fact_input, report_case, statuses):
+    _set_recognition_coverage(fact_input, report_case, "rib", *statuses)
+    plan = fact_input["plan_snapshot"]
+    catalog = plan["report_metadata"]["report_catalog"]
+    fact_input["coverage_gaps"] = plan["coverage_gaps"] = []
+    catalog["feature_types"].append({"feature_type_id": "rib", "feature_kind": "rib", "name": "筋"})
+    catalog["checks"][1]["feature_type_ids"] = ["rib"]
+    doc = project_fact_document(_seal(fact_input), worker_support=({"rib"}, set())).document
+    assert doc["counts"]["checks"]["status_counts"]["unconfirmed"] == 1
+    assert doc["counts"]["checks"]["absent"] == 0
+    assert doc["categories"][-1]["unconfirmed_check_count"] == 1
+    assert doc["categories"][-1]["matrix_checks"] == []
+    assert any("覆盖不完整" in row["reason"] for row in doc["gaps"])
+
+
+@pytest.mark.parametrize("support, state", [
+    (None, "incomplete"), (({"main_wall"}, set()), "unsupported"),
+    (({"main_wall"}, {"G_DEPTH"}), "incomplete"),
+])
+def test_present_structure_keeps_its_tile_and_explains_the_gap(fact_input, support, state):
+    plan = fact_input["plan_snapshot"]
+    catalog = plan["report_metadata"]["report_catalog"]
+    fact_input["coverage_gaps"] = plan["coverage_gaps"] = []
+    catalog["feature_types"].append({"feature_type_id": "wall", "feature_kind": "wall", "name": "主体壁"})
+    catalog["checks"][1].update(feature_type_ids=["wall"], rule_version_ids=["rule.other"])
+    catalog["rules"].append(dict(rule_version_id="rule.other", check_id="check.other", name="其他检查",
+                                 conditions=[{"geometric_id": "G_DEPTH"}]))
+    doc = project_fact_document(_seal(fact_input), worker_support=support).document
+    tile, = doc["categories"][-1]["matrix_checks"]
+    assert tile["state"] == state
+    group, = [g for g in doc["gap_groups"] if g["status"] == state and
+              any(i["check_name"] == "其他检查" for i in g["check_entries"])]
+    assert group["reason"]
+    if state == "incomplete":
+        assert tile["gap_group_numbers"] == [group["number"]]
+        assert "已识别到对应结构" in group["reason"]
 
 
 @pytest.mark.parametrize("missing", ["feature", "criterion", "gate", "condition", "optional", "manifest"])
-def test_missing_worker_support_precedes_structure_absence_only_for_required_inputs(
-        fact_input, tmp_path, monkeypatch, missing):
+def test_complete_recognition_without_a_match_precedes_missing_measurements(
+        fact_input, report_case, tmp_path, monkeypatch, missing):
+    _set_recognition_coverage(fact_input, report_case, "irregular_hole", "complete")
     # Use the companion declaration, with no callable geometry program.
     worker = tmp_path / "bin/dfm-geometry.exe"
     worker.parent.mkdir()
@@ -221,7 +278,7 @@ def test_missing_worker_support_precedes_structure_absence_only_for_required_inp
     doc = result.document
     assert result.issue_sources == {1: "evaluation.1"}
     assert doc["counts"]["evaluations"] == {"pass": 1, "fail": 1, "indeterminate": 1, "not_applicable": 1, "total": 4}
-    expected = {"optional": "absent", "manifest": "incomplete"}.get(missing, "unsupported")
+    expected = {"feature": "unsupported", "manifest": "unconfirmed"}.get(missing, "absent")
     assert doc["counts"]["checks"]["status_counts"][expected] == 1
     for category in doc["categories"][:2]:
         assert any(group["state"] == expected and "其他检查" in group["check_names"]

@@ -103,6 +103,26 @@ def read_worker_support(configured: str, versions=()) -> tuple[set[str], set[str
     return None
 
 
+def _report_support(plan, executable):
+    """Use the run's sealed declaration. Only older plans need an installed companion."""
+    entries = plan.report_metadata["discovery_sources"]["snapshots"]
+    versions = {fragment.capability_version for fragment in plan.active_plan_fragments()}
+    if not any("worker_support" in entry for entry in entries):
+        legacy = read_worker_support(executable, versions) if versions else None
+        return legacy if legacy and legacy[0] else None
+    supports = [entry.get("worker_support") for entry in entries]
+    first = supports[0]
+    if not isinstance(first, dict) or any(item != first for item in supports):
+        return None
+    if not isinstance(first.get("identity"), str) or not first["identity"] or versions - {first["identity"]}:
+        return None
+    kinds, measurements = first.get("feature_kinds"), first.get("measurements")
+    if (isinstance(kinds, list) and kinds and isinstance(measurements, list)
+            and all(isinstance(item, str) and item for item in [*kinds, *measurements])):
+        return set(kinds), set(measurements)
+    return None
+
+
 def _read_submission(output_dir, key, max_wait):
     """The bounded parent keeps draining both pipes while we wait for one response."""
     path = output_dir / ".interpretation"
@@ -219,8 +239,7 @@ def build_in_process(request: dict) -> dict:
         report_progress("report_projecting", 91)
         from ..contracts import PlanRecord
         plan = PlanRecord.from_dict(payload["plan_snapshot"])
-        versions = {item.capability_version for item in plan.active_plan_fragments()}
-        support = read_worker_support(request.get("geometry_executable", ""), versions)
+        support = _report_support(plan, request.get("geometry_executable", ""))
         projection = project_fact_document(payload, worker_support=support)
         document, evidence_files = populate_fact_evidence(
             project_dir, payload, projection, output_dir, include_viewer=True,

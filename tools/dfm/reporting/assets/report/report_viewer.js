@@ -2388,6 +2388,10 @@
         const parts = stateKeys.filter(k => counts[k]).map(k => `${evalLabels[k]} ${counts[k]}`);
         tipCard.append(node("div", "tt-l", `判定 ${total} 次：${parts.join(" · ")}`));
       }
+      if (sc.state === "incomplete" && !total) {
+        const reasons = list(D.gap_groups).filter(g => list(sc.gapNumbers).includes(g.number)).map(g => g.reason);
+        if (reasons.length) tipCard.append(node("div", "tt-l", [...new Set(reasons)].join("；")));
+      }
       if (sc.state === "unsupported") tipCard.append(node("div", "tt-l", "当前版本不能自动计算，与本次模型无关。"));
       if (sc.refCategoryNumber) tipCard.append(node("div", "tt-l", `这项检查同属${cats.get(sc.refCategoryNumber)?.name || "其他类别"}，详情在那一章。`));
       const issuePage = sc.numbers.length ? planPage("issue", sc.numbers[0]) : undefined;

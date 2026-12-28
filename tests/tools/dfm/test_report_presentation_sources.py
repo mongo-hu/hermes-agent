@@ -298,3 +298,58 @@ def test_stage_two_plan_without_names_is_preserved_but_cannot_be_silently_upgrad
         validate_report_presentation_sources(legacy)
     with pytest.raises(DFMError, match="independent new analysis"):
         freeze_report_presentation_sources(manifest, plan, parent_plan=legacy)
+
+
+def test_report_uses_discovery_handshake_after_worker_replacement(report_case, monkeypatch):
+    """A fresh analysis pins the session's capabilities across a report-input round trip."""
+    from types import SimpleNamespace
+
+    from tools.dfm.discovery import DiscoveryEngine
+    from tools.dfm.feature_recognition.base import FeatureRecognitionResult
+    from tools.dfm.feature_recognition.occt_cpp import OCCTCppFeatureRecognitionProvider
+    from tools.dfm.reporting import fact_runtime
+    from tools.dfm.runtime.process import geometry_capability_identity
+
+    root, manifest, run, artifacts = report_case
+    plan = manifest.plans[0]
+    fragment = plan.plan_fragments[0]
+    capability = {
+        "contract_version": "dfm.geometry/v2", "engine_version": "3.4.2",
+        "schema_bundle_version": "2.14.0", "dependency_fingerprint": fragment.dependency_fingerprint,
+        "feature_kinds": ["main_wall", "rib"],
+        "geometrics": [
+            {"geometric_id": "G_WALL_THK_MIN", "support_status": "supported"},
+            {"geometric_id": "G_RIB_THK_MIN", "support_status": "unsupported"},
+        ],
+    }
+
+    def acquire(project_id):
+        assert project_id == manifest.project_id
+        return SimpleNamespace(session=SimpleNamespace(capability=capability))
+
+    provider = OCCTCppFeatureRecognitionProvider(
+        executable="unused", session_pool=SimpleNamespace(acquire=acquire),
+    )
+    result = FeatureRecognitionResult(manifest.features, {}, worker_snapshot_id=fragment.snapshot_id)
+    monkeypatch.setattr(provider, "recognize", lambda *args, **kwargs: result)
+    refreshed = DiscoveryEngine(geometry_provider=provider).refresh_candidates(manifest, project_dir=root)
+    fragment = replace(fragment, capability_version=geometry_capability_identity(capability))
+    plan = replace(plan, plan_fragments=[fragment])
+    refreshed, run = _freeze_sources(refreshed, replace(run, plan_snapshot=plan.to_dict()))
+    artifact = materialize_report_input(root, refreshed, run, artifacts)
+    payload = read_report_input(root, artifact, run=run)
+    sealed = PlanRecord.from_dict(payload["plan_snapshot"])
+
+    def forbid_installed_declaration(*args, **kwargs):
+        pytest.fail("A sealed analysis must not read a replacement Worker's declaration")
+
+    monkeypatch.setattr(fact_runtime, "read_worker_support", forbid_installed_declaration)
+    assert fact_runtime._report_support(sealed, "replacement") == ({"main_wall", "rib"}, {"G_WALL_THK_MIN"})
+    entry = sealed.report_metadata["discovery_sources"]["snapshots"][0]
+    other = deepcopy(entry)
+    other["worker_support"]["feature_kinds"] = ["main_wall"]
+    sealed.report_metadata["discovery_sources"]["snapshots"].append(other)
+    assert fact_runtime._report_support(sealed, "replacement") is None
+    sealed.report_metadata["discovery_sources"]["snapshots"].pop()
+    entry["worker_support"]["identity"] = "different-build"
+    assert fact_runtime._report_support(sealed, "replacement") is None
