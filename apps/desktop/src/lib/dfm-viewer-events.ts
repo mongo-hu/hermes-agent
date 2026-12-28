@@ -222,6 +222,7 @@ export interface DfmReportProgress {
 
 const REPORT_STAGE_LABELS: Record<string, string> = {
   queued: '等待启动分析',
+  waiting_report_memory: '可用内存不足，等待报告完成后自动开始测量',
   starting: '准备测量',
   objective_load: '读取模型',
   objective_compute: '计算几何量',

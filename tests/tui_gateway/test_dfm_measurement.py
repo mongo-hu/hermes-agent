@@ -47,6 +47,19 @@ def test_desktop_measurement_control(desk):
     assert sessions["first"]["_dfm_stopped"] and not sessions["second"].get("_dfm_stopped")
 
 
+def test_waiting_for_report_can_be_cancelled_only_by_its_owner(desk):
+    _, jobs, calls, query = desk
+    jobs.measurement_status = lambda p, r: "waiting_for_report" if p == "P" else "inactive"
+    assert query("status")["result"] == dict(status="inactive", project_id="P", run_id="run-P",
+                                              waiting_for_report=True)
+    blocked = query("status", session_id="second")["result"]
+    assert blocked["status"] == "blocked"
+    assert not blocked["blocker"]["measuring"] and blocked["blocker"]["waiting_for_report"]
+    assert "error" in query("cancel", session_id="second", project_id="P", run_id="run-P")
+    assert query("cancel", project_id="P", run_id="run-P")["result"]["status"] == "cancelling"
+    assert calls == [("P", "run-P")]
+
+
 def test_poll_follows_only_a_live_launch(desk):
     _, jobs, calls, query = desk
     jobs.measurement_status = lambda p, r: "inactive"

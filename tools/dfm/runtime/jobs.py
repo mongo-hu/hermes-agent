@@ -16,9 +16,11 @@ from pathlib import Path
 import os
 import re
 import time
-from threading import Event, RLock, Thread
+from threading import Condition, Event, RLock, Thread
 from typing import Any, Callable
 from uuid import uuid4
+
+import psutil
 
 from ..analyzers.base import AnalyzerContext, CancellationToken
 from ..analyzers.registry import AnalyzerRegistry
@@ -46,14 +48,17 @@ from ..evidence import FieldEvidenceEngine
 from ..evaluation import EvaluationEngine
 from ..evaluation.engine import PartialEvaluations
 from ..findings import materialize_evaluated_findings
-from ..project.manifest import ManifestStore, ExecutionInputs, ExecutionProjectView, ProgressLinks
+from ..project.manifest import ManifestStore, ExecutionInputs, ExecutionProjectView, ProgressLinks, ReportState
 from ..project.workspace import DFMWorkspace
 from ..report_catalog import REPORT_FORMAT_VERSION, require_report_header, require_report_support
 from ..reporting.fact_runtime import CANDIDATE_KINDS, FACT_KINDS, FALLBACK_KINDS, SOURCE_FAILURE_CODES, choose_fact_fallback, generate_fact_candidate, input_identity
 from ..reporting.fact_interpretation import interpretation_context, validate_interpretation
 from ..reporting.html import materialize_html_runtime
+from ..reporting.report_preview import (
+    Preview, claim_with_receipt, clear_receipt, prior_preview, unique_run,
+)
 from ..reporting.result_assembler import materialize_result_reports
-from ..reporting.report_input import REPORT_INPUT_KIND, ValidatedReportInput, materialize_report_input
+from ..reporting.report_input import REPORT_INPUT_KIND, ValidatedReportInput, materialize_report_input, read_report_input
 from ..viewer import materialize_viewer_manifest
 from .objective_cache import ObjectiveOperationCache
 from .geometric_batches import PublicationWindow
@@ -66,6 +71,22 @@ logger = logging.getLogger(__name__)
 
 
 _REPORT_JOB_SUFFIX = ":report"
+# Only reap a cancelled preparation after closing the AI window. A stuck
+# optional thread must not keep the held report slot or reopen that window.
+_PREPARE_REAP_SECONDS = 0.5
+# Local peaks: 4.77 GiB for a geometry worker plus about 1.2 GiB
+# of headroom when starting a measurement alongside a report.
+_MEASUREMENT_RESERVE = 6 * 1024**3
+_PREPARATION_RESERVE = 1536 * 1024**2
+
+
+def _below_reserve(limit: int) -> bool:
+    try:
+        return psutil.virtual_memory().available < limit
+    except (OSError, psutil.Error, NotImplementedError):
+        # An unavailable system counter must not block a run indefinitely.
+        return False
+
 
 
 def _utc_now() -> str:
@@ -111,7 +132,11 @@ class JobManager:
         self._tokens: dict[str, CancellationToken] = {}
         self._listeners: dict[str, Callable[[RunRecord], None]] = {}
         self._report_ai_windows: dict[tuple[str, str], dict] = {}
+        self._report_previews: dict[tuple[str, str], tuple[Preview, str]] = {}
+        self._retry_receipts: set[tuple[str, str]] = set()
         self._lock = RLock()
+        self._report_finished = Condition(self._lock)
+        self._waiting_for_report: set[str] = set()
         self._closed = False
         self.runtime_id = f"runtime_{uuid4().hex[:16]}"
         self.evaluation_engine = EvaluationEngine()
@@ -132,7 +157,7 @@ class JobManager:
             logger.warning("DFM stage checkpoint deferred: project_id=%s", project_id, exc_info=True)
 
     @staticmethod
-    def _find_run(manifest: ProjectManifest | ExecutionProjectView, run_id: str) -> RunRecord:
+    def _find_run(manifest: ProjectManifest | ExecutionProjectView | ReportState, run_id: str) -> RunRecord:
         for run in manifest.runs:
             if run.run_id == run_id:
                 return run
@@ -191,21 +216,25 @@ class JobManager:
         on_update: Callable[[RunRecord], None] | None = None,
     ) -> RunRecord:
         store = self._store(project_id)
-        manifest = store.load()
-        if idempotency_key:
-            for existing in manifest.runs:
-                if existing.idempotency_key == idempotency_key:
-                    if existing.status is not RunStatus.SUCCEEDED:
-                        self.require_report_support(existing)
-                    return existing
+
+        def select_start(current):
+            existing = next((row for row in current.runs if row.idempotency_key == idempotency_key),
+                            None) if idempotency_key else None
+            return existing, current.input_mode, current.inputs if existing is None else []
+
+        existing, input_mode, inputs = store._read_projection(select_start)
+        if existing is not None:
+            if existing.status is not RunStatus.SUCCEEDED:
+                self.require_report_support(existing)
+            return existing
         if plan is not None:
             self.require_plan_report_support(plan)
         analyzer = self.registry.get(analyzer_key)
         context = AnalyzerContext(
             project_id,
             self.workspace.project_dir(project_id),
-            manifest.input_mode,
-            manifest.inputs,
+            input_mode,
+            inputs,
             plan=plan,
         )
         capability = analyzer.capability(context)
@@ -244,7 +273,7 @@ class JobManager:
                 worker_stdout_path=f"runs/{run_id}/worker.stdout.log",
                 worker_stderr_path=f"runs/{run_id}/worker.stderr.log",
             )
-            store.update(lambda current: replace(current, runs=[*current.runs, run], updated_at=now))
+            store.append_execution(run, updated_at=now)
             if status is RunStatus.BLOCKED:
                 return run
             token = CancellationToken(measurement_timeout_seconds=self.config.geometry_measurement_timeout_seconds)
@@ -296,9 +325,20 @@ class JobManager:
                 return
             self._futures.pop(run_id, None)
             self._owners.pop(run_id, None)
+            waiting = run_id in self._waiting_for_report
+            self._waiting_for_report.discard(run_id)
+            # A deferred preparation is reconsidered on completion, never on
+            # every timeout tick. The waiter rechecks under the same lock, so a
+            # resumed or newly queued measurement still takes precedence.
+            for window in self._report_ai_windows.values():
+                if window.pop("wait_for_measurement", False):
+                    window["wake"].set()
             run = self.status(project_id, run_id)
-            if token.is_cancelled and run.status is RunStatus.RUNNING and (
-                token.measurement_cancelled or not (self._closed and self._is_fact_report(run))
+            if token.is_cancelled and (
+                (waiting and run.status in {RunStatus.QUEUED, RunStatus.RUNNING})
+                or (run.status is RunStatus.RUNNING and (
+                    token.measurement_cancelled or not (self._closed and self._is_fact_report(run))
+                ))
             ):
                 self._mark_failure(project_id, run_id, RunStatus.CANCELLED, "run_cancelled", "The DFM run was cancelled.")
                 run = self.status(project_id, run_id)
@@ -323,9 +363,18 @@ class JobManager:
 
     def _forget_future(self, key: str, future: Future) -> None:
         with self._lock:
+            self._report_finished.notify_all()
             if self._futures.get(key) is future:
                 self._futures.pop(key, None)
-                self._owners.pop(key, None)
+                owner = self._owners.pop(key, None)
+                if self._closed and future.cancelled() and owner is not None:
+                    # Queue shutdown can cancel a report before _execute_report
+                    # runs. Drop only local references. The next runtime still
+                    # needs the durable receipt to recover an interrupted retry.
+                    self._tokens.pop(key, None)
+                    self._listeners.pop(key, None)
+                    self._report_previews.pop(owner, None)
+                    self._retry_receipts.discard(owner)
 
     def active_run_ids(self) -> list[tuple[str, str]]:
         """All live executions, including queued and rendering reports."""
@@ -342,7 +391,7 @@ class JobManager:
         return self._measurement_status(project_id, run_id, cancel=False)
 
     def cancel_measurement(self, project_id: str, run_id: str) -> str:
-        """Request cancellation only for the local executor's measuring phase."""
+        """Cancel a local queued measurement or a running one in its measuring phase."""
         return self._measurement_status(project_id, run_id, cancel=True)
 
     def _measurement_status(self, project_id: str, run_id: str, *, cancel: bool) -> str:
@@ -354,6 +403,11 @@ class JobManager:
             if self._owners.get(run_id) == (project_id, run_id):
                 token = self._tokens.get(run_id)
                 if token is not None:
+                    if run_id in self._waiting_for_report:
+                        if cancel:
+                            token.cancel()
+                            self._report_finished.notify_all()
+                        return "cancelling" if token.is_cancelled else "waiting_for_report"
                     return token.measurement_status(cancel=cancel)
             if run_id in self._tokens or self._report_job_key(run_id) in self._futures:
                 return "inactive"
@@ -487,6 +541,151 @@ class JobManager:
     def _report_job_key(run_id: str) -> str:
         return f"{run_id}{_REPORT_JOB_SUFFIX}"
 
+    def _show_preview(self, project_id, original, source, deadline, token, preview, *, window=None):
+        """A preview has no authority to commit the Run or extend the AI window."""
+        key = (project_id, original.run_id)
+
+        def owned(manifest):
+            # The full original was validated before starting the renderer.
+            # Compare the complete current plan and sealed input with it under
+            # the project lock. Only the decision leaves this read projection.
+            current = unique_run(manifest, original.run_id)
+            self._check_fact_identity(current, original, source, deadline, token)
+            plan = current.plan_snapshot or {}
+            metadata = plan.get("report_metadata")
+            if not isinstance(metadata, dict):
+                return False
+            require_report_header(metadata, plan.get("ontology_snapshot_id", ""),
+                                  plan.get("ontology_snapshot_sha256", ""),
+                                  supported_formats=self.SUPPORTED_REPORT_FORMATS)
+            return (manifest.project_id == project_id and current.runtime_id == self.runtime_id
+                    and current.runtime_id == original.runtime_id and current.owner_pid == original.owner_pid
+                    and current.owner_pid == os.getpid())
+
+        if (preview.run_id != original.run_id or preview.input_sha256 != source.sha256
+                or preview.kind != ("fact" if window is None else "ai")
+                or not self._store(project_id)._read_projection(owned)):
+            return False
+        with self._lock:
+            if self._closed or token.is_cancelled or time.monotonic() >= deadline:
+                return False
+            if window is not None:
+                if self._report_ai_windows.get(key) is not window or window["closed"]:
+                    return False
+            elif key in self._report_ai_windows:
+                return False
+            self._report_previews[key] = (preview, "generating")
+        return True
+
+    def report_preview(self, project_id, run_id, *, verify=True):
+        key = (project_id, run_id)
+        with self._lock:
+            if self._closed:
+                return None
+            active = self._report_previews.get(key)
+        store = self._store(project_id)
+
+        def select(current):
+            run = unique_run(current, run_id)
+            if current.project_id != project_id or run.status not in (RunStatus.REPORTING, RunStatus.FAILED):
+                return None
+            source = self._fixed_report_input(run)
+            restored = active is None or run.status is RunStatus.FAILED
+            if run.status is RunStatus.FAILED:
+                preview, state = prior_preview(current, run, source), "failed"
+            elif run.runtime_id == self.runtime_id and run.owner_pid == os.getpid():
+                preview, state = active or (prior_preview(current, run, source), "generating")
+            else:
+                return None
+            if preview is None:
+                return None
+            if preview.kind == "fact" and any(
+                item.kind == "report_fact_html" and item.sha256 == preview.html_sha256
+                and item.logical_id == input_identity(source) and item.run_id == run_id
+                and item.relative_path == f"runs/{run_id}/artifacts/report_candidates/{preview.generation}/report.html"
+                for item in run.artifacts
+            ):
+                state = "ready"
+            return preview, state, source, run.status, run.runtime_id, run.plan_id, restored
+
+        try:
+            selection = store._read_projection(select)
+            if not selection:
+                return None
+            preview, state, source, status, _, _, restored = selection
+            directory = self.workspace.project_dir(project_id)
+            if verify:
+                # Opening is separate from cheap status polls. Check the
+                # immutable input before handing out a verified document.
+                if restored:
+                    run = store.load_run(run_id)
+                    self.require_report_support(run)
+                    if not self._is_fact_report(run) or self._fixed_report_input(run) != source:
+                        return None
+                    if read_report_input(directory, source, run=run).get("project_id") != project_id:
+                        return None
+                else:
+                    self._validate_artifact(directory, source)
+            result = preview.response(directory, source, state, verify=verify)
+            if verify and store._read_projection(select) != selection:
+                return None
+            if status is RunStatus.REPORTING:
+                with self._lock:
+                    if self._closed or self._report_previews.get(key) != active:
+                        return None
+                    if preview.kind == "ai":
+                        window = self._report_ai_windows.get(key)
+                        if not window or window["closed"] or time.monotonic() >= window["deadline"]:
+                            return None
+            return result
+        except (DFMError, OSError, TypeError, AttributeError, ValueError):
+            return None
+
+    def retry_report_preview(self, project_id, run_id, generation):
+        key = (project_id, run_id)
+        response = self.report_preview(project_id, run_id)
+        if not response or not response["retryable"] or generation != response["generation"]:
+            raise DFMError("report_preview_stale", "该次导出已结束或正在重试，请刷新报告状态。")
+        if response["kind"] == "ai":
+            with self._lock:
+                window = self._report_ai_windows.get(key)
+                value = self._report_previews.get(key)
+                if (self._closed or not window or window["closed"] or time.monotonic() >= window["deadline"]
+                        or not value or value[0].generation != generation or value[1] != "failed"):
+                    raise DFMError("report_preview_stale", "本次 AI 解读已结束或正在重试。")
+                self._report_previews[key] = (value[0], "generating")
+                window["retry"] = True
+                window["wake"].set()
+        else:
+            store = self._store(project_id)
+            run = store.load_run(run_id)
+            source = self._fixed_report_input(run)
+            previous = store._read_projection(
+                lambda current: prior_preview(current, unique_run(current, run_id), source))
+            if previous is None or previous.generation != generation:
+                raise DFMError("report_preview_stale", "报告代次已变，请刷新报告状态。")
+            # Rebuild only the report from the sealed input. A recovered
+            # process cannot open a new model window.
+            self.start_report(project_id, run_id, recovering=run.runtime_id != self.runtime_id,
+                              _retry_preview=previous)
+        return self.report_preview(project_id, run_id, verify=False)
+
+    def _finish_retry_receipt(self, project_id, run_id):
+        # A stale receipt can never be used on a terminal run. Cleanup is
+        # opportunistic and cannot turn a committed success into a failure.
+        with self._lock:
+            key = (project_id, run_id)
+            if key not in self._retry_receipts:
+                return
+            self._retry_receipts.discard(key)
+        try:
+            store = self._store(project_id)
+            status = store._read_projection(lambda current: unique_run(current, run_id).status)
+            if status in (RunStatus.SUCCEEDED, RunStatus.CANCELLED):
+                store.update(lambda current: clear_receipt(current, run_id))
+        except (DFMError, OSError, TypeError, ValueError):
+            logger.warning("Could not clear obsolete preview recovery receipt.")
+
     def start_report(
         self,
         project_id: str,
@@ -497,6 +696,7 @@ class JobManager:
         *,
         on_update: Callable[[RunRecord], None] | None = None,
         recovering: bool = False,
+        _retry_preview: Preview | None = None,
     ) -> RunRecord:
         """Queue final report rendering without blocking the caller."""
 
@@ -514,7 +714,12 @@ class JobManager:
                 raise DFMError("report_pipeline_managed", "新版报告由固定输入自动生成，不能使用旧版渲染回调。")
             if not self._is_fact_report(run) and render is None:
                 raise DFMError("report_content_invalid", "Legacy reports require their existing render callback.")
-            retryable_report = (
+            if _retry_preview is not None and (
+                run.status is not RunStatus.FAILED or not self._is_fact_report(run)
+                or self._fixed_report_input(run).sha256 != _retry_preview.input_sha256
+            ):
+                raise DFMError("report_preview_stale", "本次报告已不能重试。")
+            retryable_report = _retry_preview is not None or (
                 run.status is RunStatus.FAILED
                 and any(
                     item.kind == "report_html_runtime" for item in run.artifacts
@@ -546,9 +751,14 @@ class JobManager:
                 if self._is_fact_report(run):
                     # Each manager has a private scheduling lock. Ownership
                     # must also be checked under the shared manifest lock.
-                    if item.status is not RunStatus.REPORTING:
+                    if _retry_preview is not None:
+                        if (item.status is not RunStatus.FAILED
+                                or self._fixed_report_input(item) != self._fixed_report_input(run)
+                                or item.plan_id != run.plan_id or item.plan_snapshot != run.plan_snapshot):
+                            raise DFMError("report_preview_stale", "本次报告已不能重试。")
+                    elif item.status is not RunStatus.REPORTING:
                         return item
-                    if (item.runtime_id != self.runtime_id
+                    if (_retry_preview is None and item.runtime_id != self.runtime_id
                             and self._pid_is_alive(item.owner_pid)):
                         return item
                     if item.plan_snapshot != run.plan_snapshot:
@@ -558,11 +768,19 @@ class JobManager:
                                heartbeat_at=_utc_now(), stage=STAGE_REPORT_QUEUED,
                                error=None, owner_pid=os.getpid(), runtime_id=self.runtime_id)
 
-            queued = self._replace_run(
-                project_id,
-                run_id,
-                claim,
-            )
+            if _retry_preview is not None:
+                store = self._store(project_id)
+                source = self._fixed_report_input(run)
+                saved = store.update(lambda current: claim_with_receipt(
+                    current, project_id, run_id, source, _retry_preview, claim))
+                queued = unique_run(saved, run_id)
+                self._retry_receipts.add((project_id, run_id))
+            else:
+                queued = self._replace_run(project_id, run_id, claim)
+                if claimed and recovering and self._is_fact_report(queued):
+                    if self._store(project_id)._read_projection(
+                        lambda current: run_id in (current.capabilities.get("report_preview_recovery_v1") or {})):
+                        self._retry_receipts.add((project_id, run_id))
             if not claimed:
                 return queued
             token = CancellationToken()
@@ -580,6 +798,8 @@ class JobManager:
                 )
             except Exception:
                 self._tokens.pop(job_key, None)
+                self._report_previews.pop((project_id, run_id), None)
+                self._retry_receipts.discard((project_id, run_id))
                 self._mark_failure(
                     project_id,
                     run_id,
@@ -683,6 +903,8 @@ class JobManager:
             with self._lock:
                 self._tokens.pop(job_key, None)
                 self._listeners.pop(job_key, None)
+                self._report_previews.pop((project_id, run_id), None)
+            self._finish_retry_receipt(project_id, run_id)
 
     @staticmethod
     def _fixed_report_input(run: RunRecord) -> ArtifactRecord:
@@ -693,6 +915,9 @@ class JobManager:
 
     def _check_fact_commit(self, run, original, input_artifact, deadline, token) -> None:
         self.require_report_support(run)
+        self._check_fact_identity(run, original, input_artifact, deadline, token)
+
+    def _check_fact_identity(self, run, original, input_artifact, deadline, token) -> None:
         if self._closed:
             raise DFMError("report_runtime_stopped", "报告运行进程已停止，保留数据供恢复。")
         token.raise_if_cancelled()
@@ -800,7 +1025,9 @@ class JobManager:
                                                   validated=validated,
                                                   ai_enabled=ai_enabled,
                                                   on_progress=on_fact_progress,
-                                                  on_evidence_detail=on_fact_progress)
+                                                  on_evidence_detail=on_fact_progress,
+                                                  on_preview=lambda row: self._show_preview(
+                                                      project_id, original, input_artifact, deadline, token, row))
             candidates = self._validate_fact_candidates(project_dir, run_id, input_artifact, candidates)
 
             def register(current):
@@ -815,7 +1042,7 @@ class JobManager:
                     updated_at=now, heartbeat_at=now) if item.run_id == run_id else item for item in current.runs],
                     artifacts=list(combined.values()), updated_at=now)
 
-            self._store(project_id).update(register)
+            self._store(project_id).update_report_state(register)
             # Emit report_fact_ready immediately so UI can open the immutable fact HTML
             # without waiting for optional AI interpretation to finish.
             self._advance_stage(project_id, run_id, "report_fact_ready", 97,
@@ -861,14 +1088,21 @@ class JobManager:
                 self._listeners.setdefault(key, on_update)
             return True
 
+    def _accepts_interpretation(self, key, window) -> bool:
+        """Check the same live window under the scheduler lock, including after I/O."""
+        return (
+            not self._closed and window is not None and self._report_ai_windows.get(key) is window
+            and not window["closed"] and not window["token"].is_cancelled
+            and not window["failed"] and window.get("fatal") is None
+            and window["submission"] is None and time.monotonic() < window["deadline"]
+        )
+
     def report_interpretation_context(self, project_id, run_id) -> dict | None:
         """Read a live bounded window, using only its already sealed document."""
         key = (project_id, run_id)
         with self._lock:
             window = self._report_ai_windows.get(key)
-            if window is None or window["closed"] or time.monotonic() >= window["deadline"]:
-                return None
-            if window.get("submission") is not None:
+            if not self._accepts_interpretation(key, window):
                 return None
             source = window["document"]
             cached = window.get("context")
@@ -878,14 +1112,14 @@ class JobManager:
             # Keep checking the sealed source, but decode the embedded images only once.
             context = cached if cached is not None else interpretation_context(
                 json.loads((project_dir / source.relative_path).read_bytes()))
-        except (DFMError, ValueError, KeyError) as exc:
+        except (DFMError, OSError, ValueError, KeyError) as exc:
             error = DFMError("report_candidate_invalid", "已登记事实文档损坏，不能按AI失败降级。")
             with self._lock:
                 window["fatal"] = error
                 window["wake"].set()
             raise error from exc
         with self._lock:
-            if window["closed"] or window.get("submission") is not None or time.monotonic() >= window["deadline"]:
+            if not self._accepts_interpretation(key, window):
                 return None
             window["context"] = context
             return {"context": deepcopy(context), "remaining_seconds": max(0, window["deadline"] - time.monotonic())}
@@ -899,12 +1133,10 @@ class JobManager:
         on_update: Callable[[RunRecord], None] | None = None,
     ) -> bool:
         """Receive the existing Agent's response; never wait on a browser here."""
+        key = (project_id, run_id)
         with self._lock:
-            if on_update is not None:
-                self._listeners.setdefault(self._report_job_key(run_id), on_update)
-            window = self._report_ai_windows.get((project_id, run_id))
-            if (window is None or window["closed"] or time.monotonic() >= window["deadline"]
-                    or window.get("submission") is not None):
+            window = self._report_ai_windows.get(key)
+            if not self._accepts_interpretation(key, window):
                 return False
             if window.get("context") is None:
                 raise DFMError("report_context_required", "请先读取本次固定报告的report_context。")
@@ -914,6 +1146,12 @@ class JobManager:
                 window["failed"] = True
                 window["wake"].set()
                 raise
+            # Validation can cross the deadline. Do not attach a late listener
+            # after the worker that would have removed it has already exited.
+            if not self._accepts_interpretation(key, window):
+                return False
+            if on_update is not None:
+                self._listeners.setdefault(self._report_job_key(run_id), on_update)
             window["submission"] = validated
             window["failed"] = validated["status"] == "failed"
             window["wake"].set()
@@ -926,21 +1164,51 @@ class JobManager:
         documents = [row for row in facts if row.kind == "report_fact_document"]
         if len(documents) != 1:
             raise DFMError("report_candidate_invalid", "已登记事实候选缺少唯一事实文档。")
-        window = {"deadline": deadline, "document": documents[0], "wake": Event(),
+        window = {"deadline": deadline, "document": documents[0], "wake": Event(), "token": token,
                   "closed": False, "failed": False, "submission": None, "context": None}
         child_token = CancellationToken()
         key = (project_id, run_id)
         job_key = self._report_job_key(run_id)
-        with self._lock:
-            self._report_ai_windows[key] = window
-        self._advance_stage(project_id, run_id, STAGE_REPORT_EDITING, 98,
-                            listener_key=job_key)
         started = False
-        def render():
+        prepared_once = False
+        preparation: Thread | None = None
+
+        def on_ai_preview(row):
+            token.raise_if_cancelled()
+            return self._show_preview(project_id, original, source, deadline, child_token, row, window=window)
+
+        def pending_ai(ready, commit):
+            nonlocal prepared_once
+            with self._lock:
+                if (window["closed"] or window["failed"] or self._closed or token.is_cancelled
+                        or child_token.is_cancelled or self._report_ai_windows.get(key) is not window
+                        or time.monotonic() >= deadline):
+                    raise DFMError("run_cancelled", "AI 准备已结束。")
+                if self.active_measurement_ids():
+                    # Retry only a preparation yielded to measurement. Other
+                    # failures stay cold. No new attempt while started is true.
+                    prepared_once = False
+                    window["wait_for_measurement"] = True
+                    raise DFMError("run_cancelled", "正在测量，释放报告准备资源。")
+                if window["submission"] is None and _below_reserve(_PREPARATION_RESERVE):
+                    # Only preempt speculative work, never a delivered response.
+                    raise DFMError("run_cancelled", "可用内存不足，释放报告准备资源。")
+                if ready and window.get("deliver"):
+                    if commit is not None:
+                        commit()
+                        window["delivered"] = True
+                    return window["submission"]
+                return None
+
+        def render(preparing=False):
+            nonlocal started
             try:
+                options = {"pending_ai": pending_ai} if preparing else {"interpretation": window["submission"]}
                 rows = generate_fact_candidate(self.workspace.project_dir(project_id), original, source,
                     deadline=deadline, cancellation=child_token, validated=validated,
-                    interpretation=window["submission"], base_document=window["document"])
+                    base_document=window["document"], on_preview=on_ai_preview, **options)
+                if preparing and not window.get("delivered"):
+                    raise RuntimeError("Renderer completed without interpretation")
                 rows = self._validate_fact_candidates(self.workspace.project_dir(project_id), run_id, source, rows)
                 with self._lock:
                     if not window["closed"] and time.monotonic() < deadline:
@@ -948,18 +1216,35 @@ class JobManager:
             except DFMError as exc:
                 with self._lock:
                     if not window["closed"]:
+                        active = self._report_previews.get(key)
                         if exc.code in SOURCE_FAILURE_CODES:
                             window["fatal"] = exc
+                        elif preparing and not window.get("delivered"):
+                            # A failed or preempted preparation does not spend the
+                            # one actual render. Leave the original deadline alone.
+                            started = False
+                        elif (exc.code == "report_export_failed" and active and active[0].kind == "ai"
+                              and active[1] == "generating" and vars(active[0]) == exc.details.get("preview")):
+                            # Only a PDF failure after a checked AI document can
+                            # retry the same submission, inside this deadline.
+                            self._report_previews[key] = (active[0], "failed")
                         else:
                             window["failed"] = True
             except Exception:
                 logger.exception("Optional report interpretation failed")
                 with self._lock:
-                    window["failed"] = True
+                    if preparing and not window.get("delivered"):
+                        started = False
+                    else:
+                        window["failed"] = True
             finally:
                 window["wake"].set()
         fallback_needed: str | None = None
+        with self._lock:
+            self._report_ai_windows[key] = window
         try:
+            self._advance_stage(project_id, run_id, STAGE_REPORT_EDITING, 98,
+                                listener_key=job_key)
             while True:
                 token.raise_if_cancelled()
                 if self._closed:
@@ -975,16 +1260,33 @@ class JobManager:
                         break
                     if window.get("result") is not None:
                         return window["result"], deadline
-                    if window["submission"] is not None and not started:
-                        started = True
-                        # A private thread only waits on its owned, killable
-                        # subprocess. It cannot commit any Run or hold a lock
-                        # while rendering; the arbiter never joins it on timeout.
+                    if window.pop("retry", False):
+                        started = False
+                    if (window["submission"] is None and window["context"] is not None
+                            and not started and not prepared_once and validated is not None
+                            and not window.get("wait_for_measurement")):
+                        if self.active_measurement_ids():
+                            window["wait_for_measurement"] = True
+                        elif _below_reserve(_PREPARATION_RESERVE):
+                            prepared_once = True
+                        else:
+                            prepared_once = True
+                            try:
+                                started = True
+                                thread = Thread(target=render, args=(True,), daemon=True, name="dfm-report-prepare")
+                                thread.start()
+                                preparation = thread
+                            except RuntimeError:
+                                started = False
+                    if window["submission"] is not None and not window.get("deliver"):
                         try:
                             self._advance_stage(project_id, run_id, "report_finalizing", 99,
                                                 listener_key=job_key)
                         except DFMError:
                             pass
+                        window["deliver"] = True
+                    if window["submission"] is not None and not started:
+                        started = True
                         try:
                             Thread(target=render, daemon=True, name="dfm-report-ai").start()
                         except RuntimeError:
@@ -997,7 +1299,15 @@ class JobManager:
                 window["closed"] = True
                 self._report_ai_windows.pop(key, None)
             child_token.cancel()
+            # The renderer may still need self._lock to finish the transfer or
+            # report an error. Wait only outside the lock, after the deadline
+            # gate was irrevocably closed. Do not join the cold renderer.
+            if preparation is not None and "result" not in window and preparation.is_alive():
+                preparation.join(timeout=_PREPARE_REAP_SECONDS)
+                if preparation.is_alive():
+                    logger.warning("DFM AI preparation still exiting after bounded cancellation")
         assert fallback_needed is not None
+        token.raise_if_cancelled()
         return self._resolve_fact_fallback(
             project_id, run_id, original, source, facts, fallback_needed, token, validated
         ), float("inf")
@@ -1216,6 +1526,27 @@ class JobManager:
             return None, previous_ids, by_path
         return plan.plan_id, published, by_path
 
+    def _await_report_memory(self, project_id: str, run_id: str, token: CancellationToken) -> bool | None:
+        """Wait without charging the measurement clock. None means cancelled."""
+        with self._lock:
+            reports = tuple(future for key, future in self._futures.items()
+                            if key.endswith(_REPORT_JOB_SUFFIX) and not future.done()
+                            and (self._executor is not self._report_executor or future.running()))
+            if not reports or not _below_reserve(_MEASUREMENT_RESERVE):
+                return False
+            self._waiting_for_report.add(run_id)
+        # Never hold a scheduler lock during I/O or listener callbacks.
+        # On cancellation retain the marker until the Future really exits.
+        self._advance_stage(project_id, run_id, "waiting_report_memory", 0)
+        with self._report_finished:
+            self._report_finished.wait_for(
+                lambda: token.is_cancelled or self._closed or all(f.done() for f in reports)
+            )
+            if token.is_cancelled or self._closed:
+                return None
+            self._waiting_for_report.discard(run_id)
+            return True
+
     def _execute(self, project_id: str, run_id: str, analyzer, token: CancellationToken) -> None:
         current = self.status(project_id, run_id)
         if current.status not in {RunStatus.QUEUED, RunStatus.RUNNING}:
@@ -1224,7 +1555,10 @@ class JobManager:
         # an imported/newer Run as failed, or schedule a v1 replacement report.
         self.require_report_support(current)
         try:
-            self._replace_run(
+            waited = self._await_report_memory(project_id, run_id, token)
+            if waited is None:
+                return
+            started = self._replace_run(
                 project_id,
                 run_id,
                 lambda run: replace(
@@ -1236,13 +1570,26 @@ class JobManager:
                     progress_percent=max(run.progress_percent, 1),
                 ),
             )
+            if waited:
+                self._notify(run_id, started)
             outcome = self._measure(project_id, run_id, analyzer, token, current)
             if outcome is None or token.finish_measurement():
                 return
             context, plan, checked_by_path = outcome
-            # Report assembly needs semantic artifacts and observation provenance
-            # from full snapshots; only the per-batch execution reads are narrow.
-            manifest = self._store(project_id).load()
+            # Read the same revision as before. Only the legacy HTML runtime
+            # uses semantic artifacts and observation provenance.
+            def select_output(current):
+                legacy = plan is not None and plan.report_metadata is None
+                return (
+                    current.features if plan is not None else [],
+                    current.inputs if legacy else [],
+                    current.artifacts if legacy else [],
+                    [ref for snapshot in current.discovery_snapshots
+                     if snapshot.snapshot_id in plan.discovery_snapshot_refs
+                     for ref in snapshot.observation_refs] if legacy else [],
+                )
+
+            features, inputs, semantic, observations = self._store(project_id)._read_projection(select_output)
             checked = list(checked_by_path.values())
             # Batch signature hits are not final content proof. Re-hash every
             # shared file before evidence/report sealing, including preflight.
@@ -1315,15 +1662,10 @@ class JobManager:
                     context.project_dir,
                     run_id,
                     plan,
-                    manifest.inputs,
+                    inputs,
                     checked,
-                    semantic_artifacts=manifest.artifacts,
-                    observation_refs={
-                        observation_id
-                        for snapshot in manifest.discovery_snapshots
-                        if snapshot.snapshot_id in plan.discovery_snapshot_refs
-                        for observation_id in snapshot.observation_refs
-                    },
+                    semantic_artifacts=semantic,
+                    observation_refs=set(observations),
                 )
                 if html_runtime is not None:
                     checked = self._merge_final_artifacts(checked, [
@@ -1334,7 +1676,7 @@ class JobManager:
                     run_id,
                     plan,
                     checked,
-                    features=manifest.features,
+                    features=features,
                 )
                 if viewer_artifact is not None:
                     checked = self._merge_final_artifacts(checked, [
@@ -1779,7 +2121,7 @@ class JobManager:
         artifacts: list[ArtifactRecord],
     ) -> None:
         store = self._store(project_id)
-        prepared = store.load()
+        prepared = store.load_report_state()
         source_run = next((item for item in prepared.runs if item.run_id == run_id), None)
         if source_run is None:
             raise DFMError("run_not_found", "DFM run was not found.", {"run_id": run_id})
@@ -1804,7 +2146,7 @@ class JobManager:
             RunStatus.REPORTING if requires_agent_report else RunStatus.SUCCEEDED
         )
 
-        def complete(current: ProjectManifest) -> ProjectManifest:
+        def complete(current: ReportState) -> ReportState:
             runs = []
             found = False
             for run in current.runs:
@@ -1848,7 +2190,7 @@ class JobManager:
                 updated_at=now,
             )
 
-        store.update(complete, expected_revision=prepared.revision if is_v2 else None)
+        store.update_report_state(complete, findings=True, expected_revision=prepared.revision if is_v2 else None)
         self._checkpoint_project(project_id)
         self._notify(run_id, self.status(project_id, run_id))
 
@@ -1901,7 +2243,7 @@ class JobManager:
 
         updated = self._replace_run(project_id, run_id, update)
         if artifact is not None and artifact.kind == "geometric_results":
-            run = self._find_run(self._store(project_id).load(), run_id)
+            run = self._store(project_id)._read_projection(lambda current: self._find_run(current, run_id))
             if run.plan_snapshot:
                 require_saved_review(self._store(project_id).load_review_save_state())
                 plan = PlanRecord.from_dict(run.plan_snapshot)
@@ -1921,7 +2263,7 @@ class JobManager:
                 )
                 finding_ids = {item.finding_id for item in findings}
 
-                def publish(current: ProjectManifest) -> ProjectManifest:
+                def publish(current: ReportState) -> ReportState:
                     require_saved_review(current)
                     runs = [
                         replace(
@@ -1952,7 +2294,7 @@ class JobManager:
                         updated_at=now,
                     )
 
-                self._store(project_id).update(publish)
+                self._store(project_id).update_report_state(publish, findings=True)
                 updated = self.status(project_id, run_id)
         self._notify(run_id, updated)
 
@@ -2028,6 +2370,12 @@ class JobManager:
             except DFMError as exc:
                 raise DFMError("artifact_invalid", "A shared geometry artifact cannot be validated.", {"path": artifact.relative_path}) from exc
             size_bytes, sha256 = info.size_bytes, info.sha256
+        elif artifact.kind == "scalar_field" and hasattr(hashlib, "file_digest"):
+            # Always reopen the evidence. file_digest streams into a reusable
+            # buffer instead of requesting a new 1 MiB bytes object per read.
+            size_bytes = resolved.stat().st_size
+            with resolved.open("rb") as handle:
+                sha256 = hashlib.file_digest(handle, "sha256").hexdigest()
         else:
             size_bytes = resolved.stat().st_size
             digest = hashlib.sha256()
@@ -2072,6 +2420,9 @@ class JobManager:
             return run
         with self._lock:
             run = self.status(project_id, run_id)
+            if run_id in self._waiting_for_report:
+                self.cancel_measurement(project_id, run_id)
+                return run
             if self._is_fact_report(run):
                 # Explicit user cancellation is durable even if shutdown then
                 # cancels the same token or the owning process is elsewhere.
@@ -2093,6 +2444,9 @@ class JobManager:
                     # No _execute_report finally block will run for a queued job.
                     self._tokens.pop(report_key, None)
                     self._listeners.pop(report_key, None)
+                self._report_previews.pop((project_id, run_id), None)
+                if report_future and report_future.cancelled():
+                    self._finish_retry_receipt(project_id, run_id)
                 return cancelled
             if run.status is RunStatus.REPORTING:
                 job_key = self._report_job_key(run_id)
@@ -2167,7 +2521,7 @@ class JobManager:
             )
         now = _utc_now()
 
-        def attach(current: ProjectManifest) -> ProjectManifest:
+        def attach(current: ReportState) -> ReportState:
             runs: list[RunRecord] = []
             found = False
             for run in current.runs:
@@ -2226,7 +2580,7 @@ class JobManager:
                 updated_at=now,
             )
 
-        updated = self._store(project_id).update(attach)
+        updated = self._store(project_id).update_report_state(attach)
         self._checkpoint_project(project_id)
         return self._find_run(updated, run_id)
 
@@ -2327,6 +2681,7 @@ class JobManager:
             self._closed = True
             for token in self._tokens.values():
                 token.cancel()
+            self._report_finished.notify_all()
         self._executor.shutdown(wait=False, cancel_futures=True)
         if self._report_executor is not self._executor:
             self._report_executor.shutdown(wait=False, cancel_futures=True)

@@ -103,12 +103,19 @@ def _verified_bytes(project_dir: Path, record: Any, *, retain: bool = True) -> b
     try:
         with path.open("rb") as stream:
             before = os.fstat(stream.fileno())
-            digest = hashlib.sha256()
             chunks = []
-            for chunk in iter(lambda: stream.read(1024 * 1024), b""):
-                digest.update(chunk)
-                if retain:
-                    chunks.append(chunk)
+            file_digest = getattr(hashlib, "file_digest", None)
+            if not retain and file_digest is not None:
+                # Reopen and hash every byte. No file position is needed afterwards.
+                digest = file_digest(stream, "sha256")
+            else:
+                # Callers that decode the source need the bytes. Older Python
+                # versions without file_digest also use this streaming path.
+                digest = hashlib.sha256()
+                for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+                    digest.update(chunk)
+                    if retain:
+                        chunks.append(chunk)
             after = os.fstat(stream.fileno())
         current = path.stat()
     except OSError as exc:
@@ -430,20 +437,22 @@ def _check_documents(plan: PlanRecord, run_id: str, sources: list[ArtifactRecord
                         or not row["evaluation_ids"]
                         or not _references(row["measurement_ids"]).issubset(linked)):
                     raise _invalid("An evidence image contains measurements unrelated to its evaluations.")
+    pinned = {}
     for field in ("mesh_refs", "evidence_refs"):
         refs = _references(result_manifest.get(field, []))
         if not refs.issubset(source_ids):
             raise _invalid("The result manifest references an unavailable report resource.")
+        pinned[field] = refs
     for item in sources:
         if item.artifact_id not in shared_ids and item.relative_path.startswith("artifacts/geometry_sessions/"):
             field = "mesh_refs" if item.kind in {"render_scene", "topology_map"} else "evidence_refs"
-            if item.artifact_id not in result_manifest.get(field, []):
+            if item.artifact_id not in pinned[field]:
                 raise _invalid("A shared report resource is not pinned by this Run's result manifest.")
     mesh_sources = [item for item in sources if item.kind in {"render_scene", "topology_map"}]
     # Discovery may retain other historical meshes.  Only the versions pinned
     # by this result manifest are the report's render pair.
-    meshes = {item.kind: item for item in mesh_sources if item.artifact_id in result_manifest.get("mesh_refs", [])}
-    if meshes or result_manifest.get("mesh_refs"):
+    meshes = {item.kind: item for item in mesh_sources if item.artifact_id in pinned["mesh_refs"]}
+    if meshes or pinned["mesh_refs"]:
         if set(meshes) != {"render_scene", "topology_map"}:
             raise _invalid("A report mesh requires its matching topology map.")
         scene, topology = meshes["render_scene"], meshes["topology_map"]
@@ -486,7 +495,12 @@ def _basis(project_dir: Path, manifest: ProjectManifest, run: RunRecord,
         if item.artifact_id not in shared_ids and (
                 item.run_id != run.run_id or not (allowed_run_path or allowed_shared_path)):
             raise _invalid("A report source belongs to another Run or has no fixed Discovery reference.")
-        documents[item.artifact_id] = _artifact_payload(project_dir, item)
+        document = _artifact_payload(project_dir, item)
+        if item.kind == "scalar_field" and isinstance(document, dict):
+            # Keep strict decoding and file verification above. Only the model
+            # identity is consumed below. The envelope stores the descriptor.
+            document = {"input_sha256": document["input_sha256"]} if "input_sha256" in document else {}
+        documents[item.artifact_id] = document
     _check_documents(plan, run.run_id, sources, documents, shared_ids)
     by_kind = {item.kind: item for item in sources if item.kind in _REQUIRED_KINDS}
     return {

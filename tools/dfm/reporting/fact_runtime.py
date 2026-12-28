@@ -7,7 +7,10 @@ from __future__ import annotations
 
 from datetime import datetime, timezone
 import hashlib
+import hmac
 import json
+import logging
+import secrets
 from pathlib import Path
 import subprocess
 import sys
@@ -18,6 +21,7 @@ from ..contracts import ArtifactRecord, RunRecord
 from ..errors import DFMError
 from .bounded_process import BoundedProcessCancelled, run_bounded
 from .report_input import ValidatedReportInput, read_report_input, recheck_render_input
+from . import report_preview
 
 
 FACT_KINDS = {"html": "report_fact_html", "pdf": "report_fact_pdf", "page_plan": "dfm_report_pages"}
@@ -99,6 +103,31 @@ def read_worker_support(configured: str, versions=()) -> tuple[set[str], set[str
     return None
 
 
+def _read_submission(output_dir, key, max_wait):
+    """The bounded parent keeps draining both pipes while we wait for one response."""
+    path = output_dir / ".interpretation"
+    end = time.monotonic() + max_wait
+    while time.monotonic() < end:
+        if path.is_file():
+            if path.resolve() != path:
+                raise DFMError("report_candidate_invalid", "AI 解读文件位置无效。")
+            with path.open("rb") as stream:
+                # The signed length comes from the already validated submission,
+                # not an independent size limit on existing AI content.
+                length, seal = stream.read(8), stream.read(32)
+                secret = bytes.fromhex(key)
+                if len(length) != 8 or not hmac.compare_digest(
+                        seal, hmac.digest(secret, length, "sha256")):
+                    raise DFMError("report_candidate_invalid", "AI 解读长度无效。")
+                size = int.from_bytes(length, "big")
+                expected, data = stream.read(32), stream.read(size + 1)
+            if len(data) != size or not hmac.compare_digest(expected, hmac.digest(secret, data, "sha256")):
+                raise DFMError("report_candidate_invalid", "AI 解读来源不符。")
+            return json.loads(data)
+        time.sleep(0.05)
+    raise DFMError("report_fact_timeout", "AI 解读等待时间已结束。")
+
+
 def build_in_process(request: dict) -> dict:
     """Private worker entry; the parent supplies stdin only after Job assignment."""
     from .fact_document import project_fact_document
@@ -128,7 +157,7 @@ def build_in_process(request: dict) -> dict:
         except OSError:
             pass
 
-    def _load_base_document() -> dict:
+    def _load_base_document(*, decode=True) -> dict:
         source = ArtifactRecord.from_dict(request["base_document"])
         path = (project_dir / source.relative_path).resolve()
         if (source.run_id != artifact.run_id or source.logical_id != input_identity(artifact)
@@ -137,25 +166,50 @@ def build_in_process(request: dict) -> dict:
         raw = path.read_bytes()
         if len(raw) != source.size_bytes or hashlib.sha256(raw).hexdigest() != source.sha256:
             raise DFMError("report_candidate_invalid", "AI解读的事实来源已损坏。")
-        return json.loads(raw)
+        return json.loads(raw) if decode else {}
 
     if request.get("validated_input") == artifact.sha256 and artifact.sha256:
         payload = recheck_render_input(
             project_dir, artifact,
-            need_payload=request.get("interpretation") is None and request.get("fallback_status") not in FALLBACK_KINDS,
+            need_payload=not request.get("prepare_ai") and request.get("interpretation") is None and request.get("fallback_status") not in FALLBACK_KINDS,
         )
     else:
         payload = read_report_input(project_dir, artifact)
     output_dir.mkdir(parents=True, exist_ok=False)
     include_black_pdf = bool(request.get("include_black_pdf", False))
     fallback_status = request.get("fallback_status")
-    if request.get("interpretation") is not None:
-        report_progress("report_finalizing", 99)
-        document = apply_interpretation(_load_base_document(), status="generated", content=request["interpretation"])
-        content_path = output_dir / "interpretation.json"
-        content_path.write_text(json.dumps(request["interpretation"], ensure_ascii=False), encoding="utf-8")
-        evidence_files = [{"path": str(content_path), "kind": "report_ai_content", "media": "application/json"}]
-        rendered = render_fact_document(document, output_dir, include_black_pdf=include_black_pdf)
+    def checked_preview(html_bytes, plan_path):
+        try:
+            report_preview.emit(project_dir, output_dir, artifact,
+                "ai" if request.get("interpretation") is not None else "fact",
+                request["preview_key"], html_bytes, plan_path, evidence_files, RESOURCE_KINDS)
+        except (DFMError, OSError, ValueError, TypeError, KeyError):
+            # Optional handoff failure never bypasses or invalidates final checks.
+            return
+
+    options = {"preview_callback": checked_preview} if request.get("preview_key") else {}
+    if request.get("prepare_ai") or request.get("interpretation") is not None:
+        from contextlib import nullcontext
+        from .fact_renderer import prepare_interpretation
+
+        base = _load_base_document()
+        scope = prepare_interpretation(base, output_dir) if request.get("prepare_ai") else nullcontext()
+        with scope as prepared:
+            if prepared is not None:
+                (output_dir / ".prepared").touch(exist_ok=False)
+                request["interpretation"] = _read_submission(
+                    output_dir, request["submission_key"], request["max_wait"])
+                # Recheck both sealed sources after waiting. Only decoding and
+                # initialization can move before the wait, never final ownership.
+                recheck_render_input(project_dir, artifact, need_payload=False)
+                _load_base_document(decode=False)
+                options["prepared"] = prepared
+            report_progress("report_finalizing", 99)
+            document = apply_interpretation(base, status="generated", content=request["interpretation"])
+            content_path = output_dir / "interpretation.json"
+            content_path.write_text(json.dumps(request["interpretation"], ensure_ascii=False), encoding="utf-8")
+            evidence_files = [{"path": str(content_path), "kind": "report_ai_content", "media": "application/json"}]
+            rendered = render_fact_document(document, output_dir, include_black_pdf=include_black_pdf, **options)
     elif fallback_status in FALLBACK_KINDS:
         report_progress("report_finalizing", 99)
         document = apply_interpretation(_load_base_document(), status=fallback_status)
@@ -178,7 +232,7 @@ def build_in_process(request: dict) -> dict:
         evidence_files.append({"path": str(document_path), "kind": "report_fact_document", "media": "application/json"})
         rendered = render_fact_document(
             document, output_dir, include_black_pdf=include_black_pdf,
-            progress_callback=report_progress,
+            progress_callback=report_progress, **options,
         )
         if request.get("pre_render_fallbacks"):
             for status, kinds in FALLBACK_KINDS.items():
@@ -192,13 +246,29 @@ def build_in_process(request: dict) -> dict:
     return {**{key: str(rendered[key]) for key in FACT_KINDS}, "resources": evidence_files}
 
 
+def _clear_handoff_files(output: Path, *, prepared: bool, preview: bool) -> None:
+    """Only discard this private generation's transient messages."""
+    names = (".interpretation", ".interpretation.tmp", ".prepared") if prepared else ()
+    if preview:
+        names += (report_preview.MARKER, report_preview.MARKER + ".tmp")
+    for name in names:
+        try:
+            if output.resolve() != output.absolute():
+                return
+            (output / name).unlink(missing_ok=True)
+        except (OSError, RuntimeError) as exc:
+            # An occupied marker must not leave the interpretation behind.
+            logging.getLogger(__name__).warning(
+                "DFM temporary report message cleanup deferred (%s, %s)", name, type(exc).__name__)
+
+
 def generate_fact_candidate(project_dir: Path, run: RunRecord, input_artifact: ArtifactRecord,
                             *, deadline: float, cancellation, ai_enabled: bool = False, geometry_executable: str = "",
                             interpretation: dict | None = None,
                             base_document: ArtifactRecord | None = None,
                             fallback_status: str | None = None,
                             validated: ValidatedReportInput | None = None,
-                            on_progress=None, on_evidence_detail=None) -> list[ArtifactRecord]:
+                            on_progress=None, on_evidence_detail=None, on_preview=None, pending_ai=None) -> list[ArtifactRecord]:
     """Validate fixed inputs and build facts; no AI or mutable report state file."""
     if validated is None:
         read_report_input(project_dir, input_artifact, run=run)
@@ -215,7 +285,13 @@ def generate_fact_candidate(project_dir: Path, run: RunRecord, input_artifact: A
     # Private renderer process option only. Do not persist it in the report input or run.
     if geometry_executable:
         request["geometry_executable"] = geometry_executable
-    if interpretation is not None:
+    if pending_ai is not None:
+        if (not validated or not base_document or interpretation is not None
+                or fallback_status is not None):
+            raise ValueError("Only registered AI input can be prepared")
+        request.update(prepare_ai=True, base_document=base_document.to_dict(),
+                       submission_key=secrets.token_hex(32), max_wait=remaining)
+    elif interpretation is not None:
         if base_document is None:
             raise DFMError("report_candidate_invalid", "AI解读缺少已登记的事实文档。")
         request.update(interpretation=interpretation, base_document=base_document.to_dict())
@@ -250,19 +326,99 @@ def generate_fact_candidate(project_dir: Path, run: RunRecord, input_artifact: A
                 pass
 
         run_kwargs["on_tick"] = _poll_progress
+    preview = None
+    marker = output_dir / report_preview.MARKER
+    if on_preview is not None and fallback_status is None:
+        request["preview_key"] = secrets.token_hex(32)
+        poll = run_kwargs.get("on_tick")
+        attempted = False
+
+        def poll_preview():
+            nonlocal preview, attempted
+            if poll is not None:
+                poll()
+            if attempted or not marker.is_file():
+                return
+            attempted = True
+            try:
+                row = report_preview.receive(project_dir, output_dir, input_artifact,
+                    "ai" if interpretation is not None or pending_ai is not None else "fact", request["preview_key"])
+                if on_preview(row):
+                    preview = row
+            except (DFMError, OSError, TypeError, ValueError, KeyError, AttributeError):
+                pass  # The final candidate still requires independent validation.
+
+        run_kwargs["on_tick"] = poll_preview
+
+    def export_error():
+        return DFMError("report_export_failed", "报告已可查看，PDF 生成失败，可重试。",
+                        {"preview": vars(preview).copy()})
+
+    preparation_error = None
+    if pending_ai is not None:
+        previous_tick = run_kwargs.get("on_tick")
+        submitted = False
+
+        def transfer():
+            nonlocal submitted, preparation_error
+            if previous_tick is not None:
+                previous_tick()
+            if submitted or preparation_error is not None:
+                return
+            try:
+                ready = (output_dir / ".prepared").is_file()
+                value = pending_ai(ready, None)
+                if value is None:
+                    return
+                validated.recheck(project_dir, input_artifact, run)
+                cancellation.raise_if_cancelled()
+                if time.monotonic() >= deadline:
+                    raise DFMError("report_fact_timeout", "AI 解读时间已结束。")
+                if output_dir.resolve() != output_dir.absolute():
+                    raise DFMError("report_candidate_invalid", "AI 解读目标无效。")
+                data = json.dumps(value, ensure_ascii=False, allow_nan=False).encode("utf-8")
+                secret = bytes.fromhex(request["submission_key"])
+                length = len(data).to_bytes(8, "big")
+                seal = hmac.digest(secret, length, "sha256") + hmac.digest(secret, data, "sha256")
+                staged = output_dir / ".interpretation.tmp"
+                with staged.open("xb") as stream:
+                    stream.write(length + seal + data)
+
+                def publish():
+                    cancellation.raise_if_cancelled()
+                    staged.replace(output_dir / ".interpretation")
+
+                if pending_ai(True, publish) is not value:
+                    raise DFMError("run_cancelled", "AI 解读提交已过期。")
+                submitted = True
+            except Exception as exc:
+                preparation_error = exc
+
+        # The initial sealed-source verification can be long. Recheck
+        # ownership before spawning if a measurement started in the meantime.
+        pending_ai(False, None)
+        run_kwargs["on_tick"] = transfer
+
     # Waiting for stdin is deliberate: Windows Job membership is installed
     # before this worker can start font tools or any browser descendants.
     try:
         result = run_bounded([sys.executable, "-I", "-c", _CHILD_BOOTSTRAP],
                              input=json.dumps(request, ensure_ascii=True), timeout=remaining,
-                             cancelled=lambda: cancellation.is_cancelled, **run_kwargs)
+                             cancelled=lambda: cancellation.is_cancelled or preparation_error is not None,
+                             **run_kwargs)
+        if preparation_error is not None:
+            raise preparation_error
     except subprocess.TimeoutExpired as exc:
-        raise DFMError("report_fact_timeout", "事实报告构建超出运行时限。") from exc
+        details = {"preview": vars(preview).copy()} if preview is not None else None
+        raise DFMError("report_fact_timeout", "事实报告构建超出运行时限。", details) from exc
     except BoundedProcessCancelled as exc:
+        if preparation_error is not None:
+            raise preparation_error
         raise DFMError("run_cancelled", "事实报告构建已停止。") from exc
     except OSError as exc:
         raise DFMError("report_renderer_unavailable", "无法启动受控报告渲染进程。") from exc
     finally:
+        _clear_handoff_files(output_dir, prepared=pending_ai is not None, preview=on_preview is not None)
         if progress_file is not None:
             try:
                 progress_file.unlink(missing_ok=True)
@@ -273,6 +429,8 @@ def generate_fact_candidate(project_dir: Path, run: RunRecord, input_artifact: A
         output_dir.mkdir(parents=True, exist_ok=True)
         (output_dir / "render.stderr.log").write_text(result.stderr, encoding="utf-8")
     if result.returncode:
+        if preview is not None:
+            raise export_error()
         raise DFMError("report_fact_failed", "事实报告生成失败，工程诊断已保留。")
     try:
         files = json.loads(result.stdout)
@@ -280,6 +438,8 @@ def generate_fact_candidate(project_dir: Path, run: RunRecord, input_artifact: A
             code = files["error"].get("code")
             if code in SOURCE_FAILURE_CODES:
                 raise DFMError(code, "报告固定来源校验失败；诊断保留在工程目录。")
+            if preview is not None and code == "report_generation_failed":
+                raise export_error()
             raise DFMError("report_fact_failed", "报告生成失败；工程诊断已保留。")
         if not isinstance(files, dict) or set(files) != {*FACT_KINDS, "resources"}:
             raise ValueError("Incomplete candidate")
@@ -294,12 +454,17 @@ def generate_fact_candidate(project_dir: Path, run: RunRecord, input_artifact: A
         for record in records:
             path = Path(record["path"]).resolve()
             kind, key = record["kind"], record.get("role")
+            if (key == "pdf" and preview is not None and path == output_dir.resolve() / "report.pdf"
+                    and not path.is_file()):
+                raise export_error()
             if not path.is_relative_to(output_dir.resolve()) or not path.is_file():
                 raise ValueError("Foreign candidate file")
             if path in seen:
                 raise ValueError("Duplicate candidate path")
             seen.add(path)
             raw = path.read_bytes()
+            if key == "pdf" and preview is not None and not raw.startswith(b"%PDF-"):
+                raise export_error()
             if not raw:
                 raise ValueError("Empty candidate file")
             if (key == "pdf" or kind.endswith("_pdf")) and not raw.startswith(b"%PDF-"):
@@ -312,6 +477,13 @@ def generate_fact_candidate(project_dir: Path, run: RunRecord, input_artifact: A
                 run_id=run.run_id, logical_id=input_identity(input_artifact),
                 size_bytes=len(raw), sha256=hashlib.sha256(raw).hexdigest(),
             ))
+        if preview is not None:
+            expected = {"html": ("report.html", preview.html_sha256),
+                        "page_plan": ("page_plan.json", preview.plan_sha256)}
+            for role, (name, digest) in expected.items():
+                artifact, = [item for item in artifacts if item.kind == FACT_KINDS[role]]
+                if artifact.sha256 != digest or project_dir.resolve() / artifact.relative_path != output_dir.resolve() / name:
+                    raise ValueError("Final report differs from checked preview")
         return artifacts
     except (OSError, ValueError, TypeError, KeyError) as exc:
         raise DFMError("report_candidate_invalid", "报告候选文件不完整或来源不符。") from exc

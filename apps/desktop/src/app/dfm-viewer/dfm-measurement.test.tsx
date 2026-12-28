@@ -40,6 +40,35 @@ afterEach(() => {
 })
 
 describe('DFM measurement controls', () => {
+  it('cancels a waiting analysis without claiming it is already measuring or cancelled', async () => {
+    vi.useFakeTimers()
+    request.mockResolvedValue({ ...identity, status: 'inactive', waiting_for_report: true, progress: {
+      status: 'queued', stage: 'waiting_report_memory', percent: 0
+    } })
+    await act(async () => { show() })
+    expect($dfmReportProgress.get()?.stage).toBe('waiting_report_memory')
+    fireEvent.click(screen.getByRole('button', { name: '取消本次分析' }))
+    expect(screen.getByText(/正在等待报告完成后开始测量/)).toBeTruthy()
+    request.mockResolvedValue({ ...identity, status: 'cancelling' })
+    await act(async () => { fireEvent.click(screen.getByRole('button', { name: '确认取消' })) })
+    expect(request).toHaveBeenCalledWith('dfm.measurement.cancel', {
+      session_id: 'live', expected_session_key: 'saved', ...identity
+    }, 5000)
+    expect(screen.queryByText(/已取消/)).toBeNull()
+    request.mockResolvedValue({ ...identity, status: 'cancelled' })
+    await act(async () => { await vi.advanceTimersByTimeAsync(2500) })
+    expect(screen.getByText(/已取消，本次未生成报告/)).toBeTruthy()
+  })
+
+  it('links to the queued measurement from the blocked project', async () => {
+    request.mockResolvedValue({ ...identity, status: 'blocked',
+      blocker: { session_key: 'other', name: '三号件', measuring: false, waiting_for_report: true } })
+    await act(async () => { show() })
+    expect(screen.getByText(/三号件」正在等待报告完成/)).toBeTruthy()
+    fireEvent.click(screen.getByRole('button', { name: '查看并取消分析' }))
+    expect(openSession).toHaveBeenCalledWith('other')
+  })
+
   it('restores measured progress from a status poll, without rolling back newer tool events', async () => {
     vi.useFakeTimers()
     const created = '2026-12-22T10:00:00Z'

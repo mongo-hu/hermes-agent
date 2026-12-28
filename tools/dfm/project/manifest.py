@@ -17,8 +17,9 @@ from typing import Callable, Iterator, Literal, TypeVar, overload
 from uuid import uuid4
 
 from ..contracts import (
-    MANIFEST_SCHEMA_VERSION, ArtifactRecord, FeatureRecord, GeometricFindingRecord, InputRecord,
-    PlanRecord, ProjectManifest, RunRecord, RunStatus,
+    MANIFEST_SCHEMA_VERSION, ArtifactRecord, DiscoverySnapshotRecord, FeatureRecord,
+    GeometricFindingRecord, InputRecord,
+    FindingRecord, PlanRecord, ProjectManifest, RunRecord, RunStatus,
 )
 from ..errors import DFMError, ManifestCommitError
 from .review_barrier import require_saved_review
@@ -118,6 +119,20 @@ class ExecutionInputs:
     features: list[FeatureRecord]
     plan_id: str | None
     plan: PlanRecord | None
+
+
+@dataclass(frozen=True)
+class ReportState:
+    """Detached input to report sealing and output registration only."""
+    project_id: str
+    revision: int
+    updated_at: str
+    inputs: list[InputRecord]
+    runs: list[RunRecord]
+    artifacts: list[ArtifactRecord]
+    findings: list[FindingRecord | GeometricFindingRecord]
+    capabilities: dict
+    geometry_edits: list[dict]
 
 
 @dataclass(frozen=True)
@@ -310,6 +325,45 @@ class ManifestStore:
             with self._process_lock():
                 return self._load_state_unlocked().manifest
 
+    def _load_clarification_input(self) -> ProjectManifest:
+        """Detached input for form reads and pre-commit validation. Never save this view."""
+        with self._lock:
+            try:
+                cached = _cached_owned(self.path, self._state_signature())
+            except OSError as exc:
+                raise DFMError("manifest_invalid", "The DFM project checkpoint is missing.",
+                               {"path": str(self.path)}) from exc
+            if cached is None:
+                # The replay result is already detached. Do not copy it again.
+                with self._process_lock():
+                    return self._load_state_unlocked().manifest
+            current = cached.manifest
+            if (type(current) is not ProjectManifest or type(current.capabilities) is not dict
+                    or type(current.features) is not list or type(current.discovery_snapshots) is not list
+                    or any(type(f) is not FeatureRecord or type(f.properties) is not dict
+                           for f in current.features)
+                    or any(type(s) is not DiscoverySnapshotRecord for s in current.discovery_snapshots)):
+                return _copy_record(current, {})
+            # DiscoveryEngine.current_snapshot recomputes identity using live input
+            # metadata, not the duplicate geometry in each historical snapshot.
+            # Preserve every snapshot in order: the matching one need not be last.
+            snapshots = [replace(row, coverage=[], annotations=[], relationships=[], forming_scopes=[])
+                         for row in current.discovery_snapshots]
+            features = [replace(row, relationships=[], properties={
+                key: row.properties[key] for key in ("region_review", "geometry_refs", "parts")
+                if key in row.properties
+            }) for row in current.features]
+            view = replace(current, features=features, discovery_snapshots=snapshots,
+                           capabilities={key: current.capabilities[key]
+                                         for key in ("geometry_discovery", "feature_exclusions", "review_save_failure")
+                                         if key in current.capabilities},
+                           forming_scopes=[], review_groups=[],
+                           geometry_edits=[{"status": row.get("status")} for row in current.geometry_edits],
+                           plans=[], runs=[], findings=[], artifacts=[])
+            # Even frozen records hold mutable facts and capability data. Detach
+            # them before any discovery, process or ontology code runs.
+            return _copy_record(view, {})
+
     @overload
     def _read_projection(self, project: Callable[[ProjectManifest], _Projection], *,
                          blocking: Literal[True] = True) -> _Projection: ...
@@ -432,7 +486,7 @@ class ManifestStore:
         """Copy current execution inputs without historical discovery snapshots.
 
         Preserve the complete save-barrier predicates while excluding diagnostic
-        geometry payloads. Final reporting still loads the complete manifest.
+        geometry payloads. Reporting uses a separate projection.
         """
         with self._lock:
             current = self._projection_state_unlocked().manifest
@@ -485,6 +539,99 @@ class ManifestStore:
                 {"path": str(self.path)},
             ) from exc
 
+    def _write_state_unlocked(self, expected_revision: int | None) -> _CommittedState:
+        """Both locks must be held. Only internal writers may borrow this state."""
+        try:
+            state = _cached_owned(self.path, self._state_signature())
+        except OSError as exc:
+            raise DFMError("manifest_invalid", "The DFM project checkpoint is missing.") from exc
+        if state is None:
+            state = self._load_state_unlocked()
+        current = state.manifest
+        if (
+            expected_revision is not None
+            and current.revision != expected_revision
+        ):
+            raise DFMError(
+                "manifest_conflict",
+                "The DFM project changed since it was read.",
+                {"expected": expected_revision, "actual": current.revision},
+            )
+        return state
+
+    def append_execution(self, row: PlanRecord | RunRecord, *, updated_at: str,
+                         expected_revision: int | None = None) -> None:
+        """Append one detached row without copying or serializing prior CAD."""
+        name, key = ("plans", "plan_id") if isinstance(row, PlanRecord) else ("runs", "run_id")
+        with self._lock, self._process_lock():
+            state = self._write_state_unlocked(expected_revision)
+            current = state.manifest
+            new = _copy_record(row, {})
+            rows = [*getattr(current, name), new]
+            updated = replace(current, **{name: rows}, updated_at=updated_at, revision=current.revision + 1)
+            selected = {"project_id", "revision", "updated_at", name}
+            # With unique string ids, records([] -> [row]) is the exact v1
+            # append delta. Older duplicate ids require the full list fallback.
+            ids = [getattr(item, key) for item in rows]
+            if all(type(value) is str for value in ids) and len(set(ids)) == len(ids):
+                before, after = replace(current, **{name: []}), replace(updated, **{name: [new]})
+            else:
+                before, after = current, updated
+            event = journal.encode(before.to_dict(fields=selected), after.to_dict(fields=selected))
+            self._commit_unlocked(state, updated, event, owned=True)
+
+    @staticmethod
+    def _report_readonly(current: ProjectManifest) -> dict:
+        """Borrow under the project lock. Only the detached view may leave it."""
+        failure = current.capabilities.get("review_save_failure")
+        return dict(
+            project_id=current.project_id, revision=current.revision, inputs=current.inputs,
+            capabilities={"review_save_failure": failure} if failure else {},
+            geometry_edits=[{"status": row.get("status")} for row in current.geometry_edits],
+        )
+
+    @staticmethod
+    def _report_view(current: ProjectManifest, *, findings: bool, readonly: dict) -> ReportState:
+        # _basis validates uniqueness across ALL runs, inputs and artifacts.
+        return ReportState(**_copy_record(dict(
+            **readonly, updated_at=current.updated_at, runs=current.runs, artifacts=current.artifacts,
+            findings=current.findings if findings else [],
+        ), {}))
+
+    def load_report_state(self) -> ReportState:
+        """Pin a detached revision for sealing outside the project locks."""
+        with self._lock:
+            current = self._projection_state_unlocked().manifest
+            return self._report_view(current, findings=False, readonly=self._report_readonly(current))
+
+    def update_report_state(self, transform: Callable[[ReportState], ReportState], *,
+                            findings: bool = False, expected_revision: int | None = None) -> ReportState:
+        """Commit only report outputs. No transform or fact guard sees owned data."""
+        with self._lock, self._process_lock():
+            state = self._write_state_unlocked(expected_revision)
+            current = state.manifest
+            readonly = self._report_readonly(current)
+            draft = transform(self._report_view(current, findings=findings, readonly=readonly))
+            # Compare with the original values, not the view a callback can edit
+            # in place. Never acknowledge an edit the journal would discard.
+            if (
+                type(draft) is not ReportState
+                or any(getattr(draft, name) != value for name, value in readonly.items())
+                or (not findings and draft.findings != [])
+            ):
+                raise DFMError("manifest_invalid", "Invalid report update.")
+            updated = replace(draft, revision=current.revision + 1)
+            names = {"runs", "artifacts", "updated_at", "revision"}
+            if findings:
+                names.add("findings")
+            changes = {key: getattr(updated, key) for key in names
+                       if getattr(updated, key) != getattr(current, key)}
+            owned = replace(current, **_copy_record(changes, {}))
+            selected = set(changes) | {"project_id", "revision", "updated_at"}
+            event = journal.encode(current.to_dict(fields=selected), owned.to_dict(fields=selected))
+            self._commit_unlocked(state, owned, event, owned=True)
+            return updated
+
     def update(
         self,
         transform: Callable[[ProjectManifest], ProjectManifest],
@@ -492,22 +639,8 @@ class ManifestStore:
     ) -> ProjectManifest:
         with self._lock:
             with self._process_lock():
-                try:
-                    state = _cached_owned(self.path, self._state_signature())
-                except OSError as exc:
-                    raise DFMError("manifest_invalid", "The DFM project checkpoint is missing.") from exc
-                if state is None:
-                    state = self._load_state_unlocked()
+                state = self._write_state_unlocked(expected_revision)
                 current = state.manifest
-                if (
-                    expected_revision is not None
-                    and current.revision != expected_revision
-                ):
-                    raise DFMError(
-                        "manifest_conflict",
-                        "The DFM project changed since it was read.",
-                        {"expected": expected_revision, "actual": current.revision},
-                    )
                 # Transform a detached input; even in-place edits cannot change
                 # the committed baseline needed by delta/recovery validation.
                 updated = transform(_copy_record(current, {}))
@@ -569,7 +702,7 @@ class ManifestStore:
                         "capabilities": {"discovery_review": manifest.capabilities["discovery_review"]}
                                         if "discovery_review" in manifest.capabilities else {}}
                 self._commit_unlocked(state, updated, journal.encode(projection(current), projection(updated)), owned=True)
-                return deepcopy(updated)
+                return _copy_record(updated, {})
 
     def update_run(
         self, run_id: str, transform: Callable[[RunRecord], RunRecord],

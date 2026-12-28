@@ -195,6 +195,8 @@ _LONG_HANDLERS = frozenset(
         # running job. Keep the WS reader free for other actions in this tab.
         "dfm.measurement.status",
         "dfm.measurement.cancel",
+        "dfm.report.preview",
+        "dfm.report.retry",
         "llm.oneshot",
         # Pet RPCs hit the network (manifest fetch / spritesheet download) or do
         # per-frame PNG decode/encode (pet.cells): inline they serialize on the
@@ -8401,7 +8403,17 @@ def _(rid, params: dict) -> dict:
     return _dfm_measurement(rid, params, cancel=True)
 
 
-def _dfm_measurement(rid, params, *, cancel):
+@method("dfm.report.preview")
+def _(rid, params: dict) -> dict:
+    return _dfm_measurement(rid, params, cancel=False, preview="status")
+
+
+@method("dfm.report.retry")
+def _(rid, params: dict) -> dict:
+    return _dfm_measurement(rid, params, cancel=False, preview="retry")
+
+
+def _dfm_measurement(rid, params, *, cancel, preview=None):
     from tools.dfm.errors import DFMError
     from tui_gateway.dfm_measurement import measurement
 
@@ -8417,9 +8429,13 @@ def _dfm_measurement(rid, params, *, cancel):
 
     if not session_current():
         return _dfm_continuation_error(rid, "dfm_session_mismatch", "请返回原分析窗口操作。")
-    with _sessions_lock:
-        sessions = _sessions.copy()
     try:
+        if preview:
+            from tui_gateway.dfm_report_preview import report_preview
+
+            return _ok(rid, report_preview(session, params, session_current=session_current, retry=preview == "retry"))
+        with _sessions_lock:
+            sessions = _sessions.copy()
         return _ok(rid, measurement(session, sessions, params, cancel=cancel, session_current=session_current))
     except DFMError as exc:
         return _dfm_continuation_error(rid, exc.code, exc.message)

@@ -16,7 +16,8 @@ export interface DfmViewerTarget {
 
 type DfmViewerTargets = Record<string, DfmViewerTarget>
 type DfmViewerDismissals = Record<string, true>
-type DfmReportProgressMap = Record<string, DfmReportProgress>
+export type LiveDfmReportProgress = DfmReportProgress & { aiWaitStartedAt?: number }
+type DfmReportProgressMap = Record<string, LiveDfmReportProgress>
 
 export const $dfmViewerTargets = atom<DfmViewerTargets>({})
 export const $dismissedDfmViewers = atom<DfmViewerDismissals>({})
@@ -43,7 +44,15 @@ export function setDfmReportProgress(sessionId: string, progress: DfmReportProgr
       }
     }
   } else {
-    current[id] = { ...progress, createdAt: progress.createdAt ?? (sameRun ? previous.createdAt : undefined) ?? Date.now() }
+    const next: LiveDfmReportProgress = {
+      ...progress, createdAt: progress.createdAt ?? (sameRun ? previous.createdAt : undefined) ?? Date.now()
+    }
+    // A heartbeat updates the timestamp, not the start of this AI wait.
+    if (progress.status === 'reporting' && progress.stage === 'report_editing') {
+      next.aiWaitStartedAt = (sameRun && previous.stage === progress.stage ? previous.aiWaitStartedAt : undefined)
+        ?? progress.updatedAt ?? Date.now()
+    }
+    current[id] = next
     if (sessionId !== id) delete current[sessionId]
   }
   $dfmReportProgressMap.set(current)

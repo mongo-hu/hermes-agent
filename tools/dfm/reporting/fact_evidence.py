@@ -1894,9 +1894,10 @@ def populate_fact_evidence(project_dir: Path, payload: dict, projection, output_
     document = deepcopy(projection.document)
     document["evidence"] = []
     pages_done = layers_done = 0
+    image_total = page_total = None
     last_detail_at = float("-inf")
 
-    def detail(percent: int, action: str, *, local_done: int = 0, force: bool = False) -> None:
+    def detail(percent: int, action: str = "", *, local_done: int = 0, force: bool = False) -> None:
         nonlocal last_detail_at
         if on_detail is None:
             return
@@ -1905,7 +1906,12 @@ def populate_fact_evidence(project_dir: Path, payload: dict, projection, output_
             return
         last_detail_at = now
         count = len(document["evidence"]) + local_done
-        on_detail(percent, f"证据图 {count} 张 · 定位页 {pages_done} 页 · 悬浮层 {layers_done} 个 · {action}")
+        parts = [f"证据图 {count}/{image_total} 张" if image_total else f"证据图 {count} 张"]
+        if page_total:
+            parts.append(f"定位页 {pages_done}/{page_total} 页")
+        if layers_done:
+            parts.append(f"已生成高亮标记 {layers_done} 个")
+        on_detail(percent, " · ".join([*parts, action] if action else parts))
 
     sources = {row["artifact_id"]: ArtifactRecord.from_dict(row) for row in payload["sources"]}
     documents = {}
@@ -2358,6 +2364,52 @@ def populate_fact_evidence(project_dir: Path, payload: dict, projection, output_
         for spec_idx, (_issue, _ae, _anye, vtasks) in enumerate(local_issue_specs)
         for task_idx, task in enumerate(vtasks)
     ]
+    # Cover images already populated each scene's whole-model projection.
+    # Plan each map block once, then consume it in the original drawing order.
+    # The page count is not a quotient: label collisions change the partition.
+    iso_view_key = (tuple(_ISO["basis_u"]), tuple(_ISO["basis_v"]), tuple(_ISO["basis_d"]))
+    planned_maps = defaultdict(list)
+    planned_overviews = {}
+    overview_count = map_count = 0
+    for scene_ref, patches in public_patches.items():
+        numbers = {p["public_issue_number"] for p in patches}
+        selections = [(category, numbers.intersection(set(category.get("issue_numbers", []))))
+                      for category in document["categories"]]
+        planned_overviews[scene_ref] = numbers, selections
+        # The part always gets its own image. Identical category selections
+        # share the same note (derived from those numbers) and overview image.
+        overview_count += 1 + len({frozenset(selected) for _, selected in selections if selected})
+        whole_cache_key = (id(scenes[scene_ref]), *iso_view_key)
+        whole_cached = surface_cache.get(whole_cache_key)
+        whole_screen = whole_cached[5] if whole_cached is not None else None
+        for blk in active_map_blocks:
+            if blk["scene_ref"] != scene_ref or whole_screen is None:
+                continue
+            located_entries = []
+            unmarked_nums = []
+            for n in blk["issue_numbers"]:
+                m = map_issue_meta.get(n)
+                if m is None or m["anchor_uv"] is None:
+                    unmarked_nums.append(n)
+                    continue
+                wx, wy = whole_screen(m["anchor_uv"])
+                located_entries.append({
+                    "number": n,
+                    "kind": "exact" if m["all_exact"] else "range",
+                    "anchor": [round(wx, 3), round(wy, 3)],
+                })
+            if not located_entries:
+                continue
+            # Announce a lengthy layout before the page count is known.
+            detail(92, f"排列本组 {len(located_entries)} 个标记", force=True)
+            partitioned = partition_issue_map_block(located_entries)
+            planned_maps[scene_ref].append((blk, unmarked_nums, partitioned))
+            map_count += len(partitioned)
+    page_total = map_count
+    image_total = len(document["evidence"]) + len(flat_tasks) + overview_count + page_total
+    if flat_tasks:
+        detail(92, "生成局部图", force=True)
+
     if len(flat_tasks) >= 6:
         base_index = len(document["evidence"])
         max_workers = max(1, min(os.cpu_count() or 4, 6))
@@ -2430,7 +2482,7 @@ def populate_fact_evidence(project_dir: Path, payload: dict, projection, output_
                 if pct > last_pct:
                     last_pct = pct
                     _emit_progress("report_evidence", pct)
-                detail(pct, f"局部图 {done_count}/{total_tasks}", local_done=done_count)
+                detail(pct, "生成局部图", local_done=done_count)
         for slot, res in enumerate(rendered_results):
             assert res is not None
             scene_ref, ev_entry, viewer_view, resource, prov = res
@@ -2450,14 +2502,12 @@ def populate_fact_evidence(project_dir: Path, payload: dict, projection, output_
             issue["location"] = {"kind": "exact" if all_exact else "range",
                                  "text": ("准确位置" if all_exact else "准确位置与所在范围" if any_exact else "所在范围") + suffix}
     else:
-        done_count = 0
         for issue, all_exact, any_exact, vtasks in local_issue_specs:
             indices = []
             for prepared, view, selected, scene_ref, numbers, caption, location_kind, frame_tris in vtasks:
                 indices.append(add(prepared, view, selected, scene_ref=scene_ref, numbers=numbers,
                                    caption=caption, location_kind=location_kind, frame_triangles=frame_tris))
-                done_count += 1
-                detail(92, f"局部图 {done_count}/{len(flat_tasks)}")
+                detail(92, "生成局部图")
             issue["image_index"] = indices[0]
             issue["supplementary_image_indices"] = indices[1:]
             local_xray = document["evidence"][indices[0]].get("display_note") == "穿透显示"
@@ -2473,7 +2523,6 @@ def populate_fact_evidence(project_dir: Path, payload: dict, projection, output_
     # Spec Rev-10 §3.1: Cover reuses the neutral whole-model image (index 0, zero highlights).
     overview_cache = {}
     hover_layer_cache = {}
-    iso_view_key = (tuple(_ISO["basis_u"]), tuple(_ISO["basis_v"]), tuple(_ISO["basis_d"]))
     for scene_ref, patches in public_patches.items():
         prepared = scenes[scene_ref]
         def overview(numbers, *, is_part_overview=False, positions_only_note_override=None):
@@ -2489,14 +2538,12 @@ def populate_fact_evidence(project_dir: Path, payload: dict, projection, output_
                     is_part_overview=is_part_overview,
                     positions_only_note_override=positions_only_note_override)
             return overview_cache[key]
-        numbers = {p["public_issue_number"] for p in patches}
+        numbers, selections = planned_overviews.pop(scene_ref)
         index = overview(numbers, is_part_overview=True)
         document["report"].setdefault("overview_image_indices", []).append(index)
         if len(document["report"]["overview_image_indices"]) == 1:
             document["report"]["overview_image_index"] = index
-        for category in document["categories"]:
-            category_numbers = set(category.get("issue_numbers",[]))
-            selected_numbers = numbers.intersection(category_numbers)
+        for category, selected_numbers in selections:
             if selected_numbers:
                 cat_in_map = selected_numbers & active_map_issue_numbers
                 cat_in_cards = selected_numbers - cat_in_map
@@ -2531,30 +2578,7 @@ def populate_fact_evidence(project_dir: Path, payload: dict, projection, output_
 
         # Spec Rev-10 §3.4: render whole-model issue-map pages for eligible check blocks (>12 single-numeric fails).
         whole_cache_key = (id(prepared), *iso_view_key)
-        whole_cached = surface_cache.get(whole_cache_key)
-        whole_screen = whole_cached[5] if whole_cached is not None else None
-        for blk in active_map_blocks:
-            if blk["scene_ref"] != scene_ref or whole_screen is None:
-                continue
-            located_entries = []
-            unmarked_nums = []
-            for n in blk["issue_numbers"]:
-                m = map_issue_meta.get(n)
-                if m is None or m["anchor_uv"] is None:
-                    unmarked_nums.append(n)
-                    continue
-                wx, wy = whole_screen(m["anchor_uv"])
-                located_entries.append({
-                    "number": n,
-                    "kind": "exact" if m["all_exact"] else "range",
-                    "anchor": [round(wx, 3), round(wy, 3)],
-                })
-            if not located_entries:
-                continue
-            # Layout can take minutes with no further callback. Never coalesce
-            # this transition with the previous group's last completed page.
-            detail(94, f"排列本组 {len(located_entries)} 个标记", force=True)
-            partitioned = partition_issue_map_block(located_entries)
+        for blk, unmarked_nums, partitioned in planned_maps.pop(scene_ref, []):
             for page_idx_in_blk, (page_entries, laid_out_markers, layout_audit) in enumerate(partitioned):
                 page_nums = sorted(int(e["number"]) for e in page_entries)
                 if page_idx_in_blk == len(partitioned) - 1 and unmarked_nums:
@@ -2596,7 +2620,7 @@ def populate_fact_evidence(project_dir: Path, payload: dict, projection, output_
                     document["evidence"][map_idx]["hover_layers"] = hover_layers
                     layers_done += len(hover_layers["items"])
                 pages_done += 1
-                detail(94, f"本组第 {page_idx_in_blk + 1}/{len(partitioned)} 页")
+                detail(94)
                 suffix = "（穿透显示）" if map_uses_xray else ""
                 for n in page_nums:
                     m = map_issue_meta.get(n)

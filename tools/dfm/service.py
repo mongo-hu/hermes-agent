@@ -3474,11 +3474,18 @@ class DFMService:
         """Return UI metadata for one pending ontology-driven question."""
         return self.clarification_metadata_batch(project_id, [fact_name])[fact_name]
 
+    def _clarification_input(self, store: ManifestStore) -> ProjectManifest:
+        if (type(self) is DFMService and type(store) is ManifestStore
+                and type(getattr(self, "discovery", None)) is DiscoveryEngine):
+            return store._load_clarification_input()
+        # Custom services, stores and discovery engines can read additional fields.
+        return store.load()
+
     def analysis_clarification_context(self, project_id: str) -> dict[str, Any] | None:
         """Read a fresh batch form without reconciling or writing project state."""
         from tools.clarify_tool import _dfm_analysis_batch_context
 
-        manifest = self._store(project_id).load()
+        manifest = self._clarification_input(self._store(project_id))
         if self._open_clarifications(manifest, phase="discovery"):
             return None
         snapshot = self._latest_discovery_snapshot(manifest)
@@ -3534,7 +3541,9 @@ class DFMService:
         if type(expected_revision) is not int or not expected_snapshot_id or not answers:
             raise DFMError("fact_invalid", "The analysis form requires answers and its reviewed revision and snapshot.")
         store = self._store(project_id)
-        manifest = store.load()
+        # Fetch a fresh revision even if the caller just validated the form.
+        # The durable update below still applies to the complete current project.
+        manifest = self._clarification_input(store)
         require_saved_review(manifest)
         if manifest.revision != expected_revision:
             raise DFMError("manifest_conflict", "The project changed; refresh the analysis form.",
@@ -4116,6 +4125,13 @@ class DFMService:
                 "run_ids": [run.run_id for run in manifest.runs[-5:]],
             },
         )
+
+    def report_preview(self, project_id: str, run_id: str, *, verify: bool = True) -> dict | None:
+        """A status poll may omit file hashes. Opening a preview must verify them."""
+        return self.jobs.report_preview(project_id, run_id, verify=verify)
+
+    def retry_report_preview(self, project_id: str, run_id: str, generation: str) -> dict | None:
+        return self.jobs.retry_report_preview(project_id, run_id, generation)
 
     def _report_context(
         self,
@@ -6229,10 +6245,7 @@ class DFMService:
             if unchanged:
                 plan = parent_plan
             else:
-                store.update(
-                    lambda current: replace(current, plans=[*current.plans, plan], updated_at=_utc_now()),
-                    expected_revision=manifest.revision,
-                )
+                store.append_execution(plan, updated_at=_utc_now(), expected_revision=manifest.revision)
             response = {
                 "ok": True,
                 "project_id": project_id,
@@ -6263,10 +6276,19 @@ class DFMService:
                     "Starting DFM analysis requires the explicit plan_id returned by planning.",
                     {"action": "start"},
                 )
-            manifest = self._store(project_id).load()
-            plan = next(
-                (item for item in manifest.plans if item.plan_id == plan_id), None
-            )
+            def select_start(current):
+                selected = next((item for item in current.plans if item.plan_id == plan_id), None)
+                if selected is not None:
+                    for item in current.runs:
+                        if item.plan_id == selected.parent_plan_id and item.status in {
+                            RunStatus.QUEUED, RunStatus.RUNNING,
+                        }:
+                            # Legacy rows may carry a null id. Preserve a match so
+                            # append_plan still handles it instead of starting a run.
+                            return selected, True, item.run_id
+                return selected, False, None
+
+            plan, has_parent, parent_id = self._store(project_id)._read_projection(select_start)
             if plan is None:
                 raise DFMError(
                     "plan_not_found",
@@ -6308,22 +6330,13 @@ class DFMService:
                     "DFM analysis plan is no longer executable; create a new plan.",
                     {"plan_id": plan.plan_id, "status": plan.status},
                 )
-            active_parent_run = next(
-                (
-                    item
-                    for item in manifest.runs
-                    if item.plan_id == plan.parent_plan_id
-                    and item.status in {RunStatus.QUEUED, RunStatus.RUNNING}
-                ),
-                None,
-            )
             run = (
                 self.jobs.append_plan(
                     project_id,
-                    active_parent_run.run_id,
+                    parent_id,
                     plan,
                 )
-                if active_parent_run is not None
+                if has_parent
                 else self.jobs.start(
                     project_id,
                     plan.analyzer_keys[0],

@@ -131,6 +131,76 @@ def report_case(tmp_path):
     return tmp_path, manifest, run, artifacts
 
 
+@pytest.mark.parametrize("retain", [False, True])
+@pytest.mark.parametrize("has_file_digest", [False, True])
+def test_verified_source_streams_complete_bytes_and_supports_older_hashlib(
+    tmp_path, monkeypatch, retain, has_file_digest
+):
+    from types import SimpleNamespace
+    from tools.dfm.reporting import report_input as module
+
+    raw = b"A" * (1024 * 1024) + b"tail"
+    path = tmp_path / "source.bin"
+    path.write_bytes(raw)
+    record = SimpleNamespace(relative_path=path.name, size_bytes=len(raw),
+                             sha256=hashlib.sha256(raw).hexdigest())
+    calls = []
+    library = SimpleNamespace(sha256=hashlib.sha256)
+
+    def file_digest(stream, algorithm):
+        calls.append((stream.tell(), algorithm))
+        if hasattr(hashlib, "file_digest"):
+            return hashlib.file_digest(stream, algorithm)
+        return hashlib.new(algorithm, stream.read())
+
+    if has_file_digest:
+        library.file_digest = file_digest
+    monkeypatch.setattr(module, "hashlib", library)
+    verified = module._verified_bytes(tmp_path, record, retain=retain)
+    assert verified == (raw if retain else b"")
+    assert calls == ([(0, "sha256")] if has_file_digest and not retain else [])
+
+    stamp = path.stat()
+    path.write_bytes(raw[:-1] + b"X")
+    os.utime(path, ns=(stamp.st_atime_ns, stamp.st_mtime_ns))
+    with pytest.raises(DFMError) as exc:
+        module._verified_bytes(tmp_path, record, retain=retain)
+    assert exc.value.code == "report_input_invalid"
+
+
+@pytest.mark.parametrize("changed", ["handle", "path", "registered_size"])
+def test_digest_only_rejects_changed_identity_even_with_matching_bytes(tmp_path, monkeypatch, changed):
+    from types import SimpleNamespace
+    from tools.dfm.reporting import report_input as module
+
+    raw = b"sealed"
+    path = tmp_path / "source.bin"
+    path.write_bytes(raw)
+    record = SimpleNamespace(relative_path=path.name, size_bytes=len(raw) + int(changed == "registered_size"),
+                             sha256=hashlib.sha256(raw).hexdigest())
+    original = path.stat()
+    other = SimpleNamespace(st_dev=original.st_dev, st_ino=original.st_ino + 1,
+                            st_size=original.st_size, st_mtime_ns=original.st_mtime_ns)
+    seen = []
+
+    def fstat(fd):
+        seen.append("handle")
+        return other if changed == "handle" and len(seen) == 2 else original
+
+    def stat():
+        seen.append("path")
+        return other if changed == "path" else original
+
+    # Model identity changes without relying on replacing an open file on Windows.
+    resolved = SimpleNamespace(open=path.open, stat=stat)
+    monkeypatch.setattr(module, "_path", lambda *args: resolved)
+    monkeypatch.setattr(module, "os", SimpleNamespace(fstat=fstat))
+    with pytest.raises(DFMError) as exc:
+        module._verified_bytes(tmp_path, record, retain=False)
+    assert exc.value.code == "report_input_invalid"
+    assert seen == ["handle", "handle", "path"]
+
+
 def test_complete_facts_are_frozen_without_mutating_execution_or_manifest(report_case):
     root, manifest, run, sources = report_case
     before = manifest.to_dict()
@@ -668,6 +738,80 @@ def test_new_plan_cannot_guess_or_relax_original_discovery_alias(shared_prefligh
         manifest = replace(manifest, artifacts=[alias, replace(alias, artifact_id="ambiguous.alias")])
     with pytest.raises(DFMError):
         freeze_report_discovery_sources(manifest, new_plan)
+
+
+def _with_scalar_references(root, sources, fields, refs):
+    previous = next(item for item in sources if item.kind == "result_manifest")
+    result = json.loads((root / previous.relative_path).read_bytes())
+    result["evidence_refs"] = refs
+    return [item for item in sources if item.kind != "result_manifest"] + [
+        _artifact(root, "result_manifest", result), *fields,
+    ]
+
+
+def test_sealing_keeps_only_scalar_model_identity_and_preserves_reference_order(report_case, monkeypatch):
+    from tools.dfm.reporting import report_input as module
+
+    root, manifest, run, sources = report_case
+    fields = []
+    expected = {}
+    for key, model in (("z", {"input_sha256": manifest.inputs[0].sha256}),
+                       ("y", {"input_sha256": None}), ("a", {})):
+        field = _artifact(root, "scalar_field", {**model, "samples": [{"data": "many points"}]},
+                          relative=f"artifacts/geometry_sessions/model/{key}.json")
+        fields.append(replace(field, artifact_id=key))
+        expected[key] = model
+    order = [item.artifact_id for item in fields]
+    selected = _with_scalar_references(root, sources, fields, order)
+    original = module._check_documents
+    seen = []
+
+    class NoRescan(list):
+        def __contains__(self, key):
+            pytest.fail("Membership must use the already validated reference set")
+
+    def inspect(plan, run_id, sources, documents, shared_ids):
+        assert {key: documents[key] for key in order} == expected
+        # The original lists stay ordered even though membership uses sets.
+        docs = documents.copy()
+        result_id = next(item.artifact_id for item in sources if item.kind == "result_manifest")
+        docs[result_id] = dict(docs[result_id], evidence_refs=NoRescan(docs[result_id]["evidence_refs"]))
+        seen.append(run_id)
+        return original(plan, run_id, sources, docs, shared_ids)
+
+    monkeypatch.setattr(module, "_check_documents", inspect)
+    artifact = materialize_report_input(root, manifest, run, selected)
+    frozen = (root / artifact.relative_path).read_bytes()
+    payload = read_report_input(root, artifact, run=run)
+    assert seen == [run.run_id, run.run_id]
+    assert payload["result_manifest"]["evidence_refs"] == order
+    assert [row for row in payload["sources"] if row["kind"] == "scalar_field"] == [
+        item.to_dict() for item in sorted(fields, key=lambda value: value.artifact_id)
+    ]
+    assert (root / artifact.relative_path).read_bytes() == frozen
+
+
+@pytest.mark.parametrize(("raw", "refs", "reason"), [
+    (b'{"samples":[{"x":1,"x":2}]}', ["field"], "not valid finite JSON"),
+    (b'{"samples":[NaN]}', ["field"], "not valid finite JSON"),
+    (b'{"samples":[', ["field"], "not valid finite JSON"),
+    (b'[]', ["field"], "must contain a JSON object"),
+    (b'{"input_sha256":"other"}', ["field"], "different model input"),
+    (b'{}', ["field", "field"], "unique string identities"),
+    (b'{}', ["foreign"], "unavailable report resource"),
+    (b'{}', [], "not pinned by this Run"),
+])
+def test_scalar_projection_preserves_strict_payload_and_reference_checks(report_case, raw, refs, reason):
+    root, manifest, run, sources = report_case
+    field = _artifact(root, "scalar_field", {}, relative="artifacts/geometry_sessions/model/field.json")
+    (root / field.relative_path).write_bytes(raw)
+    field = replace(field, artifact_id="field", size_bytes=len(raw), sha256=hashlib.sha256(raw).hexdigest())
+    selected = _with_scalar_references(root, sources, [field], refs)
+    with pytest.raises(DFMError) as exc:
+        materialize_report_input(root, manifest, run, selected)
+    assert exc.value.code == "report_input_invalid"
+    assert reason in exc.value.message
+    assert not (root / "runs" / run.run_id / "artifacts" / "report_input.json").exists()
 
 
 def test_unpinned_shared_resource_cannot_be_smuggled_into_report(report_case):
