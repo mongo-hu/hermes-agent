@@ -195,6 +195,36 @@ def validate_report_discovery_sources(plan: PlanRecord) -> dict:
         raise _invalid("The report Plan's fixed Discovery sources are malformed.") from exc
 
 
+def _discovery_support(manifest, snapshot):
+    """Pin only the recognized kinds and supported operands for this discovery."""
+    from ..discovery import discovery_capability_signature
+    from ..ontology.store import supported_operand_ids
+    from ..runtime.process import geometry_capability_identity
+
+    discovery = manifest.capabilities.get("geometry_discovery") or {}
+    cap = discovery.get("geometry_capability") or {}
+    kinds, rows = cap.get("feature_kinds"), cap.get("geometrics")
+    if (cap.get("contract_version") != "dfm.geometry/v2" or not snapshot.worker_snapshot_id
+            or not isinstance(kinds, list) or not kinds or not isinstance(rows, list)):
+        return None
+    # The discovery cache pins this exact handshake per input. Never borrow a
+    # newer session's declaration when appending to an older plan.
+    if len(snapshot.input_hashes) != 1 or not all(isinstance(kind, str) and kind for kind in kinds):
+        return None
+    source = discovery.get("inputs", {}).get(next(iter(snapshot.input_hashes.values())), {})
+    if (source.get("worker_snapshot_id") != snapshot.worker_snapshot_id
+            or source.get("capability_signature") != discovery_capability_signature(cap)):
+        return None
+    try:
+        operands = supported_operand_ids({
+            row["geometric_id"]: row for row in rows if row["support_status"] == "supported"
+        })
+        return {"identity": geometry_capability_identity(cap), "feature_kinds": sorted(set(kinds)),
+                "measurements": sorted(operands)}
+    except (DFMError, KeyError, TypeError, ValueError):
+        return None
+
+
 def freeze_report_discovery_sources(manifest: ProjectManifest, plan: PlanRecord, *,
                                     parent_plan: PlanRecord | None = None) -> dict:
     """Pin new sources; inherit old Snapshot projections during incremental review.
@@ -243,6 +273,9 @@ def freeze_report_discovery_sources(manifest: ProjectManifest, plan: PlanRecord,
                 } for ref in snapshot.feature_refs],
                 "region_content_hashes": {ref: region_index[ref].content_sha256 for ref in snapshot.region_refs},
             }
+            support = _discovery_support(manifest, snapshot)
+            if support is not None:
+                entry["worker_support"] = support
         snapshot = _validate_entry(entry, plan)
         entries.append(entry)
         for ref in snapshot.artifact_refs:

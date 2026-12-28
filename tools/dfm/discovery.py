@@ -35,6 +35,19 @@ def _content_hash(payload: dict[str, Any]) -> str:
     return hashlib.sha256(encoded).hexdigest()
 
 
+def discovery_capability_signature(provider_capability: dict[str, Any]) -> str:
+    """Identify the same handshake for cache reuse and for report snapshots."""
+    return _content_hash({
+        "contract_version": provider_capability.get("contract_version"),
+        "engine_version": provider_capability.get("engine_version"),
+        "schema_bundle_version": provider_capability.get("schema_bundle_version"),
+        "dependency_fingerprint": provider_capability.get("dependency_fingerprint"),
+        "review_approvals": provider_capability.get("review_approvals", False),
+        "feature_kinds": provider_capability.get("feature_kinds", []),
+        "geometrics": provider_capability.get("geometrics", []),
+    })
+
+
 def discovery_context_identity(manifest: ProjectManifest) -> str:
     return _content_hash({item.name: item.value for item in manifest.facts
                           if item.status == "confirmed" and item.name in {"pull_dir", "model_units"}})
@@ -191,15 +204,7 @@ class DiscoveryEngine:
         by_input = dict(discovery_state.get("inputs") or {})
         discovery_context_sha256 = discovery_context_identity(manifest)
         provider_capability = self.geometry_provider.capability(manifest.project_id)
-        provider_capability_signature = _content_hash({
-            "contract_version": provider_capability.get("contract_version"),
-            "engine_version": provider_capability.get("engine_version"),
-            "schema_bundle_version": provider_capability.get("schema_bundle_version"),
-            "dependency_fingerprint": provider_capability.get("dependency_fingerprint"),
-            "review_approvals": provider_capability.get("review_approvals", False),
-            "feature_kinds": provider_capability.get("feature_kinds", []),
-            "geometrics": provider_capability.get("geometrics", []),
-        })
+        provider_capability_signature = discovery_capability_signature(provider_capability)
         if (
             geometry_inputs
             and project_dir is not None
@@ -311,7 +316,7 @@ class DiscoveryEngine:
             discovery_state["geometry_capability"] = {
                 key: provider_capability[key]
                 for key in ("contract_version", "engine_version", "schema_bundle_version",
-                            "dependency_fingerprint", "review_approvals", "geometrics")
+                            "dependency_fingerprint", "review_approvals", "feature_kinds", "geometrics")
                 if key in provider_capability
             }
         capabilities["geometry_discovery"] = discovery_state

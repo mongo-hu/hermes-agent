@@ -694,7 +694,7 @@ def _required_measurements(catalog):
     # sealed rules, including gates and conditions, in the owning check.
     aliases = {(item["check_id"], item["alias"]): item["concept_id"]
                for item in catalog.get("display_terms", {}).get("operands", [])}
-    required, unresolved = defaultdict(set), set()
+    required = defaultdict(set)
     for rule in catalog["rules"]:
         key = rule["check_id"]
         version = rule["rule_version_id"]
@@ -710,9 +710,43 @@ def _required_measurements(catalog):
             geometric_id = aliases.get((key, alias), alias)
             if (key, alias) in aliases or geometric_id.startswith("G_"):
                 required[key].add(geometric_id)
-            else:
-                unresolved.add(key)
-    return required, unresolved
+    return required
+
+
+def _uncertain_kinds(snapshots, support):
+    """Absence requires complete recognition on every contributing snapshot."""
+    if not support:
+        return set()
+    if not snapshots:
+        return set(support[0])
+    uncertain = set()
+    for entry in snapshots:
+        complete = set()
+        for row in entry["snapshot"].get("coverage", []):
+            kind = catalog_feature_kind({"feature_kind": row.get("feature_kind", "")})
+            (complete if row.get("status") == "complete" else uncertain).add(kind)
+        uncertain.update(support[0] - complete)
+    return uncertain
+
+
+def _uncovered_check(kinds, known, support, required, uncertain):
+    """Classify only checks with neither a result nor an explicit coverage decision."""
+    if not kinds or "" in kinds:
+        return "unconfirmed", "规则没有提供完整的对应结构信息，无法确认是否适用。"
+    if support is None:
+        if kinds & known:
+            return "incomplete", "已识别到对应结构，但本次没有该项判定或缺口记录。"
+        return "unconfirmed", "无法核实分析时的结构识别能力，不能确认零件上是否有对应结构。"
+    recognizers, measurements = support
+    if kinds - recognizers:
+        return "unsupported", "当前版本暂不支持所需的结构识别或测量。"
+    if not kinds & known:
+        if kinds & uncertain:
+            return "unconfirmed", "本次结构识别覆盖不完整，无法确认零件上是否有对应结构。"
+        return "absent", ""
+    if required - measurements:
+        return "unsupported", "当前版本暂不支持所需的结构识别或测量。"
+    return "incomplete", "已识别到对应结构，但本次没有该项判定或缺口记录。"
 
 
 def project_fact_document(payload: dict[str, Any], *,
@@ -946,22 +980,24 @@ def project_fact_document(payload: dict[str, Any], *,
                     "conditions":group} for index,group in groups.items()],"notes":[]})
         evaluated = {row["check_id"] for row in rows}
         failed = {row["check_id"] for row in failures}
-        known_kinds = {catalog_feature_kind({"feature_kind": item["kind"]}) for item in features.values()}
+        known_kinds = {catalog_feature_kind({"feature_kind": item["kind"].removeprefix("feature.")}) for item in features.values()}
         feature_definitions = {item["feature_type_id"]: item for item in catalog["feature_types"]}
         explicit_gaps = {gap.get("check_id") for gap in plan.coverage_gaps}
-        required, unresolved = _required_measurements(catalog)
-        absent, unavailable = set(), []
+        required = _required_measurements(catalog)
+        uncertain = _uncertain_kinds(metadata["discovery_sources"]["snapshots"], worker_support)
+        absent, unconfirmed, extra_gaps = set(), set(), []
         for check_id, check in checks.items():
-            kinds = {catalog_feature_kind({"feature_kind": feature_definitions[key].get("feature_kind", "")})
-                     for key in check.get("feature_type_ids", []) if key in feature_definitions}
-            # A missing structure is evidence only within the Worker's scope.
-            # Never override actual results or a recorded coverage decision.
-            if worker_support is not None and check_id not in evaluated | explicit_gaps:
-                recognizers, measurements = worker_support
-                if (kinds - {""} - recognizers) or required[check_id] - measurements:
-                    unavailable.append(check_id)
-                elif kinds and "" not in kinds and not (kinds & known_kinds) and check_id not in unresolved:
+            if check_id not in evaluated and check_id not in explicit_gaps:
+                kinds = {catalog_feature_kind({"feature_kind": feature_definitions.get(key, {}).get("feature_kind", "")})
+                         for key in check.get("feature_type_ids", [])}
+                state, reason = _uncovered_check(kinds, known_kinds, worker_support, required[check_id], uncertain)
+                if state == "absent":
                     absent.add(check_id)
+                else:
+                    if state == "unconfirmed":
+                        unconfirmed.add(check_id)
+                    extra_gaps.append((check_id, state, reason))
+                continue
             matching = [row for row in rows if row["check_id"] == check_id]
             if (matching and check_id not in explicit_gaps and
                     all(row["evaluation_id"] in absent_evaluations for row in matching)):
@@ -1026,14 +1062,19 @@ def project_fact_document(payload: dict[str, Any], *,
                 gap_check_ids.append(row["check_id"])
         # Append display rows after all recorded gaps. Keep source counts,
         # evaluation outcomes and applicability references intact.
-        for check_id in unavailable:
+        for check_id, state, reason in extra_gaps:
             check = checks[check_id]
-            unsupported.add(check_id)
-            gaps.append({"kind_label": "能力不足", "check_name": check_name(check), "part_name": "—",
-                         "reason": "当前版本暂不支持所需的结构识别或测量。",
-                         "next_step": "请人工检查，或在平台支持后重新分析。",
+            if state == "unsupported":
+                unsupported.add(check_id)
+            label, next_step = {
+                "unsupported": ("能力不足", "请人工检查，或在平台支持后重新分析。"),
+                "unconfirmed": ("无法确认", "请核对零件结构，必要时重新分析。"),
+                "incomplete": ("未完成", "请核对适用条件，必要时补充人工检查。"),
+            }[state]
+            gaps.append({"kind_label": label, "check_name": check_name(check), "part_name": "—",
+                         "reason": reason, "next_step": next_step,
                          "category_numbers": [category_number[key] for key in check_categories(check)],
-                         "status": "unsupported"})
+                         "status": state})
             gap_check_ids.append(check_id)
         gap_groups = _group_gaps(gaps)
         group_by_gap_index = {index: group["number"] for group in gap_groups for index in group["source_gap_indices"]}
@@ -1047,11 +1088,12 @@ def project_fact_document(payload: dict[str, Any], *,
             for check_id in dict.fromkeys(gap_check_ids[index] for index in group["source_gap_indices"]):
                 if check_id:
                     gap_groups_by_check[check_id].append(group["number"])
-        incomplete = (gap_checks | (set(checks) - evaluated)) - absent - unsupported
+        incomplete = (gap_checks | (set(checks) - evaluated)) - absent - unsupported - unconfirmed
         inapplicable = {key for key in evaluated if all(
             row["outcome"] == "not_applicable" for row in rows if row["check_id"] == key)}
         check_states = {key: "fail" if key in failed else "incomplete" if key in incomplete else
                         "unsupported" if key in unsupported else "absent" if key in absent else
+                        "unconfirmed" if key in unconfirmed else
                         "not_applicable" if key in inapplicable else "pass"
                         for key in checks}
         status_counts = {state: sum(value == state for value in check_states.values())
@@ -1062,6 +1104,8 @@ def project_fact_document(payload: dict[str, Any], *,
         inapplicable_count = sum(value == "not_applicable" for value in check_states.values())
         if inapplicable_count:
             status_counts["not_applicable"] = inapplicable_count
+        if unconfirmed:
+            status_counts["unconfirmed"] = len(unconfirmed)
         public_categories = []
         for key in category_order:
             selected = [check for check in checks.values() if key in check_categories(check)]
@@ -1077,7 +1121,7 @@ def project_fact_document(payload: dict[str, Any], *,
                 if primary != category_number[key]:
                     block["reference_category_number"] = primary
             other_checks = []
-            for state, label in (("incomplete", "有未完成"), ("pass", "已通过"), ("unsupported", "平台暂不支持"), ("absent", "无对应结构"), ("not_applicable", "本次不适用")):
+            for state, label in (("incomplete", "有未完成"), ("pass", "已通过"), ("unsupported", "平台暂不支持"), ("absent", "无对应结构"), ("unconfirmed", "无法确认"), ("not_applicable", "本次不适用")):
                 other = [check for check in selected if check_states[check["check_id"]] == state]
                 if not other:
                     continue
@@ -1099,18 +1143,21 @@ def project_fact_document(payload: dict[str, Any], *,
                            ("；" + "；".join(reasons) if state == "incomplete" and reasons else "")})
             matrix_checks = []
             for check in selected:
-                if check["check_id"] in absent:
+                if check["check_id"] in absent or check["check_id"] in unconfirmed:
                     continue
                 matching = [row for row in rows if row["check_id"] == check["check_id"]]
                 counts = _counts(matching)
                 state = check_states[check["check_id"]]
                 matrix_checks.append({"display_name":check_name(check),"counts":counts,"state":state,
+                    **({"gap_group_numbers": gap_groups_by_check[check["check_id"]]} if
+                       state == "incomplete" and gap_groups_by_check[check["check_id"]] else {}),
                     "selection_key":check_order[check["check_id"]] + 1,
                     "issue_numbers":[issue_numbers[row["evaluation_id"]] for row in failures if row["check_id"] == check["check_id"]]})
             matrix_checks.sort(key=lambda item: ("fail", "incomplete", "pass", "unsupported", "not_applicable").index(item["state"]))
             public_categories.append({"number":category_number[key],"name":"未分类" if key == "__unclassified__" else clean(categories[key]["name"]),
                 "check_count":len(matrix_checks), "configured_check_count":len(selected), "absent_check_count":len(selected_ids & absent),
                 "issue_numbers":[issue_numbers[row["evaluation_id"]] for row in failures if row["check_id"] in selected_ids],
+                **({"unconfirmed_check_count": len(selected_ids & unconfirmed)} if selected_ids & unconfirmed else {}),
                 "checks":assigned_blocks,"other_checks":other_checks,"matrix_checks":matrix_checks,
                 "interpretation":{"status":"not_enabled","text":"AI解读未启用。","provenance":"未生成"},"manual_note":"",
                 "status_text":"本类别尚未关联检查。" if not selected else "本次检查情况如下。"})
@@ -1131,13 +1178,14 @@ def project_fact_document(payload: dict[str, Any], *,
                 "material":"、".join(material) or "未记录","ruleset_label":clean(metadata["source"].get("rule_set_version") or display["cover_fields"]["ruleset"]),
                 "local_revision":0,"disclosures":disclosures,
                 "cover_layout":{**{key:display[key] for key in ("font_size","line_count","title_margin_top")},"estimated":display.get("preflight", {}).get("estimated",False)},
-                "conclusion":f"发现{len(failures)}个未通过问题。" + ("仍有未完成或覆盖缺口，请结合相关章节复核。" if incomplete or unsupported else "本次已配置检查均形成判定。")},
+                "conclusion":f"发现{len(failures)}个未通过问题。" + ("仍有未完成或覆盖缺口，请结合相关章节复核。" if incomplete or unsupported or unconfirmed else "本次已配置检查均形成判定。")},
             "counts":{"evaluations":_counts(rows),"checks":{"configured":len(checks),"evaluated":len(evaluated),"failed":len(failed),
                 "incomplete":status_counts["incomplete"],"unsupported":status_counts["unsupported"],
                 "absent":len(absent), "status_counts":status_counts,
+                **({"unconfirmed": len(unconfirmed)} if unconfirmed else {}),
                 **({"not_applicable":inapplicable_count} if inapplicable_count else {}),
                 "overlap_note":"检查状态互斥；有未通过优先于未完成，" +
-                    ("含本次不适用的六种" if inapplicable_count else "五种") + "状态合计等于配置检查总数。"}},
+                    ("各类" if unconfirmed else "含本次不适用的六种" if inapplicable_count else "五种") + "状态合计等于配置检查总数。"}},
             "categories":public_categories,"issues":issues,"gaps":gaps,"gap_groups":gap_groups,
             "not_applicable_results":not_applicable_results,"evidence":[],
             "summary":{"ai":{"status":"not_enabled","text":"AI解读未启用。","provenance":"未生成"},"manual_note":"","actions":[]}}

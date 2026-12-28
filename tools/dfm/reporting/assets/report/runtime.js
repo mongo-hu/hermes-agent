@@ -630,7 +630,7 @@
       // Keep model and judgment columns at the original width when showing separate coverage states.
       const split=items.length>=4 && items.some(i=>i.state==='unsupported') && items.some(i=>i.state==='absent');
       if(!split)x.append(E('b','','本类其他检查：'));
-      const names={incomplete:'有未完成',indeterminate:'无法判定',pass:'已通过',unsupported:'平台暂不支持',not_applicable:'本次不适用',absent:'无对应结构'};
+      const names={incomplete:'有未完成',indeterminate:'无法判定',pass:'已通过',unsupported:'平台暂不支持',not_applicable:'本次不适用',absent:'无对应结构',unconfirmed:'无法确认'};
       const space=split?'':' ';
       items.forEach((item,i)=>{if(i)x.append(document.createTextNode('、'));x.append(document.createTextNode((names[item.state||item.status]||labelState(item.state||item.status))+space+(item.count??arr(item.checks).length)+space+'项'));});
       const refs=[...new Set(items.flatMap(item=>[...arr(item.gap_group_numbers),...arr(item.checks).flatMap(check=>arr(check.gap_group_numbers))]))];
@@ -657,8 +657,15 @@
       if(Array.isArray(item.checks)){
         x.classList.add('named-other-checks');
         const checks=arr(item.checks),count=item.count??checks.length;
-        if(state==='absent'){
-          append(x,E('span','other-check-name i3','无对应结构'),E('span','other-check-status i3',`${count} 项`),E('span','other-check-refs'));
+        if(state==='absent'||state==='unconfirmed'){
+          const refs=E('span','other-check-refs f11');
+          if(state==='unconfirmed'){
+            const ref=link('见第 000–000 页','gap-summary','first');
+            ref.dataset.gapGroups=arr(item.gap_group_numbers).join(' ');
+            refs.append(ref);
+          }
+          append(x,E('span','other-check-name i3',state==='absent'?'无对应结构':'无法确认'),
+            E('span','other-check-status i3',count+' 项'),refs);
           continue;
         }
         const cell=E('span','other-check-status i2',({incomplete:'有未完成',indeterminate:'无法判定',pass:'已通过',unsupported:'平台暂不支持',not_applicable:'本次不适用'})[state]||labelState(state));
@@ -1266,7 +1273,12 @@
     const ec=D.counts?.evaluations||{},cc=D.counts?.checks||{},sc=cc.status_counts||{fail:cc.failed||0,incomplete:cc.incomplete||0,pass:cc.passed||0,unsupported:cc.unsupported||0,absent:cc.absent||0};
     append(left,append(E('div','h ab jb'),E('span','f12 b7','判定结果'),E('span','f11 i3',`按判定次数　合计 ${ec.total||0} 次`)));
     const kpis=E('div','h');kpis.id='ovKpi';for(const[state,key]of[['fail','f'],['indeterminate','i'],['pass','p'],['not_applicable','n']]){const kp=E('div','kp'),lab=E('div','lab'),bar=E('i');kp.dataset.k=key;bar.style.width=(ec.total?(ec[state]||0)/ec.total*100:0)+'%';lab.append(E('span',state==='fail'?'st fail':state==='indeterminate'?'st ind':'',S[state]));append(kp,lab,append(E('div','val'+(['pass','not_applicable'].includes(state)?' i3':'')),document.createTextNode(String(ec[state]||0)),E('span','unit','次')),append(E('div','kb'),bar));kpis.append(kp);}left.append(kpis);
-    const legend=E('div','oleg');legend.style.marginTop='calc(4*var(--u))';legend.append(E('span','f12 b7',`检查 ${cc.configured||0} 项：`));for(const[state,cls,label]of[['fail','f','有未通过'],['incomplete','i','有未完成'],['pass','ok','已通过'],['unsupported','u','平台暂不支持'],['absent','','无对应结构']])legend.append(append(E('span',state==='absent'?'i3':''),cls?E('i',cls):null,document.createTextNode(label+' '),E('b','',sc[state]||0)));if(sc.not_applicable)legend.append(append(E('span','i3'),E('i','na'),document.createTextNode('本次不适用 '),E('b','',sc.not_applicable)));left.append(legend);
+    const legend=E('div','oleg');legend.style.marginTop='calc(4*var(--u))';legend.append(E('span','f12 b7',`检查 ${cc.configured||0} 项：`));for(const[state,cls,label]of[['fail','f','有未通过'],['incomplete','i','有未完成'],['pass','ok','已通过'],['unsupported','u','平台暂不支持'],['absent','','无对应结构']])legend.append(append(E('span',state==='absent'?'i3':''),cls?E('i',cls):null,document.createTextNode(label+' '),E('b','',sc[state]||0)));if(sc.not_applicable)legend.append(append(E('span','i3'),E('i','na'),document.createTextNode('本次不适用 '),E('b','',sc.not_applicable)));
+    if(sc.unconfirmed){
+      legend.style.flexWrap='wrap';
+      legend.append(append(E('span','i2'),document.createTextNode('无法确认 '),E('b','',sc.unconfirmed)));
+    }
+    left.append(legend);
     const matrix=E('div','ovwrap'),layer=E('div','ovl');matrix.dataset.view='cat';matrix.append(layer);left.append(matrix);
     // Share column widths across the matrix. Only the checks may wrap.
     const header = text => E('div', 'ovd ovhd vc', text);
@@ -1302,7 +1314,10 @@
       });
       longest = Math.max(longest, group.childElementCount);
       if (!group.childElementCount) {
-        line.append(E('span','ovd vc f12 i3',c.configured_check_count?'无对应结构':'本次规则集未配置检查项'));
+        const label=c.unconfirmed_check_count
+          ? (c.absent_check_count?'无对应结构 '+c.absent_check_count+' 项 · ':'')+'无法确认 '+c.unconfirmed_check_count+' 项'
+          : c.configured_check_count?'无对应结构':'本次规则集未配置检查项';
+        line.append(E('span','ovd vc f12 i3',label));
         continue;
       }
       const count = arr(c.issue_numbers).length, n = E('div','ovd vc');
@@ -1325,6 +1340,10 @@
     const ovNote=evidence[ovIdx]?.annotation_note;if(ovNote)legend2.append(E('span','lg-note i2',ovNote));
     right.append(legend2);
     const stage=page('overview','结论与总览','概览',body),grade=R.resource_grade||{},steps=arr(grade.steps),common=[];
+    if(!(ec.fail||cc.failed||arr(D.issues).length)&&(sc.incomplete||sc.unsupported||sc.unconfirmed)){
+      stage.querySelector('.rh').insertBefore(E('span','f13 b7 i2',
+        '尚有检查未完成或覆盖不明，不能据此认定整件合格。'),stage.querySelector('.rh .ctl'));
+    }
     if(grade.image_long_edge)common.push(`证据图片降为长边 ${grade.image_long_edge} 像素`);
     if(steps.includes('remove-supplementary-views'))common.push('未收录补充视角图');
     const omit3d=steps.includes('remove-optional-3d');
