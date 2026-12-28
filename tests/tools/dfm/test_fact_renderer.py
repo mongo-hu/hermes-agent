@@ -35,6 +35,164 @@ def assert_pdf(path: Path, pages: int) -> str:
     return "\n".join(p.get_text() for p in pdf)
 
 
+def _assert_overview_motion(stage) -> None:
+    # Seek the browser timeline instead of depending on a particular machine's frame rate.
+    samples = stage.evaluate("""stage => {
+        const matrix = stage.querySelector('.ovwrap');
+        const original = [...matrix.querySelectorAll('.ovc')];
+        const tracked = original.at(-1);
+        const switchTo = view => stage.querySelector('#ovView [data-v=' + view + ']').click();
+        const sample = ms => {
+            const animations = matrix.getAnimations({subtree:true});
+            if (ms !== undefined) for (const a of animations) { a.pause(); a.currentTime = ms; }
+            const rect = tracked.getBoundingClientRect();
+            const alpha = sel => {
+                const el = matrix.querySelector(sel);
+                return el ? Number(getComputedStyle(el).opacity) : 0;
+            };
+            return {x:rect.x, y:rect.y, cat:alpha('.ovlab'), st:alpha('.rv-status-heading')};
+        };
+        const start = sample();
+        switchTo('st');
+        const animations = matrix.getAnimations({subtree:true});
+        const end = Math.max(...animations.map(a => a.effect.getComputedTiming().endTime));
+        const moves = animations.filter(a => a.effect.target.matches(".ovc"));
+        const timings = moves.map(a => a.effect.getTiming());
+        const out = sample(60), middle = sample(250), incoming = sample(420);
+        const status = sample(end);
+        const first = matrix.querySelector('.ovchecks');
+        const origin = first.getBoundingClientRect().left;
+        const align = Math.abs(original[0].getBoundingClientRect().left - origin);
+        switchTo('cat');
+        const back = sample(220);
+        switchTo('st');
+        const again = sample(0);
+        const final = sample(end);
+        switchTo('cat');
+        const restored = sample(end);
+        return {start, out, middle, incoming, status, align, back, again, final, restored, end, timings,
+            reused: original.every((n,i) => matrix.querySelectorAll('.ovc')[i] === n)};
+    }""")
+    assert samples["reused"] and samples["end"] == 500
+    assert samples["timings"] and all(
+        t["duration"] == 500 and t["delay"] == 0 for t in samples["timings"]
+    )
+    assert samples["align"] < 1
+    # The previous hover can still be fading. Use its actual opacity at the click.
+    assert samples["start"]["cat"] > 0
+    assert samples["out"]["cat"] == pytest.approx(samples["start"]["cat"] / 2, abs=0.01)
+    assert samples["out"]["st"] == 0
+    assert samples["middle"]["st"] == samples["middle"]["cat"] == 0
+    assert samples["incoming"]["st"] == pytest.approx(0.5, abs=0.01) and samples["incoming"]["cat"] == 0
+    for key in ("x", "y"):
+        for a, b in [("start", "restored"),
+                     ("back", "again"), ("status", "final")]:
+            assert abs(samples[a][key] - samples[b][key]) < 1
+    for key in ("middle", "back"):
+        assert min(samples["start"]["y"], samples["status"]["y"]) < samples[key]["y"] < max(
+            samples["start"]["y"], samples["status"]["y"]
+        )
+    stage.evaluate("() => window.reportRuntime.viewer.clearTransient()")
+
+
+def test_overview_check_rows_reserve_totals_and_page_links(tmp_path: Path) -> None:
+    from playwright.sync_api import sync_playwright
+
+    from tools.dfm.reporting.fact_renderer import _OVERVIEW_OVERLAPS
+
+    doc = public_document()
+    # Exercise both the current ruleset's longest row and a row that must wrap.
+    for category, size in zip(doc["categories"], (13, 20)):
+        category["matrix_checks"] = [
+            {"display_name": f"检查 {i}", "state": "pass", "counts": {"pass": 1}}
+            for i in range(size)
+        ]
+    result = render_fact_document(doc, tmp_path / "render")
+    verification = json.loads((result["html"].parent / "render-verification.json").read_bytes())
+    overview = [p for p in verification["layout_audit"] if p["kind"] == "overview"]
+    assert {p["theme"] for p in overview} == {"light", "dark"}
+    assert all(not p["overflow"] and not p["small"] for p in overview)
+    with sync_playwright() as playwright:
+        browser = playwright.chromium.launch(headless=True)
+        try:
+            page = browser.new_page(viewport={"width": 1280, "height": 900}, reduced_motion="reduce")
+            page.goto(result["html"].as_uri())
+            page.wait_for_function("window.reportRuntime?.interactiveReady")
+            stage = page.locator('.stage[data-page-kind=overview]')
+            for mode in ("st", "cat"):
+                # Reduced motion places checks immediately but retains both label fades.
+                assert stage.evaluate("""(stage, view) => {
+                    const wrap = stage.querySelector('.ovwrap');
+                    stage.querySelector('#ovView [data-v=' + view + ']').click();
+                    const anims = wrap.getAnimations({subtree:true});
+                    const toggled = view === 'st';
+                    const opacity = heading => {
+                        const n = wrap.querySelector(heading ? '.rv-status-heading' : '.ovlab');
+                        return Number(getComputedStyle(n).opacity);
+                    };
+                    const check = wrap.querySelector('.ovc');
+                    const original = check.getBoundingClientRect();
+                    for (const a of anims) { a.pause(); a.currentTime = 60; }
+                    if (Math.abs(opacity(!toggled) - 0.5) > 0.01 || opacity(toggled) !== 0) return false;
+                    for (const a of anims) a.currentTime = 200;
+                    if (Math.abs(opacity(toggled) - 0.5) > 0.01 || opacity(!toggled) !== 0) return false;
+                    const current = check.getBoundingClientRect();
+                    for (const a of anims) a.finish();
+                    return original.x === current.x && original.y === current.y &&
+                        anims.every(a => !a.effect.getKeyframes().some(k => 'transform' in k));
+                }""", mode)
+                stage.locator(".ovwrap.switching").wait_for(state="detached")
+                assert stage.locator(".ovwrap").get_attribute("data-view") == mode
+                assert stage.locator(".ovc:visible").count() == 33
+                assert not stage.locator(".ovwrap").evaluate(
+                    "w => w.classList.contains('switching') || w.querySelector('.ovc').getAnimations().length"
+                )
+                assert not stage.evaluate(_OVERVIEW_OVERLAPS)
+            assert stage.locator(".ovl a").first.is_visible()
+            wrapped = stage.locator(".ovchecks").last
+            assert wrapped.evaluate("""g => {
+                const cells = [...g.children].map(n => n.getBoundingClientRect());
+                const lines = new Set(cells.map(c => c.y));
+                const area = g.closest(".ovwrap").getBoundingClientRect();
+                return lines.size === 2 && cells.every(c => c.bottom <= area.bottom + 1);
+            }""")
+            stage.locator(".ovlab").last.hover()
+            stage.locator(".ovstrip.on").wait_for()
+            assert wrapped.evaluate("""g => {
+                const strip = g.closest(".ovrow").querySelector(".ovstrip.on").getBoundingClientRect();
+                return [...g.children].every(c => {
+                    const r = c.getBoundingClientRect();
+                    return r.top >= strip.top && r.bottom <= strip.bottom;
+                });
+            }""")
+            last = wrapped.locator(".ovc").last
+            last.hover()
+            tip = stage.locator("#ovTip.on")
+            tip.wait_for()
+            assert "检查 19" in tip.inner_text()
+            last.click()
+            stage.locator("#ovTip.pin").wait_for()
+            assert last.evaluate("""n => {
+                const r = n.getBoundingClientRect(), page = n.closest('.stage').getBoundingClientRect();
+                const tip = document.querySelector('#ovTip').getBoundingClientRect();
+                return tip.left >= page.left && tip.right <= page.right && tip.bottom <= page.bottom &&
+                    (tip.left >= r.right || tip.right <= r.left);
+            }""")
+            last.click()
+            page.emulate_media(reduced_motion="no-preference")
+            _assert_overview_motion(stage)
+            # Place a cell over the page link without changing scroll dimensions.
+            stage.evaluate("""stage => {
+                const cell = stage.querySelector('.ovc');
+                const a = cell.getBoundingClientRect(), b = stage.querySelector('.ovl a').getBoundingClientRect();
+                cell.style.transition = 'none';
+                cell.style.transform = `translate(${b.left-a.left}px, ${b.top-a.top}px)`;
+            }""")
+            assert any(item["direction"] == "overlap" for item in stage.evaluate(_OVERVIEW_OVERLAPS))
+        finally:
+            browser.close()
+
+
 def test_card_range_combines_only_colliding_labels_above_the_band(tmp_path: Path) -> None:
     from playwright.sync_api import sync_playwright
     doc = public_document(2)

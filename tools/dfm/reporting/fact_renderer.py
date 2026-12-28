@@ -23,6 +23,28 @@ from .report_viewer_geometry import validate_public_viewer
 ASSETS = Path(__file__).with_name("assets") / "report"
 
 
+# Check visible sibling boxes independently of scroll sizes, including older absolute layouts.
+_OVERVIEW_OVERLAPS = """p => {
+  const rows = [];
+  const boxes = [];
+  for (const e of p.querySelectorAll('.ovl .ovc, .ovl .ovd')) {
+    if (!e.getClientRects().length || getComputedStyle(e).visibility === 'hidden') continue;
+    const r = e.getBoundingClientRect();
+    for (const [other, s] of boxes) {
+      const width = Math.min(r.right,s.right) - Math.max(r.left,s.left);
+      const height = Math.min(r.bottom,s.bottom) - Math.max(r.top,s.top);
+      if (width > 1 && height > 1) rows.push({
+        class:e.className, direction:'overlap', other:other.className,
+        category:e.dataset.categoryNumber || other.dataset.categoryNumber,
+        width, height
+      });
+    }
+    boxes.push([e,r]);
+  }
+  return rows;
+}"""
+
+
 def _json(value: Any) -> str:
     return json.dumps(value, ensure_ascii=False, separators=(",", ":"), allow_nan=False).replace("<", "\\u003c").replace("\u2028", "\\u2028").replace("\u2029", "\\u2029")
 
@@ -292,6 +314,9 @@ def render_fact_document(document: dict, output_dir: Path, *, page_plan: dict | 
                           }
                         }
                       }
+                    }
+                    if (p.dataset.pageKind === 'overview') {
+                      rows.push(...(""" + _OVERVIEW_OVERLAPS + """)(p));
                     }
                     return rows;
                   })(),
