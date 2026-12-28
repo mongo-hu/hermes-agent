@@ -3,8 +3,8 @@ import { type ReactNode, useEffect, useState } from 'react'
 
 import { Codicon } from '@/components/ui/codicon'
 import type { DfmContinuationInput } from '@/lib/dfm-continuation'
-import { type DfmReportProgress, formatDfmReportStage } from '@/lib/dfm-viewer-events'
-import { $dfmReportProgress, type DfmViewerTarget } from '@/store/dfm-viewer'
+import { formatDfmReportStage } from '@/lib/dfm-viewer-events'
+import { $dfmReportProgress, type DfmViewerTarget, type LiveDfmReportProgress } from '@/store/dfm-viewer'
 import { notifyError } from '@/store/notifications'
 import { $dfmReportRecord, $previewTarget, setPreviewTarget } from '@/store/preview'
 
@@ -28,17 +28,17 @@ interface DfmWorkbenchProps {
   target: DfmViewerTarget | null
 }
 
-function RunElapsed({ started }: { started: number }) {
+function RunElapsed({ started, label = '本次运行' }: { started: number; label?: string }) {
   const [now, setNow] = useState(Date.now)
   useEffect(() => {
     const timer = window.setInterval(() => setNow(Date.now()), 1000)
     return () => window.clearInterval(timer)
   }, [])
   const seconds = Math.max(0, Math.floor((now - started) / 1000))
-  return <span className="tabular-nums">本次运行 {Math.floor(seconds / 60)}分{String(seconds % 60).padStart(2, '0')}秒</span>
+  return <span className="tabular-nums">{label} {Math.floor(seconds / 60)}分{String(seconds % 60).padStart(2, '0')}秒</span>
 }
 
-function RunProgress({ progress, exporting }: { progress: DfmReportProgress; exporting?: boolean }) {
+function RunProgress({ progress, exporting }: { progress: LiveDfmReportProgress; exporting?: boolean }) {
   const { stage, status, createdAt, updatedAt, detail, percent: value } = progress
   const reporting = status === 'reporting'
   const interpretation = reporting && stage === 'report_editing'
@@ -46,11 +46,12 @@ function RunProgress({ progress, exporting }: { progress: DfmReportProgress; exp
   const percent = interpretation || arranging || exporting ? undefined : value
   const step = interpretation ? '等待 AI 解读'
     : exporting ? '正在生成 PDF'
-      : arranging ? '正在编排解读版报告'
+      : arranging ? '正在编排 AI 版报告'
         : formatDfmReportStage(stage || (reporting ? 'report_queued' : 'starting'))
   // Keep raw feature identities available on hover without pushing the
   // changing counts offscreen, especially in a narrow workbench.
-  const visibleDetail = detail?.split(' · ').filter(part => !/^(feature-|G_)/.test(part)).join(' · ') || detail
+  const counts = detail?.split(' · ').filter(part => !part.startsWith('本组第 ') || !detail.includes('定位页 '))
+  const visibleDetail = counts?.filter(part => !/^(feature-|G_)/.test(part)).join(' · ') || counts?.join(' · ')
   return (
     <div className="basis-full space-y-1 text-xs text-muted-foreground">
       <div className="flex flex-wrap items-center gap-x-3 gap-y-1">
@@ -58,6 +59,7 @@ function RunProgress({ progress, exporting }: { progress: DfmReportProgress; exp
           {reporting ? '报告生成中 · ' : ''}{step}
         </span>
         {percent !== undefined && <span className="tabular-nums">总进度 {percent}%</span>}
+        {interpretation && progress.aiWaitStartedAt !== undefined && <RunElapsed started={progress.aiWaitStartedAt} label="已等待" />}
         {createdAt !== undefined && <RunElapsed started={createdAt} />}
         {updatedAt !== undefined && <span className="ml-auto tabular-nums">更新于 {new Date(updatedAt).toLocaleTimeString('zh-CN', { hour12: false })}</span>}
       </div>

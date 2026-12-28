@@ -754,7 +754,10 @@ def test_metric_progress_distinguishes_phase_from_whole_batch():
     assert "已处理面 138/4366" in occt_module._metric_detail(
         {"details": {"processed_faces": 138, "total_faces": 4366}}, 10, 1)
     detail = occt_module._metric_detail({"percent": 32, "details": {"completed_work": 336409}}, 9, 33)
-    assert "当前步骤 32%" not in detail and "累计工作量 336,409" in detail
+    assert "当前步骤 32%" not in detail and "累计工作量" not in detail
+    for previous, work in [(None, 944), (944, 944), (944, 0), (1, True)]:
+        assert "累计工作量" not in occt_module._metric_detail(
+            {"details": {"completed_work": work}}, 9, 33, previous_work=previous)
     assert "当前步骤 32%" in occt_module._metric_detail({"percent": 32}, 9, 33)
 
 
@@ -788,10 +791,12 @@ def test_long_step_uses_observed_clock_and_only_real_denominators(tmp_path, monk
     )
     assert all(event.percent == 1 for event in events)
     assert "当前特征已生成截面 0/64" in events[1].message
-    assert "当前特征已生成截面 5/64" in events[2].message and "曲线距离查询 890 次" in events[2].message
+    assert "当前特征已生成截面 5/64" in events[2].message and "已检查距离 890 次" in events[2].message
     assert "本步骤用时 2分01秒" in events[2].message and "本批用时 2分06秒" in events[2].message
     assert "已生成截面" not in events[3].message
-    assert "本步骤用时 0分00秒" in events[4].message and "累计工作量 0" in events[4].message
+    assert "本步骤用时 0分00秒" in events[4].message
+    assert all("累计工作量" not in event.message for event in events[1:5])
+    assert "累计工作量" not in events[6].message
     assert "本步骤用时 12分00秒" in events[5].message and "累计工作量 336,409" in events[5].message
     assert "本步骤用时 0分00秒" in events[6].message
     assert all("%" not in event.message for event in events[1:])

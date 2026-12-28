@@ -78,7 +78,8 @@ _LEGACY_JSON_KEY = re.compile(
 )
 
 
-def _metric_detail(raw: Mapping, requests: int, elapsed: float, *, step_elapsed: float | None = None) -> str:
+def _metric_detail(raw: Mapping, requests: int, elapsed: float, *, step_elapsed: float | None = None,
+                   previous_work: int | None = None) -> str:
     """Worker percentages restart per operation. Label only concrete local work."""
     details = raw.get("details")
     details = details if isinstance(details, Mapping) else {}
@@ -120,7 +121,7 @@ def _metric_detail(raw: Mapping, requests: int, elapsed: float, *, step_elapsed:
                 parts.append(f"当前特征{label} {n}/{count}")
                 queries = details.get("curve_distance_queries")
                 if type(queries) is int and queries > 0:
-                    parts.append(f"曲线距离查询 {queries:,} 次")
+                    parts.append(f"已检查距离 {queries:,} 次")
                 break
             if done == "boundary_processed_cells" and phase != "boundary_exclusion":
                 continue
@@ -134,7 +135,9 @@ def _metric_detail(raw: Mapping, requests: int, elapsed: float, *, step_elapsed:
         percent = raw.get("percent")
         if not has_work and type(percent) is int and 0 < percent <= 100 and raw.get("stage") != "completed":
             parts.append(f"当前步骤 {percent}%")
-    if has_work:
+    # Worker totals can remain constant through a whole step. Show them
+    # only after a real increase in the same stage and phase.
+    if has_work and previous_work is not None and work > previous_work:
         parts.append(f"累计工作量 {work:,}")
     if step_elapsed is not None and raw.get("stage") not in ("completed", "geometrics.compute.group_done"):
         parts.append(f"本步骤用时 {int(step_elapsed)//60}分{int(step_elapsed)%60:02d}秒")
@@ -542,12 +545,13 @@ class OcctAnalyzer:
         submitted_metrics = {(item["feature_id"], gid) for item in items for gid in item["geometric_ids"]}
         finished_metrics: set[tuple[str, str]] = set()
         observed_step = None
+        last_work = None
         step_start = 0.0
         log.info("DFM metric batch submitted project=%s features=%s requests=%s model_scan=%s finalize_phase=%s",
                  context.project_id, len(items), request_count, include_scan, finalize_phase)
 
         def progress(status: dict[str, Any]) -> None:
-            nonlocal observed_step, step_start
+            nonlocal observed_step, step_start, last_work
             if context.event_sink is None:
                 return
             raw = status.get("progress")
@@ -559,6 +563,9 @@ class OcctAnalyzer:
             # A long step may visit many features. Only a change in the displayed
             # stage or phase resets its clock. Start at the first observed event.
             step = (stage, details.get("phase") if isinstance(details, Mapping) else None)
+            previous_work = last_work if step == observed_step else None
+            work = details.get("completed_work") if isinstance(details, Mapping) else None
+            last_work = work if type(work) is int and work >= 0 else None
             if step != observed_step:
                 observed_step, step_start = step, elapsed
             if stage == "geometrics.compute.group_done" and isinstance(details, Mapping):
@@ -582,7 +589,8 @@ class OcctAnalyzer:
                     stage="geometrics.batch.completed" if raw.get("stage") == "completed" else str(raw.get("stage") or "geometrics.compute"),
                     percent=percent,
                     elapsed_seconds=elapsed,
-                    message=_metric_detail(raw, request_count, elapsed, step_elapsed=elapsed - step_start),
+                    message=_metric_detail(raw, request_count, elapsed, step_elapsed=elapsed - step_start,
+                                           previous_work=previous_work),
                     external_job_id=external_job_id,
                 )
             )

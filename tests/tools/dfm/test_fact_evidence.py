@@ -887,11 +887,13 @@ def test_evidence_counts_are_a_side_channel_only(evidence_case):
     counts = []
     doc, _ = populate_fact_evidence(root, seal(), projection, output,
                                     on_detail=lambda pct, text: counts.append((pct, text)))
-    assert counts[0][0] == 92 and "局部图 1/" in counts[0][1]
+    total = len(doc["evidence"])
+    assert counts[0][0] == 92 and "生成局部图" in counts[0][1]
+    assert all(f"/{total} 张" in text for _, text in counts)
+    assert all("悬浮层" not in text and "定位页" not in text for _, text in counts)
     assert any(pct == 94 and "整件视图" in text for pct, text in counts)
     assert counts[-1][0] == 95
-    assert f"证据图 {len(doc['evidence'])} 张" in counts[-1][1]
-    assert "定位页 0 页" in counts[-1][1]
+    assert f"证据图 {total}/{total} 张" in counts[-1][1]
     assert "定位图已完成" not in json.dumps(doc, ensure_ascii=False)
 
 
@@ -905,5 +907,29 @@ def test_map_layout_start_is_visible_even_after_a_recent_update(evidence_case, m
     monkeypatch.setattr(fact_evidence, "eligible_issue_map_blocks", lambda doc: [
         {"issue_numbers": [doc["issues"][0]["number"]], "category_index": 0, "check_index": 0, "check_name": "test"},
     ])
-    populate_fact_evidence(root, seal(), projection, output, on_detail=lambda pct, text: counts.append((pct, text)))
-    assert any(pct == 94 and "排列本组 1 个标记" in text for pct, text in counts)
+    layout = fact_evidence.partition_issue_map_block
+    calls = []
+
+    def planned(entries):
+        calls.append(len(entries))
+        return layout(entries)
+
+    monkeypatch.setattr(fact_evidence, "partition_issue_map_block", planned)
+    doc, _ = populate_fact_evidence(root, seal(), projection, output, on_detail=lambda pct, text: counts.append((pct, text)))
+    assert calls == [1]
+    assert any(pct == 92 and "排列本组 1 个标记" in text and "定位页" not in text for pct, text in counts)
+    total = len(doc["evidence"])
+    assert any(f"/{total} 张" in text and "定位页 0/1 页" in text for _, text in counts)
+    assert f"证据图 {total}/{total} 张 · 定位页 1/1 页" in counts[-1][1]
+    assert all("本组第" not in text and not text.endswith(" · ") for _, text in counts)
+
+
+def test_duplicate_categories_share_one_counted_image(evidence_case):
+    root, output, _, projection, _, _, seal = evidence_case
+    projection.document["categories"][0]["issue_numbers"] = [1]
+    projection.document["categories"].append(deepcopy(projection.document["categories"][0]))
+    reports = []
+    doc, _ = populate_fact_evidence(root, seal(), projection, output, on_detail=lambda pct, text: reports.append(text))
+    total = len(doc["evidence"])
+    assert f"证据图 {total}/{total} 张" in reports[-1]
+    assert doc["categories"][0]["overview_image_indices"] == doc["categories"][-1]["overview_image_indices"]

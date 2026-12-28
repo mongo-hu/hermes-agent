@@ -2,7 +2,7 @@ import { act, cleanup, fireEvent, render, screen } from '@testing-library/react'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
 import type { HermesGateway } from '@/hermes'
-import { $dfmReportProgressMap } from '@/store/dfm-viewer'
+import { $dfmReportProgressMap, setDfmReportProgress } from '@/store/dfm-viewer'
 import { $gateway } from '@/store/gateway'
 import { $previewTarget, clearSessionPreviewRegistry, getSessionDfmReportRecord, registerDfmReport } from '@/store/preview'
 import { $activeSessionId, $gatewayState, $selectedStoredSessionId } from '@/store/session'
@@ -50,6 +50,30 @@ afterEach(() => {
 })
 
 describe('Audited first report screen', () => {
+  it('times the current AI wait across heartbeats and remounts independently from the run', async () => {
+    const now = Date.now()
+    request.mockResolvedValue(pending)
+    setDfmReportProgress('live', { ...report, createdAt: now - 90000, updatedAt: now - 8000 })
+    let view!: ReturnType<typeof show>
+    await act(async () => { view = show() })
+    expect(screen.getByText('已等待 0分08秒')).toBeTruthy()
+    expect(screen.getByText('本次运行 1分30秒')).toBeTruthy()
+    await tick()
+    act(() => setDfmReportProgress('live', { ...report, updatedAt: Date.now() }))
+    expect(screen.getByText('已等待 0分10秒')).toBeTruthy()
+    view.unmount()
+    await act(async () => { show() })
+    await tick()
+    expect(screen.getByText('已等待 0分12秒')).toBeTruthy()
+    act(() => setDfmReportProgress('live', { ...report, stage: 'report_finalizing', updatedAt: Date.now() }))
+    expect(screen.queryByText(/已等待/)).toBeNull()
+    act(() => setDfmReportProgress('live', { ...report, updatedAt: Date.now() }))
+    expect(screen.getByText('已等待 0分00秒')).toBeTruthy()
+    act(() => setDfmReportProgress('live', { ...report, runId: 'other' }))
+    expect(screen.queryByText(/已等待/)).toBeNull()
+    expect($dfmReportProgressMap.get().saved.aiWaitStartedAt).toBe(Date.now())
+  })
+
   it('opens a newly available candidate once and preserves the live view when the same HTML is registered', async () => {
     request.mockResolvedValueOnce(pending).mockResolvedValue({ ...pending, preview: fact })
     await act(async () => { show() })
@@ -84,7 +108,7 @@ describe('Audited first report screen', () => {
     request.mockResolvedValue({ ...pending, preview: { ...fact, state: 'ready' } })
     act(() => { $dfmReportProgressMap.set({ saved: { ...report, stage: 'report_finalizing', percent: 99 } }) })
     await tick()
-    expect(screen.getByText(/正在编排解读版报告/)).toBeTruthy()
+    expect(screen.getByText(/正在编排 AI 版报告/)).toBeTruthy()
     expect(screen.queryByText(/99%/)).toBeNull()
     request.mockResolvedValue({ ...pending, preview: ai })
     await tick()
