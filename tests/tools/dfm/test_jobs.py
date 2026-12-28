@@ -4,6 +4,7 @@ from concurrent.futures import Future
 from dataclasses import replace
 from pathlib import Path
 from threading import Event
+from types import SimpleNamespace
 
 import pytest
 
@@ -29,6 +30,7 @@ from tools.dfm.contracts import (
 from tools.dfm.errors import DFMError
 from tools.dfm.project.manifest import ManifestStore
 from tools.dfm.project.workspace import DFMWorkspace
+from tools.dfm.runtime import jobs
 from tools.dfm.runtime.jobs import JobManager
 
 
@@ -181,6 +183,17 @@ def _wait_status(manager, project_id, run_id, expected, timeout=2):
     pytest.fail(f"run did not reach {expected}: {manager.status(project_id, run_id).status}")
 
 
+def test_low_memory_alone_does_not_delay_measurement(job_env, monkeypatch):
+    workspace, project_id, registry, analyzer, managers = job_env
+    manager = JobManager(workspace, registry, DFMConfig(), reconcile=False)
+    managers.append(manager)
+    monkeypatch.setattr(jobs.psutil, "virtual_memory", lambda: SimpleNamespace(available=1024**3))
+    analyzer.release.set()
+    measurement = manager.start(project_id, "test")
+    _wait_status(manager, project_id, measurement.run_id, RunStatus.SUCCEEDED)
+    assert analyzer.started.is_set()
+
+
 def test_start_persists_queued_before_executor_submission(job_env):
     workspace, project_id, registry, _, managers = job_env
     observed = []
@@ -279,7 +292,14 @@ def test_html_capable_run_succeeds_only_after_html_is_attached(job_env):
     assert completed.progress_percent == 100
 
 
-def test_report_rendering_is_queued_and_reports_progress(job_env):
+@pytest.mark.parametrize("memory", ["threshold", "low", "unavailable", "cancel", "shutdown"])
+def test_report_rendering_is_queued_and_reports_progress(job_env, monkeypatch, memory):
+    def sample():
+        if memory == "unavailable":
+            raise OSError("counter unavailable")
+        return SimpleNamespace(available=6 * 1024**3 if memory == "threshold" else 1121 * 1024**2)
+
+    monkeypatch.setattr(jobs.psutil, "virtual_memory", sample)
     workspace, project_id, registry, analyzer, managers = job_env
     manager = JobManager(workspace, registry, DFMConfig(), reconcile=False)
     managers.append(manager)
@@ -353,17 +373,57 @@ def test_report_rendering_is_queued_and_reports_progress(job_env):
     assert manager.active_run_ids() == [(project_id, run_id)]
     assert manager.active_measurement_ids() == []
     other = workspace.create_project("other").project_id
+    waiting, allow_exit = Event(), Event()
+    phases = []
+
+    def progress(row):
+        phases.append(row.stage)
+        if row.stage == "waiting_report_memory":
+            waiting.set()
+            if memory == "cancel":
+                allow_exit.wait(5)
+
     try:
-        measurement = manager.start(other, "test")
-        assert analyzer.started.wait(2)
-        assert manager.active_measurement_ids() == [(other, measurement.run_id)]
+        measurement = manager.start(other, "test", on_update=progress)
+        key = (other, measurement.run_id)
+        if memory in {"low", "cancel", "shutdown"}:
+            assert waiting.wait(4)
+            assert manager.status(*key).status is RunStatus.QUEUED
+            assert manager.status(*key).stage == "waiting_report_memory"
+            assert manager.measurement_status(*key) == "waiting_for_report"
+            assert manager._tokens[measurement.run_id].measurement_elapsed_seconds == 0
+            assert not analyzer.started.is_set()
+        else:
+            assert analyzer.started.wait(2) and not waiting.is_set()
+        assert manager.active_measurement_ids() == [key]
         blocked = manager.start(workspace.create_project("third").project_id, "test")
         assert blocked.status is RunStatus.BLOCKED
         assert blocked.error["code"] == "concurrency_limit"
+        if memory == "cancel":
+            assert manager.cancel_measurement(*key) == "cancelling"
+            assert manager.measurement_status(*key) == "cancelling"
+            assert manager.active_measurement_ids() == [key]
+            assert manager.status(*key).status is RunStatus.QUEUED
+            allow_exit.set()
+        if memory == "shutdown":
+            manager.shutdown()
+        if memory in {"cancel", "shutdown"}:
+            _wait_status(manager, *key, RunStatus.CANCELLED, timeout=5)
+            assert not manager.active_measurement_ids() and not analyzer.started.is_set()
+            if memory == "shutdown":
+                return
+        else:
+            release.set()
+            assert analyzer.started.wait(4)
+            if memory == "low":
+                assert phases[:2] == ["waiting_report_memory", "starting"]
+                assert manager.status(project_id, run_id).status is RunStatus.SUCCEEDED
     finally:
+        allow_exit.set()
         analyzer.release.set()
         release.set()
-    _wait_status(manager, other, measurement.run_id, RunStatus.SUCCEEDED)
+    if memory != "cancel":
+        _wait_status(manager, *key, RunStatus.SUCCEEDED)
     completed = _wait_status(manager, project_id, run_id, RunStatus.SUCCEEDED)
     assert completed.stage == "complete"
     assert completed.progress_percent == 100

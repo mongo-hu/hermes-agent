@@ -25,8 +25,10 @@ def _blocker(service, home, sessions):
     owner = next((s["session_key"] for s in sessions.values()
                   if s.get("source") == "desktop" and s.get("session_key")
                   and _home(s) == home and active_dfm_project_id(s["session_key"]) == project_id), None)
+    state = service.jobs.measurement_status(project_id, run_id)
     return {"project_id": project_id, "name": name, "run_id": run_id,
-            "session_key": owner, "measuring": service.jobs.measurement_status(project_id, run_id) == "measuring"}
+            "session_key": owner, "measuring": state == "measuring",
+            **({"waiting_for_report": True} if state == "waiting_for_report" else {})}
 
 
 def measurement(session, sessions, params, *, cancel, session_current):
@@ -87,7 +89,10 @@ def measurement(session, sessions, params, *, cancel, session_current):
         return result
     else:
         status = service.jobs.measurement_status(project_id, run_id)
-        if status == "inactive" and starting and (project_id, run_id) in service.jobs.active_measurement_ids():
+        if status == "waiting_for_report":
+            result["waiting_for_report"] = True
+            status = "inactive"
+        elif status == "inactive" and starting and (project_id, run_id) in service.jobs.active_measurement_ids():
             status = "unconfirmed"
         if blocked and status != "unconfirmed":
             status = 'blocked'

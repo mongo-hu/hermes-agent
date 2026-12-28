@@ -23,6 +23,56 @@ from tools.dfm.runtime import jobs
 from tools.dfm.reporting.bounded_process import BoundedProcessCancelled
 
 
+@pytest.fixture(autouse=True)
+def capacity(monkeypatch):
+    sample = SimpleNamespace(available=8 * 1024**3)
+    monkeypatch.setattr(jobs.psutil, "virtual_memory", lambda: sample)
+    return sample
+
+
+@pytest.mark.parametrize("already_preparing", [False, True])
+def test_memory_pressure_skips_or_releases_only_preparation(managed_case, monkeypatch, capacity, already_preparing):
+    pressure, released = Event(), Event()
+    attempts = []
+
+    def sample():
+        if capacity.available < jobs._PREPARATION_RESERVE:
+            pressure.set()
+        return capacity
+
+    monkeypatch.setattr(jobs.psutil, "virtual_memory", sample)
+
+    def builder(project, run, source, **kw):
+        pending = kw.get("pending_ai")
+        if pending:
+            attempts.append(("prepare", kw["deadline"]))
+            capacity.available = 1024**3
+            try:
+                pending(False, None)
+            except DFMError as exc:
+                if exc.code == "run_cancelled":
+                    released.set()
+                raise
+            raise AssertionError("Preparation was not released")
+        if "interpretation" in kw:
+            attempts.append(("cold", kw["deadline"]))
+        return _facts(project, run, source, **kw)
+
+    manager, store, project, run_id, worker, _ = _running(managed_case, monkeypatch, builder=builder, budget=12)
+    deadline = manager._report_ai_windows[project, run_id]["deadline"]
+    if not already_preparing:
+        capacity.available = 1024**3
+    context = manager.report_interpretation_context(project, run_id)
+    assert pressure.wait(4)
+    if already_preparing:
+        assert released.wait(4)
+    assert manager.submit_report_interpretation(project, run_id, content(context["context"]))
+    worker.join(5)
+    expected = [("prepare", deadline)] if already_preparing else []
+    assert attempts == expected + [("cold", deadline)]
+    assert not worker.is_alive() and store.load_run(run_id).status is RunStatus.SUCCEEDED
+
+
 @pytest.mark.parametrize("failure", ["timeout", "length", "truncated", "changed", "key", "none"])
 def test_receive_only_the_complete_response(tmp_path, failure):
     key = b"k" * 32

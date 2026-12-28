@@ -16,9 +16,11 @@ from pathlib import Path
 import os
 import re
 import time
-from threading import Event, RLock, Thread
+from threading import Condition, Event, RLock, Thread
 from typing import Any, Callable
 from uuid import uuid4
+
+import psutil
 
 from ..analyzers.base import AnalyzerContext, CancellationToken
 from ..analyzers.registry import AnalyzerRegistry
@@ -72,6 +74,19 @@ _REPORT_JOB_SUFFIX = ":report"
 # Only reap a cancelled preparation after closing the AI window. A stuck
 # optional thread must not keep the held report slot or reopen that window.
 _PREPARE_REAP_SECONDS = 0.5
+# Local peaks: 4.77 GiB for a geometry worker plus about 1.2 GiB
+# of headroom when starting a measurement alongside a report.
+_MEASUREMENT_RESERVE = 6 * 1024**3
+_PREPARATION_RESERVE = 1536 * 1024**2
+
+
+def _below_reserve(limit: int) -> bool:
+    try:
+        return psutil.virtual_memory().available < limit
+    except (OSError, psutil.Error, NotImplementedError):
+        # An unavailable system counter must not block a run indefinitely.
+        return False
+
 
 
 def _utc_now() -> str:
@@ -120,6 +135,8 @@ class JobManager:
         self._report_previews: dict[tuple[str, str], tuple[Preview, str]] = {}
         self._retry_receipts: set[tuple[str, str]] = set()
         self._lock = RLock()
+        self._report_finished = Condition(self._lock)
+        self._waiting_for_report: set[str] = set()
         self._closed = False
         self.runtime_id = f"runtime_{uuid4().hex[:16]}"
         self.evaluation_engine = EvaluationEngine()
@@ -308,6 +325,8 @@ class JobManager:
                 return
             self._futures.pop(run_id, None)
             self._owners.pop(run_id, None)
+            waiting = run_id in self._waiting_for_report
+            self._waiting_for_report.discard(run_id)
             # A deferred preparation is reconsidered on completion, never on
             # every timeout tick. The waiter rechecks under the same lock, so a
             # resumed or newly queued measurement still takes precedence.
@@ -315,8 +334,11 @@ class JobManager:
                 if window.pop("wait_for_measurement", False):
                     window["wake"].set()
             run = self.status(project_id, run_id)
-            if token.is_cancelled and run.status is RunStatus.RUNNING and (
-                token.measurement_cancelled or not (self._closed and self._is_fact_report(run))
+            if token.is_cancelled and (
+                (waiting and run.status in {RunStatus.QUEUED, RunStatus.RUNNING})
+                or (run.status is RunStatus.RUNNING and (
+                    token.measurement_cancelled or not (self._closed and self._is_fact_report(run))
+                ))
             ):
                 self._mark_failure(project_id, run_id, RunStatus.CANCELLED, "run_cancelled", "The DFM run was cancelled.")
                 run = self.status(project_id, run_id)
@@ -341,6 +363,7 @@ class JobManager:
 
     def _forget_future(self, key: str, future: Future) -> None:
         with self._lock:
+            self._report_finished.notify_all()
             if self._futures.get(key) is future:
                 self._futures.pop(key, None)
                 owner = self._owners.pop(key, None)
@@ -368,7 +391,7 @@ class JobManager:
         return self._measurement_status(project_id, run_id, cancel=False)
 
     def cancel_measurement(self, project_id: str, run_id: str) -> str:
-        """Request cancellation only for the local executor's measuring phase."""
+        """Cancel a local queued measurement or a running one in its measuring phase."""
         return self._measurement_status(project_id, run_id, cancel=True)
 
     def _measurement_status(self, project_id: str, run_id: str, *, cancel: bool) -> str:
@@ -380,6 +403,11 @@ class JobManager:
             if self._owners.get(run_id) == (project_id, run_id):
                 token = self._tokens.get(run_id)
                 if token is not None:
+                    if run_id in self._waiting_for_report:
+                        if cancel:
+                            token.cancel()
+                            self._report_finished.notify_all()
+                        return "cancelling" if token.is_cancelled else "waiting_for_report"
                     return token.measurement_status(cancel=cancel)
             if run_id in self._tokens or self._report_job_key(run_id) in self._futures:
                 return "inactive"
@@ -1162,6 +1190,9 @@ class JobManager:
                     prepared_once = False
                     window["wait_for_measurement"] = True
                     raise DFMError("run_cancelled", "正在测量，释放报告准备资源。")
+                if window["submission"] is None and _below_reserve(_PREPARATION_RESERVE):
+                    # Only preempt speculative work, never a delivered response.
+                    raise DFMError("run_cancelled", "可用内存不足，释放报告准备资源。")
                 if ready and window.get("deliver"):
                     if commit is not None:
                         commit()
@@ -1236,6 +1267,8 @@ class JobManager:
                             and not window.get("wait_for_measurement")):
                         if self.active_measurement_ids():
                             window["wait_for_measurement"] = True
+                        elif _below_reserve(_PREPARATION_RESERVE):
+                            prepared_once = True
                         else:
                             prepared_once = True
                             try:
@@ -1493,6 +1526,27 @@ class JobManager:
             return None, previous_ids, by_path
         return plan.plan_id, published, by_path
 
+    def _await_report_memory(self, project_id: str, run_id: str, token: CancellationToken) -> bool | None:
+        """Wait without charging the measurement clock. None means cancelled."""
+        with self._lock:
+            reports = tuple(future for key, future in self._futures.items()
+                            if key.endswith(_REPORT_JOB_SUFFIX) and not future.done()
+                            and (self._executor is not self._report_executor or future.running()))
+            if not reports or not _below_reserve(_MEASUREMENT_RESERVE):
+                return False
+            self._waiting_for_report.add(run_id)
+        # Never hold a scheduler lock during I/O or listener callbacks.
+        # On cancellation retain the marker until the Future really exits.
+        self._advance_stage(project_id, run_id, "waiting_report_memory", 0)
+        with self._report_finished:
+            self._report_finished.wait_for(
+                lambda: token.is_cancelled or self._closed or all(f.done() for f in reports)
+            )
+            if token.is_cancelled or self._closed:
+                return None
+            self._waiting_for_report.discard(run_id)
+            return True
+
     def _execute(self, project_id: str, run_id: str, analyzer, token: CancellationToken) -> None:
         current = self.status(project_id, run_id)
         if current.status not in {RunStatus.QUEUED, RunStatus.RUNNING}:
@@ -1501,7 +1555,10 @@ class JobManager:
         # an imported/newer Run as failed, or schedule a v1 replacement report.
         self.require_report_support(current)
         try:
-            self._replace_run(
+            waited = self._await_report_memory(project_id, run_id, token)
+            if waited is None:
+                return
+            started = self._replace_run(
                 project_id,
                 run_id,
                 lambda run: replace(
@@ -1513,6 +1570,8 @@ class JobManager:
                     progress_percent=max(run.progress_percent, 1),
                 ),
             )
+            if waited:
+                self._notify(run_id, started)
             outcome = self._measure(project_id, run_id, analyzer, token, current)
             if outcome is None or token.finish_measurement():
                 return
@@ -2361,6 +2420,9 @@ class JobManager:
             return run
         with self._lock:
             run = self.status(project_id, run_id)
+            if run_id in self._waiting_for_report:
+                self.cancel_measurement(project_id, run_id)
+                return run
             if self._is_fact_report(run):
                 # Explicit user cancellation is durable even if shutdown then
                 # cancels the same token or the owning process is elsewhere.
@@ -2619,6 +2681,7 @@ class JobManager:
             self._closed = True
             for token in self._tokens.values():
                 token.cancel()
+            self._report_finished.notify_all()
         self._executor.shutdown(wait=False, cancel_futures=True)
         if self._report_executor is not self._executor:
             self._report_executor.shutdown(wait=False, cancel_futures=True)

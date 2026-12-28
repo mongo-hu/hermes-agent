@@ -13,8 +13,13 @@ interface Measurement {
   project_id: string
   run_id: string | null
   status: 'inactive' | 'measuring' | 'cancelling' | 'cancelled' | 'unconfirmed' | 'blocked'
+  waiting_for_report?: boolean
   progress?: Pick<GatewayEventPayload, 'status' | 'stage' | 'percent' | 'progress_detail' | 'run_created_at' | 'run_updated_at'>
-  blocker?: { project_id: string; run_id: string; name: string; measuring: boolean; session_key?: string }
+  blocker?: { project_id: string; run_id: string; name: string; measuring: boolean; waiting_for_report?: boolean; session_key?: string }
+}
+
+function cancellable(run?: Measurement) {
+  return run?.status === 'measuring' || (run?.status === 'inactive' && run.waiting_for_report === true)
 }
 
 export interface DfmMeasurementActions {
@@ -58,7 +63,7 @@ function Controls({ projectId, sessionId, storedId, gateway, openSession, stopRe
   const progress = report?.projectId === projectId ? report : null
   const launchId = progress?.status === 'queued' || progress?.status === 'running' ? progress.runId : null
   const reporting = progress?.status === 'reporting'
-  const measuring = current?.status === 'measuring' && current.run_id ? current : undefined
+  const cancellableRun = cancellable(current) && current?.run_id ? current : undefined
   const busy = useStore($busy)
 
   const params = useMemo(() => ({
@@ -126,7 +131,7 @@ function Controls({ projectId, sessionId, storedId, gateway, openSession, stopRe
           timer = window.setTimeout(check, 2000)
           return
         }
-        if (next.status === 'measuring' || next.status === 'cancelling') {followUntil.current = 0}
+        if (cancellable(next) || next.status === 'cancelling') {followUntil.current = 0}
         // Restore missed events, but never overwrite a live update that arrived
         // while this read was pending or switch a newer launch to an older run.
         if (next.progress && next.run_id && before === $dfmReportProgress.get() &&
@@ -146,12 +151,12 @@ function Controls({ projectId, sessionId, storedId, gateway, openSession, stopRe
         setChecking(false)
         setDialog(prev => {
           if (!prev) {return}
-          if (!prev.run) {return next.status === 'measuring' ? { run: next, fromStop: true } : prev}
-          return next.status === 'measuring' && prev.run.run_id === next.run_id ? prev : undefined
+          if (!prev.run) {return cancellable(next) ? { run: next, fromStop: true } : prev}
+          return cancellable(next) && prev.run.run_id === next.run_id ? prev : undefined
         })
 
         retry = 1000
-        if (next.status === 'cancelling' || next.status === 'measuring' ||
+        if (next.status === 'cancelling' || cancellable(next) ||
             (next.status === 'cancelled' && busy) ||
             (next.status === 'blocked' && (busy || next.blocker || following)) ||
             (next.status === 'inactive' && (busy || launchId || reporting || following))) {
@@ -180,13 +185,13 @@ function Controls({ projectId, sessionId, storedId, gateway, openSession, stopRe
     const last = $messages.get().at(-1)
     const submitting = last?.pending && last.parts.some(part =>
       part.type === 'tool-call' && part.toolName === 'dfm_analysis' && part.result === undefined)
-    if (!measuring && (progress?.status === 'reporting' || (!launchId && !submitting && !checking))) {return false}
-    setDialog({ run: measuring, fromStop: true })
+    if (!cancellableRun && (progress?.status === 'reporting' || (!launchId && !submitting && !checking))) {return false}
+    setDialog({ run: cancellableRun, fromStop: true })
     return true
   })
 
   async function cancel(run?: Measurement) {
-    if (!run?.run_id || !stillHere() || pending.current || measuring?.run_id !== run.run_id) {return}
+    if (!run?.run_id || !stillHere() || pending.current || cancellableRun?.run_id !== run.run_id) {return}
     generation.current++
     pending.current = true
     setChecking(false)
@@ -212,9 +217,9 @@ function Controls({ projectId, sessionId, storedId, gateway, openSession, stopRe
     return (
       <div className="flex basis-full flex-wrap items-center gap-2 rounded bg-amber-500/10 px-3 py-2 text-xs" role="alert">
         {owner
-          ? `工程「${owner.name || owner.project_id}」正在${owner.measuring ? '进行几何测量' : '执行分析'}，已达到并发上限。本次分析未启动，请稍后重试。`
+          ? `工程「${owner.name || owner.project_id}」正在${owner.waiting_for_report ? '等待报告完成' : owner.measuring ? '进行几何测量' : '执行分析'}，已达到并发上限。本次分析未启动，请稍后重试。`
           : '启动时已达到并发上限，本次分析未启动。请稍后重试。'}
-        {owner?.measuring && key && key !== storedId && (
+        {(owner?.measuring || owner?.waiting_for_report) && key && key !== storedId && (
           <button className="text-primary underline" onClick={() => stillHere() && openSession(key)} type="button">
             查看并取消分析
           </button>
@@ -223,20 +228,20 @@ function Controls({ projectId, sessionId, storedId, gateway, openSession, stopRe
     )
   }
 
-  if (!dialog && (reporting || (!checking && (!current || current.status === 'inactive')))) {return null}
+  if (!dialog && (reporting || (!checking && (!current || (current.status === 'inactive' && !cancellableRun))))) {return null}
 
   return (
     <div className="ml-auto flex items-center gap-2 text-xs" role="status">
       {current?.status === 'cancelled' && !checking && '已取消，本次未生成报告。'}
       {current?.status === 'cancelling' && '正在取消，请等待测量结束…'}
       {(checking || current?.status === 'unconfirmed') && !reporting && (
-        <><span>{measuring && '上次确认测量中，'}正在核对测量状态…</span>
+        <><span>{cancellableRun && !cancellableRun.waiting_for_report && '上次确认测量中，'}正在核对测量状态…</span>
           <button className="text-primary" onClick={() => setRefresh(n => n + 1)} type="button">重新查询</button></>
       )}
-      {measuring && !reporting && (
+      {cancellableRun && !reporting && (
         <>
-          {!checking && !progress && '几何测量中'}
-          <Button onClick={() => setDialog({ run: measuring, fromStop: false })} type="button" variant="outline">
+          {!checking && !progress && (cancellableRun.waiting_for_report ? '等待报告完成后开始测量' : '几何测量中')}
+          <Button onClick={() => setDialog({ run: cancellableRun, fromStop: false })} type="button" variant="outline">
             取消本次分析
           </Button>
         </>
@@ -248,7 +253,7 @@ function Controls({ projectId, sessionId, storedId, gateway, openSession, stopRe
               <DialogTitle>{!dialog.run ? '仅停止对话？' : dialog.fromStop ? '停止对话还是取消分析？' : '确认取消本次分析？'}</DialogTitle>
               <DialogDescription>
                 {dialog.run
-                  ? <>工程「{projectId}」{checking ? '正在核对测量状态。' : '正在进行几何测量。'}{dialog.fromStop && '仅停止对话会保留后台测量。'}取消分析后，本次不会生成报告。</>
+                  ? <>工程「{projectId}」{checking ? '正在核对测量状态。' : dialog.run.waiting_for_report ? '正在等待报告完成后开始测量。' : '正在进行几何测量。'}{dialog.fromStop && (dialog.run.waiting_for_report ? '仅停止对话会保留排队任务。' : '仅停止对话会保留后台测量。')}取消分析后，本次不会生成报告。</>
                   : '尚未确认可取消的测量。仅停止对话后，已提交的后台分析可能继续。进入几何测量后，可在工作台取消本次分析。'}
               </DialogDescription>
             </DialogHeader>
