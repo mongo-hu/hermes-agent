@@ -4,7 +4,7 @@ import { persistentAtom } from '@/lib/persisted'
 import type { DfmHtmlReport } from '@/lib/dfm-viewer-events'
 import { normalize } from '@/lib/text'
 
-import { $dfmViewerTarget, clearDfmViewers, dismissDfmViewer } from './dfm-viewer'
+import { $dfmReportProgressMap, $dfmViewerTarget, clearDfmViewers, dismissDfmViewer } from './dfm-viewer'
 import {
   $rightRailActiveTabId,
   PREVIEW_PANE_ID,
@@ -18,7 +18,7 @@ import { $activeSessionId, $selectedStoredSessionId } from './session'
 
 export interface PreviewTarget {
   /** Present only after a structured, successful DFM run has claimed this report. */
-  dfmReport?: DfmHtmlReport & { sessionId: string }
+  dfmReport?: DfmHtmlReport & { sessionId: string; interruption?: 'stopped' | 'provider' | 'cancelled' }
   binary?: boolean
   byteSize?: number
   /** Inline image bytes (a `data:` URL) when the renderer already holds them —
@@ -358,6 +358,21 @@ export function registerSessionPreview(
   return nextRecord
 }
 
+/** Record a confirmed event only for the waiting run, never the next run or another chat. */
+export function pendingDfmReportNotice(sessionId: string, run?: Pick<DfmHtmlReport, 'projectId' | 'runId'>) {
+  const owner = sessionId === $activeSessionId.get() ? $selectedStoredSessionId.get() || sessionId : sessionId
+  const waiting = $dfmReportProgressMap.get()[owner] ?? $dfmReportProgressMap.get()[sessionId]
+  if (waiting?.status !== 'reporting' || waiting.stage !== 'report_editing') return
+  if (run && (run.projectId !== waiting.projectId || run.runId !== waiting.runId)) return
+
+  return (interruption: 'stopped' | 'provider' | 'cancelled') => {
+    const target = getSessionDfmReportRecord(owner)?.normalized
+    const report = target?.dfmReport
+    if (!target || !report || report.projectId !== waiting.projectId || report.runId !== waiting.runId) return
+    registerSessionPreview(owner, { ...target, dfmReport: { ...report, interruption } }, 'tool-result', report.path)
+  }
+}
+
 /** Register an available report without changing the selected model/report view. */
 export function registerDfmReport(
   sessionId: string,
@@ -368,12 +383,18 @@ export function registerDfmReport(
 
   if (!id || target.kind !== 'file' || target.previewKind !== 'html') return null
 
+  const existing = getSessionDfmReportRecord(id)
+  const previous = existing?.normalized.dfmReport
+  const sameRun = previous?.projectId === report.projectId && previous.runId === report.runId
+  if (sameRun && !previous.isFactPreview && report.isFactPreview) return existing
   const normalized: PreviewTarget = {
     ...target,
-    dfmReport: { ...report, sessionId: id },
+    dfmReport: {
+      ...report, sessionId: id,
+      ...(sameRun && previous.interruption ? { interruption: previous.interruption } : {})
+    },
     renderMode: 'preview'
   }
-  const existing = getSessionDfmReportRecord(id)
 
   if (existing && JSON.stringify(existing.normalized) === JSON.stringify(normalized)) return existing
 
