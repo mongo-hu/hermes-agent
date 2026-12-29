@@ -82,9 +82,13 @@ def _records(path, value):
         raise DFMError("report_context_invalid", "Report data cannot fit a context record.")
 
 
-def report_editor_context(result, *, cursor=None):
+def report_editor_context(result, *, cursor=None, overview=False):
     """Page one immutable report's editorial data, never a truncated JSON string."""
     if result.get("ready") and "interpretation_context" in result:
+        if overview and cursor is None:
+            page = _interpretation_overview(result)
+            if page is not None:
+                return page
         return _interpretation_pages(result, cursor=cursor)
     if not result.get("ready") or "runtime" not in result:
         return result
@@ -145,6 +149,90 @@ def report_editor_context(result, *, cursor=None):
     if end == offset:
         raise DFMError("report_context_invalid", "Report context cannot fit a bounded response.")
     return page
+
+
+def _interpretation_overview(result):
+    """Offer the frozen facts needed for a first reading, with lossless detail on demand."""
+    context = result["interpretation_context"]
+    # Older documents can have individual gap rows without grouping metadata.
+    if any("statuses" not in gap for gap in context["coverage_gaps"]):
+        return None
+    from ..fact_interpretation import check_examples
+
+    categories = []
+    compact = []
+    legacy = []
+    for category in context["categories"]:
+        checks = {}
+        for check in category["matrix_checks"]:
+            checks.setdefault(check["state"], []).append(check["display_name"])
+        samples = []
+        issues = {row["number"]: row for row in category["representative_issues"]}
+        selected = check_examples(category, issues)
+        if any(check.get("issue_numbers") and selected.keys().isdisjoint(check["issue_numbers"])
+               for check in category["matrix_checks"]):
+            # An older cached context may lack a sample for this check.
+            return None
+        if not selected:
+            # Legacy matrix entries had no issue numbers.
+            legacy.append(samples)
+        for number in selected or issues:
+            issue = issues[number]
+            fields = ("number", "check_name", "context", "measured", "requirement_text")
+            sample = {key: issue[key] for key in fields}
+            samples.append(sample)
+            if selected.get(number):
+                conditions = [[c["label"], c["measured_text"], c["requirement_text"]]
+                              for c in selected[number]]
+                row = [number, issue["check_name"], issue["context"], conditions]
+                compact.append((len(_json(sample)) - len(_json(row)), len(categories), sample, row))
+        categories.append({
+            "number": category["number"], "name": category["name"], "issue_count": category["issue_count"],
+            "absent_check_count": category["absent_check_count"], "checks_by_state": checks,
+            "examples": samples,
+            **({"unconfirmed_check_count": category["unconfirmed_check_count"]}
+               if category.get("unconfirmed_check_count") else {}),
+        })
+    gaps = [{key: gap[key] for key in ("category_numbers", "statuses", "reason", "next_step", "entry_count")}
+            for gap in context["coverage_gaps"]]
+    page = {
+        "ok": True, "ready": True, "complete": False, "context_contract": context["schema_version"],
+        "project_id": result["project_id"], "run_id": result["run"]["run_id"],
+        "remaining_seconds": result["remaining_seconds"], "next_action": "render_html",
+        "interpretation_overview": {
+            "report": context["report"], "counts": context["counts"], "categories": categories,
+            "gaps": gaps, "not_applicable_rows": len(context["not_applicable_results"]),
+        },
+        "detail_call": {"tool": "dfm_analysis", "arguments": {
+            "action": "report_context", "project_id": result["project_id"], "run_id": result["run"]["run_id"],
+        }},
+        "instruction": context["instruction"] + " 按类别各写一段和一段总评，用render_html一次提交。"
+            "各检查按同判据同单位优先取越界最多的实例，不是严重度排名。未列出不等于通过。"
+            "如需完整明细可调用detail_call。翻页不延长时限。",
+    }
+    if len(_json(page)) <= REPORT_CONTEXT_MAX_CHARS:
+        return page
+    # Do not truncate examples or skip later checks to fit a category quota.
+    # Preserve existing example objects where possible. For larger ones expose
+    # only the relevant failed criteria, with verbatim values and requirements.
+    if compact:
+        page["instruction"] += (
+            " example_rows也是实例，行格式为[问题号,检查,场景,[[判据,实测,要求],...]]。"
+            "只列选中的未通过条件，不据此推断其余条件。"
+        )
+        for _, index, sample, row in sorted(compact, key=lambda value: -value[0]):
+            category = categories[index]
+            category["examples"].remove(sample)
+            category.setdefault("example_rows", []).append(row)
+            if len(_json(page)) <= REPORT_CONTEXT_MAX_CHARS:
+                return page
+    # With legacy matrices retain at least one sample per named check.
+    for samples in legacy:
+        unique = {}
+        for sample in samples:
+            unique.setdefault(sample["check_name"], sample)
+        samples[:] = unique.values()
+    return page if len(_json(page)) <= REPORT_CONTEXT_MAX_CHARS else None
 
 
 def _interpretation_pages(result, *, cursor=None):

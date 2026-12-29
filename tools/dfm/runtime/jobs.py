@@ -537,6 +537,18 @@ class JobManager:
         self._notify(run_id, appended)
         return appended
 
+    def needs_report_interpretation(self, project_id: str, run_id: str) -> bool:
+        """Wake an idle Agent only for a live, unclaimed fact-report window."""
+        with self._lock:
+            window = self._report_ai_windows.get((project_id, run_id))
+            token = self._tokens.get(self._report_job_key(run_id))
+            return (
+                not self._closed and window is not None and token is not None
+                and not token.is_cancelled and not window["closed"] and not window["failed"]
+                and window.get("fatal") is None and window.get("context") is None
+                and window.get("submission") is None and time.monotonic() < window["deadline"]
+            )
+
     @staticmethod
     def _report_job_key(run_id: str) -> str:
         return f"{run_id}{_REPORT_JOB_SUFFIX}"

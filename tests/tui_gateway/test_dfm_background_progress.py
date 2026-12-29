@@ -285,3 +285,58 @@ def test_only_known_dfm_failures_reach_viewer_message(tmp_path, monkeypatch, ser
             assert payload["message"] == payload["preview"] == payload["text"] == message
     finally:
         service.close()
+
+
+def test_fact_report_wakes_only_the_unclaimed_live_window(monkeypatch, server):
+    import time
+
+    from tools.dfm import service as service_module
+    from tools.dfm.analyzers.base import CancellationToken
+    from tools.dfm.runtime.jobs import JobManager
+    from tools.process_registry import format_process_notification, process_registry
+
+    notifications = Queue()
+    monkeypatch.setattr(process_registry, "completion_queue", notifications)
+    monkeypatch.setattr(server, "_tool_progress_enabled", lambda _sid: False)
+    monkeypatch.setattr(server, "_sessions", {"sid": {"session_key": "conversation-1"}})
+    jobs = object.__new__(JobManager)
+    jobs._lock = threading.RLock()
+    jobs._closed = False
+    token = CancellationToken()
+    jobs._tokens = {jobs._report_job_key("run-a"): token}
+    jobs._report_ai_windows = {}
+    monkeypatch.setattr(service_module, "get_dfm_service", lambda: SimpleNamespace(jobs=jobs))
+
+    def progress(stage, fact=None):
+        server._on_tool_progress(
+            "sid", "background.tool.progress", "dfm_analysis", "DFM reporting",
+            status="reporting", project_id="project-a", run_id="run-a",
+            stage=stage, report_fact_html=fact,
+        )
+
+    for stage in ("report_queued", "report_projecting", "report_fact_ready"):
+        progress(stage)
+    assert notifications.empty()
+    window = {"closed": False, "failed": False, "deadline": time.monotonic() + 180}
+    jobs._report_ai_windows["project-a", "run-a"] = window
+    for _ in range(2):
+        progress("report_editing", "fact.html")
+    event = notifications.get_nowait()
+    assert notifications.empty()
+    assert "report_view=overview" in format_process_notification(event)
+    current = server._dfm_report_notification_is_current
+    assert current(event)
+    assert not current(dict(event, project_id="unrelated"))
+    for key, value in [
+        ("context", {}), ("submission", {}), ("failed", True), ("closed", True),
+        ("fatal", RuntimeError()), ("deadline", time.monotonic() - 1),
+    ]:
+        previous = window.get(key)
+        window[key] = value
+        assert not current(event)
+        window[key] = previous
+    assert current(event)
+    token.cancel()
+    assert not current(event)
+    jobs._report_ai_windows.clear()
+    assert not current(event)

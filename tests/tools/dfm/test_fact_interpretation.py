@@ -116,7 +116,7 @@ def _service(manager):
     return service
 
 
-def _running(managed_case, monkeypatch, *, budget=3, builder=_facts, wait_ready=3):
+def _running(managed_case, monkeypatch, *, budget=3, builder=_facts, wait_ready=3, on_update=None):
     manager, store, manifest, run, sources = managed_case
     frozen = deepcopy(run.plan_snapshot)
     frozen["report_metadata"]["report_catalog"]["checks"].append({"check_id":"check.other",
@@ -131,7 +131,7 @@ def _running(managed_case, monkeypatch, *, budget=3, builder=_facts, wait_ready=
     # Exercise the scheduler's real ownership/future registration. Calling its
     # private executor directly would make report_context appear to need a
     # second recovery job and create a race that production scheduling avoids.
-    manager.start_report(project, run_id)
+    manager.start_report(project, run_id, on_update=on_update)
     key = manager._report_job_key(run_id)
     future, token = manager._futures[key], manager._tokens[key]
     class ReportJob:
@@ -148,6 +148,37 @@ def _running(managed_case, monkeypatch, *, budget=3, builder=_facts, wait_ready=
         time.sleep(.01)
     assert (project, run_id) in manager._report_ai_windows, manager.status(project, run_id).error
     return manager, store, project, run_id, worker, token
+
+
+def test_idle_conversation_receives_one_v2_request_after_fact_registration(managed_case, monkeypatch):
+    from queue import Queue
+
+    from tools.dfm import service as service_module
+    from tools.process_registry import process_registry
+    from tui_gateway import server
+
+    manager, _, manifest, _, _ = managed_case
+    service = _service(manager)
+    notifications = Queue()
+    monkeypatch.setattr(service_module, "get_dfm_service", lambda: service)
+    monkeypatch.setattr(process_registry, "completion_queue", notifications)
+    monkeypatch.setattr(server, "_sessions", {"sid": {"session_key": "conversation-1"}})
+    monkeypatch.setattr(server, "_tool_progress_enabled", lambda _sid: False)
+    listener = service._tool_progress_listener(manifest.project_id, {
+        "_tool_progress_callback": lambda *a, **kw: server._on_tool_progress("sid", *a, **kw),
+    })
+    _, _, project, run_id, worker, _ = _running(managed_case, monkeypatch, on_update=listener)
+    event = notifications.get(timeout=2)
+    assert event["type"] == "dfm_report_ready"
+    assert server._dfm_report_notification_is_current(event)
+    assert notifications.empty()
+    response = service._report_context(project, run_id)
+    assert not server._dfm_report_notification_is_current(event)
+    assert service._render_html(project, run_id, content(response["interpretation_context"]))["accepted"]
+    worker.join(3)
+    assert manager.status(project, run_id).status is RunStatus.SUCCEEDED
+    assert notifications.get(timeout=1)["type"] == "dfm_report_complete"
+    assert notifications.empty()
 
 
 def test_actual_service_chain_accepts_v2_and_commits_before_deadline(managed_case, monkeypatch):
@@ -352,3 +383,60 @@ def test_ai_result_that_misses_manifest_deadline_uses_timeout_facts(managed_case
     assert run.status is RunStatus.SUCCEEDED
     output = next(row for row in run.artifacts if row.kind == "report_html")
     assert (store.project_dir / output.relative_path).read_text() == "<html>timeout</html>"
+
+
+def test_each_check_keeps_its_own_largest_deviation_per_criterion_and_unit():
+    from tools.dfm.reporting.fact_interpretation import check_examples
+
+    def issue(*criteria):
+        return {"condition_groups": [{"conditions": [
+            {"label": "尺寸", "state": state, "operator": op, "unit": unit,
+             "actual": value, "expected": bound}
+            for state, op, unit, value, bound in criteria
+        ]}]}
+
+    category = {"matrix_checks": [
+        {"display_name": "相同名称", "issue_numbers": [1, 2, 3, 4]},
+        {"display_name": "相同名称", "issue_numbers": [5, 6]},
+        {"display_name": "枚举检查", "issue_numbers": [7, 8]},
+        {"display_name": "严格下界", "issue_numbers": [9, 10]},
+        {"display_name": "无问题", "issue_numbers": []},
+    ]}
+    issues = {
+        1: issue(("fail", ">=", "mm", 0.3002, 1)),
+        2: issue(("fail", "GTE", "mm", 0.3001, 1), ("fail", "<", "°", 11, 10)),
+        3: issue(("fail", "<=", "°", 16, 10), ("pass", ">", "mm", 200, 1)),
+        4: issue(("fail", "LT", "mm", 1.6999, 1)),  # Equal distance to 2.
+        5: issue(("fail", "between", "mm", 0, [1, 2])),
+        6: issue(("fail", "BETWEEN", "mm", 5, {"lower": 1, "upper": 2})),
+        7: issue(("fail", "==", "", False, True)),
+        8: issue(("fail", "==", "", "a", "b")),
+        9: issue(("fail", ">", "°", None, 0)),
+        10: issue(("fail", ">", "°", 0, 0)),
+    }
+    selected = check_examples(category, issues)
+    assert list(selected) == [2, 3, 6, 7, 10]
+    assert selected[7] == []
+    assert [c["unit"] for c in selected[2]] == ["mm"]
+
+
+def test_expanded_references_keep_previous_replays_and_do_not_allow_unknown_issues(fact_input):
+    doc = project_fact_document(fact_input).document
+    category = doc["categories"][0]
+    category["issue_numbers"] = [1, 2, 3, 4, 5]
+    category["matrix_checks"] = [{"issue_numbers": [1, 2, 3, 4, 5]}]
+    doc["issues"] = [
+        {**doc["issues"][0], "number": number, "condition_groups": [{"conditions": [
+            {"state": "fail", "label": "偏差", "unit": "mm", "operator": "==",
+             "actual": actual, "expected": 1}
+        ]}]} for number, actual in enumerate([2, 3, 4, 6, 5], 1)
+    ]
+    before = deepcopy(doc)
+    ctx = interpretation_context(doc)
+    assert before == doc
+    assert [r["number"] for r in ctx["categories"][0]["representative_issues"]] == [1, 2, 3, 4]
+    proposed = content(ctx)
+    rows = proposed["categories"][0]["paragraphs"]
+    rows[0]["evidence_issue_numbers"] = [1, 2, 3]
+    rows.extend({"text": "应复核偏差。", "evidence_issue_numbers": [n]} for n in [4, 5])
+    assert validate_interpretation(proposed, ctx)["categories"][0]["paragraphs"] == rows[:2]

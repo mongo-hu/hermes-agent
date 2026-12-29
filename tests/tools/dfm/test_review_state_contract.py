@@ -193,3 +193,17 @@ def test_legacy_failure_recovery_requires_proof_of_committed_confirmation(large_
     if recover:
         assert state.capabilities["review_save_recovery"]["previous_failure"] == failure
     assert state.review_groups == manifest.review_groups
+
+
+def test_reporting_continuation_requests_an_overview_for_the_current_run(large_review):
+    from tools.dfm.contracts import RunRecord, RunStatus
+
+    service, store, manifest = large_review
+    run = RunRecord("run-active", "occt_cpp", "test", RunStatus.REPORTING, "now", "now",
+                    plan_snapshot={"discovery_snapshot_refs": ["snapshot-current"]})
+    store.update(lambda current: replace(current, runs=[run],
+        review_groups=[replace(row, status="confirmed") for row in current.review_groups]))
+    state = service.review_state(manifest.project_id)
+    args = state["next_call"]["arguments"]
+    assert args["run_id"] == run.run_id and args["action"] == "report_context"
+    assert args["report_view"] == "overview" and args["wait_seconds"] == 180
