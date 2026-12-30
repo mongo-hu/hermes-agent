@@ -24,7 +24,7 @@
 - 规则评估在单次冻结输入内索引指标、上下文、计划片段和测量实例；跨评估不复用查询索引。特征归属、来源片段、缺失值、外观规则与聚合条件仍按原规则校验。
 - Worker 的阶段、内部 `phase` 和心跳保留在后端日志。薄钢扫描额外记录已处理面片对数及当前两面编号；全局扫描超时必须作为计算失败消费，不能因 HTML 可生成就视为完整验收。
 - Worker 的薄钢扫描按快照复用成功或超时状态，避免后续批次重复启动同一次已超时扫描；取消后允许重试，未完成值不能伪装成成功结果。算法筛选与缓存细节由 Worker 仓库的 `docs/gap-width-analysis-design.md` 维护。
-- Worker 内部最多并行求解 8 个薄钢面片对，主线程统一发布进度并按固定顺序合并。2026-12-16 起，`geometrics.compute` 和 `fields.prepare` 采用可取消、无固定时间截止的执行策略；Hermes 同样不对这两类 Job 使用 `job_timeout_seconds` 自动取消。用户取消仍生效，状态查询、续租和进度持续运行。指标等待中的暂时性状态查询/续租超时会重试，不重新提交计算；Worker 崩溃、断开及真实计算失败仍正常报告。其他几何任务继续使用原等待预算。
+- Worker 内部最多使用 8 个线程，按源侧面独立推进薄钢测量，主线程统一发布进度并按固定顺序合并。2026-12-16 起，`geometrics.compute` 和 `fields.prepare` 采用可取消、无固定时间截止的执行策略；Hermes 同样不对这两类 Job 使用 `job_timeout_seconds` 自动取消。用户取消仍生效，状态查询、续租和进度持续运行。指标等待中的暂时性状态查询/续租超时会重试，不重新提交计算；Worker 崩溃、断开及真实计算失败仍正常报告。其他几何任务继续使用原等待预算。
 
 ## 1. Hermes 的职责与改造范围
 
@@ -56,7 +56,7 @@ Worker 在该批普通指标结束后、任务完成返回前自动扫描，进�
 | rib | G_RIB_SPACING_WID | G_RIB_SPACING_HEIGHT |
 | hollow_boss | G_HOLLOW_BOSS_SPACING_WID | G_HOLLOW_BOSS_SPACING_HEIGHT |
 
-每条局部缝隙的两行以相同 `quality.measurement_instance_id` 配对。H 取最小间隙见证位置的底部至开口高度，不复用整个筋高或柱高；t ≥ 10 mm 不保留逐条数据。未完善的凸台、普通柱、卡扣、其他增材暂不发布对应间距 G，其他结果场景后续处理。两类结果分别校验，不为自动行伪造已执行请求或业务规则绑定。
+每条局部缝隙的两行以相同 `quality.measurement_instance_id` 配对。H 取同一测量截面的局部高度。[/20 设计](dfm-thin-steel-rule-alignment.md)以实际底面至连续窄段终点为准，缺 H 时禁止补用整根筋高或柱高。t ≥ 10 mm 不保留逐条数据。未完善的凸台、普通柱、卡扣、其他增材暂不发布对应间距 G，其他结果场景后续处理。两类结果分别校验，不为自动行伪造已执行请求或业务规则绑定。
 
 `geometry/automatic_results.py` 按类别校验外部缝隙的宽/高二元组及下述孔/槽自身三元组，并核对实时能力、模型、快照和单位；10 mm 边界仅适用于外部缝隙。不接受未发布 G 或跨类别拼接。自动行按快照保存到 Run 的 `geometric_results.json.automatic_results`，阶段状态保存为 `postprocessing`，增量批次和追加过程保留各快照数据。
 
@@ -87,7 +87,7 @@ Worker 在 `quality.gap_region` 提供物理区域身份，Hermes 将 `region_id
 
 所有展示环节共用该分组：Desktop 列表、计数和定位；Markdown、HTML 摘要、问题页、结论和建议；Agent 报告编辑上下文和 `required_issue_ids`。编辑阶段只要求每个区域一份文案，关联 Check 的数值判定保留在上下文；服务端完整 Runtime 和溯源抽屉仍保留全部原始记录。Desktop 优先消费 `issue_groups`，并在修订失效时与原始问题一起清空，避免旧分组残留。
 
-Worker `thin-steel-projection/6` 延续共同开口的局部 H 口径，不要求两侧等高；孔芯算法为 `hole-core/2`。当前完整运行包 59 个文件已同步，指纹 `61992abb3bcd3a8b5aed61b6ca54197650b283c9ccbd49fffe20b99ed8f5210d`，EXE SHA-256 `bbbf6ee03edbbc354b24346206362fa99848257362e8eccdbfa5b7517e94b89b`；引擎 3.4.2、bundle 2.13.0 不变。旧构建的审核快照及计划需要重新生成。Worker 字段的唯一 Schema 随运行包发布，本仓库不手抄维护第二份。
+Worker `thin-steel-projection/6` 延续共同开口的局部 H 口径，不要求两侧等高；孔芯算法为 `hole-core/2`。当时完整运行包 59 个文件已同步，指纹 `61992abb3bcd3a8b5aed61b6ca54197650b283c9ccbd49fffe20b99ed8f5210d`，EXE SHA-256 `bbbf6ee03edbbc354b24346206362fa99848257362e8eccdbfa5b7517e94b89b`；引擎 3.4.2、bundle 2.13.0 不变。旧构建的审核快照及计划需要重新生成。Worker 字段的唯一 Schema 随运行包发布，本仓库不手抄维护第二份。
 
 ### 孔/槽自身薄钢接入（2026-12-07）
 
